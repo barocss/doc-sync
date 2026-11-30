@@ -1,29 +1,18 @@
 # DocSync Presence UI
 
-Private, optional, framework-free presence views. Importing the package does not access the DOM. Mount it only in the browser. The package does not write document content, selection, undo history, or draft commits.
+Optional, framework-free presence views. Importing the package does not access the DOM. Mount it only in the browser. The package does not write document content, selection, undo history, or draft commits.
 
 ## Installation and package status
 
-This package is **private, version `0.0.0`, and not published to npm**. Use the
-repository workspaces or local tarballs, not a registry install of this name.
-Node **22.18 or later** is required for repository tooling. From the repository root:
+Install the public ESM package and its peers from npm. Use Node.js **22.18 or newer**:
 
 ```sh
-npm ci
-npm run build
-npm run test --workspace @barocss/doc-sync-presence-ui
+npm install @barocss/doc-sync-presence-ui @barocss/doc-sync
 ```
 
-For a separate application, pack the required workspaces from this checkout:
+Core is an optional peer for the DOM renderer. Install it to use the core Presence store.
 
-```sh
-mkdir -p artifacts
-npm pack --workspace @barocss/doc-sync --pack-destination artifacts
-npm pack --workspace @barocss/doc-sync-presence-ui --pack-destination artifacts
-```
-
-Install those generated `.tgz` files together in the consuming application. Core is an optional peer for the DOM renderer because its import is type-only;
-the example below uses the real core store and therefore installs core too.
+Required peers: `@barocss/doc-sync ^0.1.1`.
 
 ## Usage
 

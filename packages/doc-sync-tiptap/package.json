@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -27,10 +27,10 @@
     }
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.1.0",
+    "@barocss/doc-sync": "^0.1.1",
     "@tiptap/core": "3.32.2",
     "@tiptap/pm": "3.32.2",
-    "@barocss/doc-sync-prosemirror": "^0.1.0"
+    "@barocss/doc-sync-prosemirror": "^0.1.1"
   },
   "license": "MIT",
   "homepage": "https://github.com/barocss/doc-sync#readme",

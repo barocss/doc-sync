@@ -5,8 +5,10 @@ import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const {inc} = createRequire(join(root, 'node_modules/@changesets/cli/package.json'))('semver');
 const output = join(root, 'output/binding-packages');
 mkdirSync(output, {recursive: true});
 const temp = mkdtempSync(join(tmpdir(), 'doc-sync-pack-'));
@@ -366,7 +368,7 @@ mkdirSync(join(releaseRoot,'scripts')); cpSync(join(root,'scripts/build-package.
 writeJson(join(releaseRoot,'package.json'),{private:true,type:'module',dependencies:{'@barocss/doc-sync':tarballs['doc-sync'],...versions(['slate']),typescript:json(join(root,'node_modules/typescript/package.json')).version,'@types/node':lock.packages['node_modules/@types/node'].version}});
 run(npm,['install','--ignore-scripts','--no-audit','--no-fund'],releaseRoot);
 const independent = join(releaseRoot,'packages/doc-sync-slate'); cpSync(join(root,'packages/doc-sync-slate'),independent,{recursive:true,filter:source=>!source.includes('/node_modules')});
-const patch = json(join(independent,'package.json')); const patchedVer = '0.1.1'; patch.version=patchedVer; writeJson(join(independent,'package.json'),patch);
+const patch = json(join(independent,'package.json')); const patchedVer = inc(patch.version, 'patch'); assert(patchedVer, 'Independent patch requires a valid package version'); patch.version=patchedVer; writeJson(join(independent,'package.json'),patch);
 const patchPack=JSON.parse(run(npm,['pack','--json','--pack-destination',temp],independent))[0];
 const patchPath=join(temp,patchPack.filename); const original=tarballs['doc-sync-slate']; tarballs['doc-sync-slate']=patchPath;
 const patched=consumer('independent-binding-patch',['doc-sync','doc-sync-slate'],versions(['slate']));
