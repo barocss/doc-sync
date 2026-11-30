@@ -8,10 +8,14 @@ operations, per-actor History, synchronization, and recovery primitives. The cor
 has **no external runtime dependencies**. Editor bindings and Presence views are
 separate, optional packages.
 
-> **Development status:** all ten library packages are private `0.0.0` workspaces,
-> not published npm releases. Examples use a built checkout or locally packed
-> tarballs. TypeScript is the production implementation in this repository, not a
-> claim that every application/deployment scenario has been production-qualified.
+All ten library packages are public on npm. Use Node.js **22.18 or newer**:
+
+```sh
+npm install @barocss/doc-sync
+```
+
+Install an editor binding or Presence wrapper only when your application needs it.
+Each package README lists its peers and lifecycle requirements.
 
 [Documentation](https://barocss.github.io/doc-sync/) ·
 [Getting started](apps/docs/src/guide/getting-started.md) ·
@@ -90,8 +94,8 @@ Every package README has setup, API usage, lifecycle, and support boundaries.
 | [`@barocss/doc-sync-presence-solid`](packages/doc-sync-presence-solid/README.md) | SolidJS Presence components and accessors |
 
 There is no `doc-sync-core` package or core `/prosemirror` export. Import each
-binding by its package name. For another project, use the [local package recipe](
-apps/docs/src/guide/packages.md), not an unverified registry install command.
+binding by its package name. Use the npm installation instructions in each
+package README for another project.
 `npm run check:packages` builds, packs and installs all ten packages in isolated
 local consumers; it does not publish them.
 
@@ -102,8 +106,7 @@ and `createTiptapExtensions`. Start with the [Tiptap guide](https://barocss.gith
 or its [package README](packages/doc-sync-tiptap/README.md). Run
 `node apps/demo/tiptap/start.mjs` after the workspace build for its two-editor demo.
 It uses Tiptap 3.32.2 and the separate ProseMirror binding; its generated schema
-must not be mixed with StarterKit schema/history extensions. It remains a private,
-unpublished workspace, like the other bindings.
+must not be mixed with StarterKit schema/history extensions.
 
 ## Build an editor
 

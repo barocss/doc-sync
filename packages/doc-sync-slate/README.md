@@ -4,23 +4,18 @@ Connect real Slate operations to a schema-driven Doc Sync client. The binding ha
 
 ## Availability and setup
 
-This is a **private, unpublished `0.0.0` workspace**, not an npm installation promise. Use the repository workspace or locally packed artifacts. `publishConfig.access: public` describes a future release only.
-
-From the repository root, with Node.js **22.18 or newer**:
+Install the public ESM package and its peers from npm. Use Node.js **22.18 or newer**:
 
 ```sh
-npm ci
-npm run build
-npm run check:packages
+npm install @barocss/doc-sync-slate @barocss/doc-sync slate@^0.146.0
 ```
 
-The last command packs the library packages and checks isolated local consumers. For a separate application, pack the required Doc Sync packages with `npm pack --workspace <package-name>` from the repository root and install those local `.tgz` files together with the editor peers below. The packages export ESM JavaScript and TypeScript declarations from `dist`; they do not bundle the core or editor.
-
-The internal Doc Sync peer range is `>=0.0.0 <0.1.0`. This is a draft local-artifact compatibility policy, not a stable registry release guarantee. See [package and release guidance](https://barocss.github.io/doc-sync/guide/packages.html).
+The package exports compiled JavaScript and TypeScript declarations. It does not
+bundle Doc Sync or the editor. Keep the peer versions within the ranges below.
 
 ### Required peers
 
-- `@barocss/doc-sync` (`>=0.0.0 <0.1.0`)
+- `@barocss/doc-sync` (`^0.1.1`)
 - `slate` (`^0.146.0`; repository tests use `0.146.0`)
 
 A React UI additionally needs compatible `slate-react`, React and React DOM dependencies. Those are application choices, not binding dependencies.

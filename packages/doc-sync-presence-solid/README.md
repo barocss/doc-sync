@@ -5,29 +5,15 @@ SolidJS components for `@barocss/doc-sync/presence`. Rendering and geometry use
 
 ## Installation and package status
 
-This package is **private, version `0.0.0`, and not published to npm**. Use the
-repository workspaces or local tarballs, not a registry install of this name.
-Node **22.18 or later** is required for repository tooling. From the repository root:
+Install the public ESM package and its peers from npm. Use Node.js **22.18 or newer**:
 
 ```sh
-npm ci
-npm run build
-npm run test --workspace @barocss/doc-sync-presence-solid
+npm install @barocss/doc-sync-presence-solid @barocss/doc-sync @barocss/doc-sync-presence-ui solid-js@^1.9.9
 ```
 
-For a separate application, pack the required workspaces from this checkout:
+Use your framework's normal build setup.
 
-```sh
-mkdir -p artifacts
-npm pack --workspace @barocss/doc-sync --pack-destination artifacts
-npm pack --workspace @barocss/doc-sync-presence-ui --pack-destination artifacts
-npm pack --workspace @barocss/doc-sync-presence-solid --pack-destination artifacts
-```
-
-Install those generated `.tgz` files together in the consuming application. Required peers are
-`@barocss/doc-sync >=0.0.0 <0.1.0`,
-`@barocss/doc-sync-presence-ui >=0.0.0 <0.1.0`, and `solid-js ^1.9.9`.
-Use your framework’s normal build setup; these are ESM packages.
+Required peers: `@barocss/doc-sync ^0.1.1`, `@barocss/doc-sync-presence-ui ^0.1.1`, `solid-js ^1.9.9`.
 
 ## Usage
 

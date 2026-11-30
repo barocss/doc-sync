@@ -6,26 +6,19 @@ bindings live in separate `@barocss/doc-sync-*` packages.
 
 ## Status and installation
 
-This is a **private, unpublished `0.0.0` workspace**, not an npm release.
-Use Node.js **22.18+**. From the repository root:
+Install the public ESM package from npm. Use Node.js **22.18 or newer**:
 
 ```sh
-npm ci
-npm run build
-npm run check:packages
+npm install @barocss/doc-sync
 ```
 
-To try the compiled core in another ESM project, run `npm pack` from this package
-directory, then install the resulting `barocss-doc-sync-0.0.0.tgz` by its local
-path. `prepack` rebuilds outputs. No registry publication or version change is
-performed. The package contains `dist` JavaScript, TypeScript declarations, this
-README and the engine contract; no external runtime dependencies or editor peers
-are required. [Full local consumer recipe](https://barocss.github.io/doc-sync/guide/packages.html).
+The package includes compiled JavaScript, TypeScript declarations, this README,
+the engine contract and its MIT license. It has no external runtime dependencies
+or editor peers. Install editor bindings separately when needed.
 
 ## Quick start: local editing and explicit save/open
 
-Save this as `example.ts` in a built repository or an ESM consumer with the local
-tarball installed; run `node example.ts` on Node 22.18+.
+Save this as `example.ts` in an ESM project with the package installed; run `node example.ts` on Node 22.18+.
 
 <!-- readme-example:local -->
 ```ts
