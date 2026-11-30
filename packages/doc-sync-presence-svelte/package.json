@@ -1,7 +1,6 @@
 {
   "name": "@barocss/doc-sync-presence-svelte",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
   "description": "DocSync Presence svelte bindings",
   "engines": {
@@ -9,7 +8,8 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -27,12 +27,22 @@
     "test": "node --test test/*.test.mjs"
   },
   "peerDependencies": {
-    "@barocss/doc-sync": ">=0.0.0 <0.1.0",
-    "@barocss/doc-sync-presence-ui": ">=0.0.0 <0.1.0",
+    "@barocss/doc-sync": "^0.1.0",
+    "@barocss/doc-sync-presence-ui": "^0.1.0",
     "svelte": "^5.43.0"
   },
   "svelte": "./dist/index.js",
   "publishConfig": {
     "access": "public"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/barocss/doc-sync#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barocss/doc-sync.git",
+    "directory": "packages/doc-sync-presence-svelte"
+  },
+  "bugs": {
+    "url": "https://github.com/barocss/doc-sync/issues"
   }
 }

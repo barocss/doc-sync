@@ -1,13 +1,13 @@
 {
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public"
@@ -28,7 +28,17 @@
     }
   },
   "peerDependencies": {
-    "@barocss/doc-sync": ">=0.0.0 <0.1.0",
+    "@barocss/doc-sync": "^0.1.0",
     "slate": "^0.146.0"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/barocss/doc-sync#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barocss/doc-sync.git",
+    "directory": "packages/doc-sync-slate"
+  },
+  "bugs": {
+    "url": "https://github.com/barocss/doc-sync/issues"
   }
 }

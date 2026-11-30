@@ -49,9 +49,11 @@ assert.deepEqual(manifest['doc-sync'].dependencies ?? {}, {});
 assert(!manifest['doc-sync'].peerDependencies);
 assert.deepEqual(Object.keys(manifest['doc-sync'].exports).sort(), ['.','./client','./data','./editor','./engine','./local','./node','./presence','./server','./sync']);
 for (const name of names) {
-    assert.equal(manifest[name].private, true, `${name}: package must remain private`);
-    assert.equal(manifest[name].version, '0.0.0', `${name}: preparation must not advance versions`);
-    if (name !== 'doc-sync') assert.equal(manifest[name].peerDependencies['@barocss/doc-sync'], '>=0.0.0 <0.1.0');
+    assert.notEqual(manifest[name].private, true, `${name}: package must be publishable (private removed)`);
+    assert(/^\d+\.\d+\.\d+/.test(manifest[name].version), `${name}: invalid semver version ${manifest[name].version}`);
+    assert.equal(manifest[name].license, 'MIT', `${name}: missing MIT license`);
+    assert.equal(manifest[name].publishConfig?.access, 'public', `${name}: publishConfig.access must be public`);
+    if (name !== 'doc-sync') assert(manifest[name].peerDependencies['@barocss/doc-sync'], `${name}: missing @barocss/doc-sync peerDependency`);
 }
 // All package edges, including peers, must be acyclic.
 const visited = new Set(), active = new Set();
@@ -364,16 +366,16 @@ mkdirSync(join(releaseRoot,'scripts')); cpSync(join(root,'scripts/build-package.
 writeJson(join(releaseRoot,'package.json'),{private:true,type:'module',dependencies:{'@barocss/doc-sync':tarballs['doc-sync'],...versions(['slate']),typescript:json(join(root,'node_modules/typescript/package.json')).version,'@types/node':lock.packages['node_modules/@types/node'].version}});
 run(npm,['install','--ignore-scripts','--no-audit','--no-fund'],releaseRoot);
 const independent = join(releaseRoot,'packages/doc-sync-slate'); cpSync(join(root,'packages/doc-sync-slate'),independent,{recursive:true,filter:source=>!source.includes('/node_modules')});
-const patch = json(join(independent,'package.json')); patch.version='0.0.1'; writeJson(join(independent,'package.json'),patch);
+const patch = json(join(independent,'package.json')); const patchedVer = '0.1.1'; patch.version=patchedVer; writeJson(join(independent,'package.json'),patch);
 const patchPack=JSON.parse(run(npm,['pack','--json','--pack-destination',temp],independent))[0];
 const patchPath=join(temp,patchPack.filename); const original=tarballs['doc-sync-slate']; tarballs['doc-sync-slate']=patchPath;
 const patched=consumer('independent-binding-patch',['doc-sync','doc-sync-slate'],versions(['slate']));
 script(patched, unifiedBindingSource('doc-sync-slate'));
-assert.equal(json(join(patched,'node_modules/@barocss/doc-sync-slate/package.json')).version,'0.0.1');
-assert.equal(json(join(patched,'node_modules/@barocss/doc-sync/package.json')).version,'0.0.0');
+assert.equal(json(join(patched,'node_modules/@barocss/doc-sync-slate/package.json')).version,patchedVer);
+assert.equal(json(join(patched,'node_modules/@barocss/doc-sync/package.json')).version,manifest['doc-sync'].version);
 tarballs['doc-sync-slate']=original;
 for(const name of names) assert.deepEqual(walk(join(root,'packages',name,'dist')).map(file=>[file,digest(file)]),before[name]);
-cases.push({name:'independent-slate-0.0.1-with-unchanged-core',status:'PASS',directory:patched,siblingDistUnchanged:true});
-const receipt = {status:'PASS',node:process.version,typescript:json(join(root,'node_modules/typescript/package.json')).version,temp,packages:packs,cases,registryPublished:false,privateFlagsRetained:true};
+cases.push({name:'independent-slate-patch-with-unchanged-core',status:'PASS',directory:patched,siblingDistUnchanged:true});
+const receipt = {status:'PASS',node:process.version,typescript:json(join(root,'node_modules/typescript/package.json')).version,temp,packages:packs,cases,registryPublished:false,privateFlagsRetained:false};
 writeJson(join(output,'pack-consumers.json'),receipt);
 console.log(JSON.stringify({status:receipt.status,cases:cases.map(x=>({name:x.name,status:x.status})),receipt:join(output,'pack-consumers.json')},null,2));
