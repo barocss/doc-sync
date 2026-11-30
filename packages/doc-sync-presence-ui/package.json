@@ -1,15 +1,15 @@
 {
   "name": "@barocss/doc-sync-presence-ui",
   "description": "Optional framework-free DocSync presence views",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "exports": {
     ".": {
@@ -25,7 +25,7 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
-    "@barocss/doc-sync": ">=0.0.0 <0.1.0"
+    "@barocss/doc-sync": "^0.1.0"
   },
   "peerDependenciesMeta": {
     "@barocss/doc-sync": {
@@ -34,5 +34,15 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/barocss/doc-sync#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barocss/doc-sync.git",
+    "directory": "packages/doc-sync-presence-ui"
+  },
+  "bugs": {
+    "url": "https://github.com/barocss/doc-sync/issues"
   }
 }

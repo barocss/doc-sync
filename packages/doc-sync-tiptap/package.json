@@ -1,13 +1,13 @@
 {
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public"
@@ -27,9 +27,19 @@
     }
   },
   "peerDependencies": {
-    "@barocss/doc-sync": ">=0.0.0 <0.1.0",
+    "@barocss/doc-sync": "^0.1.0",
     "@tiptap/core": "3.32.2",
     "@tiptap/pm": "3.32.2",
-    "@barocss/doc-sync-prosemirror": ">=0.0.0 <0.1.0"
+    "@barocss/doc-sync-prosemirror": "^0.1.0"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/barocss/doc-sync#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barocss/doc-sync.git",
+    "directory": "packages/doc-sync-tiptap"
+  },
+  "bugs": {
+    "url": "https://github.com/barocss/doc-sync/issues"
   }
 }

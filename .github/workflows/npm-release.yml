@@ -1,0 +1,122 @@
+name: Npm release
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish packages on main to npm via OIDC Trusted Publishing
+        required: false
+        type: boolean
+        default: false
+      packages:
+        description: Comma-separated package dirs (or "all" for all 10 packages in topological order)
+        required: false
+        type: string
+        default: all
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, typecheck, test, and pack verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run check:packages
+
+  publish:
+    needs: [verify]
+    name: Publish npm packages (OIDC)
+    if: github.repository == 'barocss/doc-sync' && github.event_name == 'workflow_dispatch' && inputs.publish == true && github.ref == 'refs/heads/main'
+    concurrency:
+      group: doc-sync-npm-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+      - run: npm ci
+      - name: Require npm CLI with Trusted Publishing support
+        run: |
+          npm install --global npm@11.5.1
+          test "$(npm --version)" = 11.5.1
+      - name: Build and verify package tarballs
+        run: npm run check:packages
+      - name: Publish packages via npm Trusted Publishing (OIDC)
+        env:
+          PACKAGES_FILTER: ${{ inputs.packages }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -z "${NPM_TOKEN:-}" && test -z "${NODE_AUTH_TOKEN:-}"
+          umask 077
+          npmrc="$RUNNER_TEMP/barocss-oidc-npmrc"
+          : > "$npmrc"
+          export NPM_CONFIG_USERCONFIG="$npmrc"
+
+          # Topological order: core -> wave 2 bindings/ui -> wave 3 framework wrappers
+          ALL_PKGS=(
+            doc-sync
+            doc-sync-prosemirror
+            doc-sync-slate
+            doc-sync-lexical
+            doc-sync-presence-ui
+            doc-sync-tiptap
+            doc-sync-presence-react
+            doc-sync-presence-vue
+            doc-sync-presence-svelte
+            doc-sync-presence-solid
+          )
+
+          PACK_DIR="$RUNNER_TEMP/doc-sync-packs"
+          mkdir -p "$PACK_DIR"
+
+          for dir in "${ALL_PKGS[@]}"; do
+            if [ "$PACKAGES_FILTER" != "all" ] && [[ ",$PACKAGES_FILTER," != *",$dir,"* ]]; then
+              echo "Skipping $dir (not in filter: $PACKAGES_FILTER)"
+              continue
+            fi
+
+            pkg_name=$(node -p "require('./packages/$dir/package.json').name")
+            pkg_ver=$(node -p "require('./packages/$dir/package.json').version")
+
+            if npm view "${pkg_name}@${pkg_ver}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "Already published: ${pkg_name}@${pkg_ver} — skipping"
+              continue
+            fi
+
+            tgz=$(cd "packages/$dir" && npm pack --pack-destination "$PACK_DIR" | tail -n 1)
+            echo "Publishing ${pkg_name}@${pkg_ver} ($tgz) via OIDC..."
+            npm publish "$PACK_DIR/$tgz" --access public --provenance --registry=https://registry.npmjs.org
+
+            tag="${pkg_name}@${pkg_ver}"
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+              gh release create "$tag" --verify-tag --title "$tag" --generate-notes
+            fi
+          done
