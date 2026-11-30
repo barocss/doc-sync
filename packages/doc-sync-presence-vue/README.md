@@ -1,33 +1,19 @@
 # DocSync Presence for Vue
 
-Private, optional Vue 3 bindings. Supply one headless `PresenceStore` and shared
+Optional Vue 3 bindings. Supply one headless `PresenceStore` and shared
 `PresenceUIOptions`. Geometry and all visuals use `@barocss/doc-sync-presence-ui`.
 
 ## Installation and package status
 
-This package is **private, version `0.0.0`, and not published to npm**. Use the
-repository workspaces or local tarballs, not a registry install of this name.
-Node **22.18 or later** is required for repository tooling. From the repository root:
+Install the public ESM package and its peers from npm. Use Node.js **22.18 or newer**:
 
 ```sh
-npm ci
-npm run build
-npm run test --workspace @barocss/doc-sync-presence-vue
+npm install @barocss/doc-sync-presence-vue @barocss/doc-sync @barocss/doc-sync-presence-ui vue@^3.5.22
 ```
 
-For a separate application, pack the required workspaces from this checkout:
+Use your framework's normal build setup.
 
-```sh
-mkdir -p artifacts
-npm pack --workspace @barocss/doc-sync --pack-destination artifacts
-npm pack --workspace @barocss/doc-sync-presence-ui --pack-destination artifacts
-npm pack --workspace @barocss/doc-sync-presence-vue --pack-destination artifacts
-```
-
-Install those generated `.tgz` files together in the consuming application. Required peers are
-`@barocss/doc-sync >=0.0.0 <0.1.0`,
-`@barocss/doc-sync-presence-ui >=0.0.0 <0.1.0`, and `vue ^3.5.22`.
-Use your framework’s normal build setup; these are ESM packages.
+Required peers: `@barocss/doc-sync ^0.1.1`, `@barocss/doc-sync-presence-ui ^0.1.1`, `vue ^3.5.22`.
 
 ## Usage
 

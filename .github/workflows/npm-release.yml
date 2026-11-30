@@ -37,6 +37,8 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run check:packages
+      - run: npm run check:release
+      - run: npm run check:readmes
 
   publish:
     needs: [verify]
@@ -93,8 +95,18 @@ jobs:
             doc-sync-presence-solid
           )
 
-          PACK_DIR="$RUNNER_TEMP/doc-sync-packs"
-          mkdir -p "$PACK_DIR"
+          # Reject empty or unknown filters before checking or publishing any package.
+          if [ "$PACKAGES_FILTER" != "all" ]; then
+            [[ "$PACKAGES_FILTER" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || { echo "Invalid package filter: $PACKAGES_FILTER" >&2; exit 1; }
+            IFS=',' read -r -a requested <<< "$PACKAGES_FILTER"
+            for candidate in "${requested[@]}"; do
+              found=false
+              for known in "${ALL_PKGS[@]}"; do
+                if [ "$candidate" = "$known" ]; then found=true; break; fi
+              done
+              "$found" || { echo "Unknown package filter: $candidate" >&2; exit 1; }
+            done
+          fi
 
           for dir in "${ALL_PKGS[@]}"; do
             if [ "$PACKAGES_FILTER" != "all" ] && [[ ",$PACKAGES_FILTER," != *",$dir,"* ]]; then
@@ -105,14 +117,44 @@ jobs:
             pkg_name=$(node -p "require('./packages/$dir/package.json').name")
             pkg_ver=$(node -p "require('./packages/$dir/package.json').version")
 
-            if npm view "${pkg_name}@${pkg_ver}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            # Publish the exact tarball installed and tested by check:packages.
+            tgz=$(node --input-type=module - "$dir" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {resolve} from 'node:path';
+          const dir = process.argv[2];
+          const receipt = JSON.parse(readFileSync('output/binding-packages/pack-consumers.json'));
+          assert.equal(receipt.status, 'PASS');
+          const packed = receipt.packages.find(item => item.name === dir);
+          assert(packed, `Missing verified tarball for ${dir}`);
+          const tarball = resolve('output/binding-packages', packed.filename);
+          const integrity = 'sha512-' + createHash('sha512').update(readFileSync(tarball)).digest('base64');
+          assert.equal(integrity, packed.integrity);
+          console.log(tarball);
+          NODE
+            )
+
+            if npm view "${pkg_name}@${pkg_ver}" version --json --registry=https://registry.npmjs.org > "$RUNNER_TEMP/npm-view.json" 2> "$RUNNER_TEMP/npm-view.err"; then
               echo "Already published: ${pkg_name}@${pkg_ver} — skipping"
               continue
             fi
+            # Authentication, network and registry failures must not trigger publication.
+            if ! node --input-type=module - "$RUNNER_TEMP/npm-view.json" <<'NODE'
+          import {readFileSync} from 'node:fs';
+          try {
+            const result = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+            process.exit(result.error?.code === 'E404' ? 0 : 1);
+          } catch { process.exit(1); }
+          NODE
+            then
+              cat "$RUNNER_TEMP/npm-view.err" >&2
+              cat "$RUNNER_TEMP/npm-view.json" >&2
+              exit 1
+            fi
 
-            tgz=$(cd "packages/$dir" && npm pack --pack-destination "$PACK_DIR" | tail -n 1)
             echo "Publishing ${pkg_name}@${pkg_ver} ($tgz) via OIDC..."
-            npm publish "$PACK_DIR/$tgz" --access public --provenance --registry=https://registry.npmjs.org
+            npm publish "$tgz" --access public --provenance --registry=https://registry.npmjs.org
 
             tag="${pkg_name}@${pkg_ver}"
             if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then

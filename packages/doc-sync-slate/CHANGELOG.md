@@ -1,5 +1,13 @@
 # @barocss/doc-sync-slate
 
+## 0.1.1
+
+### Patch Changes
+
+- Document public npm installation and prepare verified package artifacts for CI Trusted Publishing.
+- Updated dependencies
+  - @barocss/doc-sync@0.1.1
+
 ## 0.1.0
 
 ### Minor Changes

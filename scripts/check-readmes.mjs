@@ -9,11 +9,15 @@ const packages = readdirSync(resolve(root, 'packages')).filter(name => existsSyn
 const files = ['README.md', ...packages.map(name => `packages/${name}/README.md`)];
 for (const file of files) {
     const source = readFileSync(resolve(root, file), 'utf8');
-    assert(source.includes('0.0.0') && /private|unpublished/i.test(source), `${file}: explain development publication status`);
+    assert(/npm install @barocss\/doc-sync/.test(source), `${file}: public npm installation missing`);
+    assert(!/private[^\n]*0\.0\.0|unpublished[^\n]*0\.0\.0|>=0\.0\.0 <0\.1\.0/.test(source), `${file}: stale publication status or peer range`);
     if (file !== 'README.md') {
         const manifest = JSON.parse(readFileSync(resolve(root, dirname(file), 'package.json'), 'utf8'));
         assert(source.includes(manifest.name), `${file}: package name missing`);
-        for (const peer of Object.keys(manifest.peerDependencies ?? {})) assert(source.includes(peer), `${file}: peer ${peer} missing`);
+        for (const [peer, range] of Object.entries(manifest.peerDependencies ?? {})) {
+            assert(source.includes(peer), `${file}: peer ${peer} missing`);
+            assert(source.includes(range), `${file}: peer range ${peer}@${range} missing`);
+        }
     }
     for (const match of source.matchAll(/\]\(\s*([^\s)]+)\s*\)/g)) {
         const target = match[1];

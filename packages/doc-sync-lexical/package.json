@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -28,7 +28,7 @@
     }
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.1.0",
+    "@barocss/doc-sync": "^0.1.1",
     "lexical": "^0.52.0",
     "@lexical/rich-text": "^0.52.0",
     "@lexical/table": "^0.52.0"
