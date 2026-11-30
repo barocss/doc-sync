@@ -26,7 +26,7 @@ for (const name of names) cpSync(join(root, 'packages', name, 'CHANGELOG.md'), j
 cpSync(join(root, '.changeset'), join(directory, '.changeset'), {recursive: true});
 symlinkSync(join(root, 'node_modules'), join(directory, 'node_modules'), 'dir');
 const git = args => execFileSync('git', args, {cwd: directory, encoding: 'utf8', stdio: 'pipe'});
-git(['init', '-q']);
+git(['init', '-q', '-b', read(join(directory, '.changeset/config.json')).baseBranch]);
 git(['add', 'package.json', 'packages', 'apps', 'benchmarks', '.changeset']);
 git(['-c', 'user.name=Release rehearsal', '-c', 'user.email=rehearsal@example.invalid', 'commit', '-qm', 'Release rehearsal baseline']);
 const cli = join(root, 'node_modules/@changesets/cli/bin.js');
