@@ -7,6 +7,12 @@ export type AuthContext = {
     actor: string;
     docId: string;
     roles: ReadonlySet<DocumentRole>;
+    /** Optional tenant identifier populated by multi-tenant authenticators (e.g. Room JWT). */
+    tenantId?: string;
+    /** Optional project identifier within a tenant. */
+    projectId?: string;
+    /** Optional tenant-scoped storage/hub key (`tenantId:projectId:docId`). */
+    scopedDocId?: string;
 };
 
 export type AuthRequest = {
