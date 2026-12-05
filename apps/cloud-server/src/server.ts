@@ -5,6 +5,7 @@ import {extname, normalize, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
 import {
+    DESK_SESSION_COOKIE,
     DurableHubStore,
     GuardError,
     MemoryApiKeyStore,
@@ -25,7 +26,10 @@ import {
     createJwtAuthenticator,
     createStaticTokenAuthenticator,
     extractBearerToken,
+    parseCookieHeader,
+    signDeskSessionToken,
     signRoomJwt,
+    verifyDeskSessionToken,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
     AnchorRange,
@@ -74,6 +78,8 @@ export interface CloudServerOptions {
     jwtSecret?: string;
     /** Optional JWT issuer claim (default: `"doc-sync-cloud"`). */
     jwtIssuer?: string;
+    /** Optional HMAC secret for signing Channel Desk HttpOnly session cookies (defaults to jwtSecret or random boot secret). */
+    sessionSecret?: string;
     /** Optional tenant API keys for Control Plane endpoints (`/v1/rooms/:roomId/authorize`, `/v1/usage`). */
     apiKeys?: readonly TenantApiKeyConfig[];
     /** Optional static token grants for single-tenant auth (used when `jwtSecret` is unset). */
@@ -276,6 +282,11 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const startedAt = Date.now();
     const schema = options.schema ?? DEFAULT_CLOUD_SCHEMA;
     const jwtIssuer = options.jwtIssuer ?? "doc-sync-cloud";
+    const sessionSecret = options.sessionSecret ?? options.jwtSecret ?? (() => {
+        const b = new Uint8Array(32);
+        crypto.getRandomValues(b);
+        return [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+    })();
     let apiKeyStore: ApiKeyStore = options.apiKeyStore ?? new MemoryApiKeyStore();
     let auditLog: AuditLogStore = options.auditLog ?? new MemoryAuditLogStore();
     const meter = options.meter ?? new UsageMeter();
@@ -367,6 +378,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             authEnabled: authMode !== "open",
             jwtSecret: options.jwtSecret,
             jwtIssuer,
+            sessionSecret,
             apiKeyStore,
             auditLog,
         });
@@ -436,13 +448,30 @@ interface HttpContext {
     authEnabled: boolean;
     jwtSecret?: string;
     jwtIssuer: string;
+    sessionSecret: string;
     apiKeyStore: ApiKeyStore;
     auditLog: AuditLogStore;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-    res.writeHead(status, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string | string[]>): void {
+    res.writeHead(status, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...extraHeaders});
     res.end(JSON.stringify(body));
+}
+
+async function authenticateControlPlane(req: IncomingMessage, ctx: HttpContext): Promise<ApiKeyRecord | null> {
+    const bearer = extractBearerToken(req.headers.authorization);
+    if (bearer) {
+        return ctx.apiKeyStore.authenticate(bearer);
+    }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const sessionToken = cookies[DESK_SESSION_COOKIE];
+    if (!sessionToken) return null;
+    const claims = await verifyDeskSessionToken(ctx.sessionSecret, sessionToken);
+    if (!claims) return null;
+    const tenantKeys = await ctx.apiKeyStore.listKeys(claims.tenantId);
+    const activeKey = tenantKeys.find(k => k.id === claims.keyId && k.revokedAt === null);
+    if (!activeKey) return null;
+    return activeKey;
 }
 
 async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpContext): Promise<void> {
@@ -466,7 +495,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             if (!ctx.jwtSecret) {
                 throw new HttpError(503, "jwt_not_configured", "Room JWT signing is not enabled on this server");
             }
-            const apiKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+            const apiKey = await authenticateControlPlane(req, ctx);
             if (!apiKey) {
                 throw new HttpError(401, "unauthorized", "Valid tenant API key required");
             }
@@ -530,7 +559,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     if (req.method === "GET" && url.pathname === "/v1/usage") {
         let filterTenant: {tenantId: string; projectId: string} | null = null;
         if (await ctx.apiKeyStore.hasKeys()) {
-            const apiKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+            const apiKey = await authenticateControlPlane(req, ctx);
             if (!apiKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
                 return;
@@ -658,7 +687,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         try {
             let matchedKey: ApiKeyRecord | null = null;
             if (await ctx.apiKeyStore.hasKeys()) {
-                matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+                matchedKey = await authenticateControlPlane(req, ctx);
                 if (!matchedKey) {
                     throw new HttpError(401, "unauthorized", "Valid tenant API key required");
                 }
@@ -826,7 +855,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         try {
             let matchedKey: ApiKeyRecord | null = null;
             if (await ctx.apiKeyStore.hasKeys()) {
-                matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+                matchedKey = await authenticateControlPlane(req, ctx);
                 if (!matchedKey) {
                     throw new HttpError(401, "unauthorized", "Valid tenant API key required");
                 }
@@ -912,7 +941,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     if (req.method === "GET" && url.pathname === "/v1/audit-logs") {
         let matchedKey: ApiKeyRecord | null = null;
         if (await ctx.apiKeyStore.hasKeys()) {
-            matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+            matchedKey = await authenticateControlPlane(req, ctx);
             if (!matchedKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
                 return;
@@ -931,10 +960,128 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         return;
     }
 
+    if (req.method === "POST" && url.pathname === "/v1/desk/login") {
+        try {
+            const hasKeys = await ctx.apiKeyStore.hasKeys();
+            if (!hasKeys) {
+                sendJson(res, 200, {
+                    authenticated: true,
+                    mode: "open",
+                    session: {keyId: "open", name: "open-mode", tenantId: "default", projectId: "default", admin: true, expiresAt: null},
+                });
+                return;
+            }
+            const raw = await readJsonBody(req);
+            const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+            const rawKey = typeof body.apiKey === "string" && body.apiKey.trim()
+                ? body.apiKey.trim()
+                : extractBearerToken(req.headers.authorization);
+            const apiKey = await ctx.apiKeyStore.authenticate(rawKey);
+            if (!apiKey) {
+                throw new HttpError(401, "unauthorized", "Invalid or revoked tenant API key");
+            }
+            const ttlSec = body.ttlSec === undefined ? 8 * 3600 : Number(body.ttlSec);
+            if (!Number.isSafeInteger(ttlSec) || ttlSec < 60 || ttlSec > 7 * 86400) {
+                throw new HttpError(400, "invalid_ttl", "ttlSec must be an integer between 60 and 604800");
+            }
+            const signed = await signDeskSessionToken(
+                ctx.sessionSecret,
+                {
+                    keyId: apiKey.id,
+                    name: apiKey.name,
+                    tenantId: apiKey.tenantId,
+                    projectId: apiKey.projectId,
+                    admin: apiKey.admin,
+                },
+                ttlSec,
+            );
+            const isHttps = req.headers["x-forwarded-proto"] === "https";
+            const cookie = `${DESK_SESSION_COOKIE}=${encodeURIComponent(signed.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttlSec}${isHttps ? "; Secure" : ""}`;
+            await ctx.auditLog.record({
+                tenantId: apiKey.tenantId,
+                projectId: apiKey.projectId,
+                actor: apiKey.id,
+                action: "desk.login",
+                targetId: apiKey.id,
+                metadata: {ttlSec},
+            });
+            sendJson(
+                res,
+                200,
+                {
+                    authenticated: true,
+                    mode: "session",
+                    session: {
+                        keyId: apiKey.id,
+                        name: apiKey.name,
+                        tenantId: apiKey.tenantId,
+                        projectId: apiKey.projectId,
+                        admin: apiKey.admin,
+                        expiresAt: signed.claims.exp,
+                    },
+                },
+                {"set-cookie": cookie},
+            );
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
+        return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/desk/logout") {
+        const current = await authenticateControlPlane(req, ctx);
+        if (current) {
+            await ctx.auditLog.record({
+                tenantId: current.tenantId,
+                projectId: current.projectId,
+                actor: current.id,
+                action: "desk.logout",
+                targetId: current.id,
+            });
+        }
+        const isHttps = req.headers["x-forwarded-proto"] === "https";
+        const clearCookie = `${DESK_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? "; Secure" : ""}`;
+        sendJson(res, 200, {authenticated: false}, {"set-cookie": clearCookie});
+        return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/desk/session") {
+        const hasKeys = await ctx.apiKeyStore.hasKeys();
+        if (!hasKeys) {
+            sendJson(res, 200, {
+                authenticated: true,
+                mode: "open",
+                session: {keyId: "open", name: "open-mode", tenantId: "default", projectId: "default", admin: true, expiresAt: null},
+            });
+            return;
+        }
+        const matched = await authenticateControlPlane(req, ctx);
+        if (!matched) {
+            sendJson(res, 200, {authenticated: false, mode: "session", session: null});
+            return;
+        }
+        sendJson(res, 200, {
+            authenticated: true,
+            mode: "session",
+            session: {
+                keyId: matched.id,
+                name: matched.name,
+                tenantId: matched.tenantId,
+                projectId: matched.projectId,
+                admin: matched.admin,
+            },
+        });
+        return;
+    }
+
     if (req.method === "GET" && url.pathname === "/v1/desk/overview") {
         let matchedKey: ApiKeyRecord | null = null;
         if (await ctx.apiKeyStore.hasKeys()) {
-            matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+            matchedKey = await authenticateControlPlane(req, ctx);
             if (!matchedKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
                 return;
