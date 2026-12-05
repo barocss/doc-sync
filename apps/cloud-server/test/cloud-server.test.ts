@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {Client} from "../../../packages/doc-sync/src/client/index.ts";
 import {QuotaEnforcer, WebhookDispatcher, verifyWebhookSignature} from "../../../packages/doc-sync/src/server/index.ts";
 import {WebSocketTransport} from "../../../packages/doc-sync/src/sync/index.ts";
+import {parseCloudServerEnv} from "../src/env.ts";
 import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../src/server.ts";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2500): Promise<void> {
@@ -782,4 +783,30 @@ test("Channel Desk login/logout issues HttpOnly session cookies, authenticates C
     } finally {
         await app.close();
     }
+});
+
+test("parseCloudServerEnv parses SESSION_SECRET, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_MAP, and DOC_SYNC_DEFAULT_PLAN", () => {
+    const parsed = parseCloudServerEnv({
+        PORT: "9090",
+        HOST: "127.0.0.1",
+        DOC_SYNC_JWT_SECRET: "jwt-secret",
+        DOC_SYNC_SESSION_SECRET: "session-secret",
+        STRIPE_WEBHOOK_SECRET: "whsec_env_test",
+        STRIPE_PRICE_MAP: JSON.stringify({price_starter: "starter", price_pro: "pro"}),
+        DOC_SYNC_DEFAULT_PLAN: "starter",
+        DOC_SYNC_API_KEYS: JSON.stringify([{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}]),
+        COMPACT_EVERY: "32",
+    });
+    assert.equal(parsed.port, 9090);
+    assert.equal(parsed.host, "127.0.0.1");
+    assert.equal(parsed.options.sessionSecret, "session-secret");
+    assert.equal(parsed.options.stripeWebhookSecret, "whsec_env_test");
+    assert.deepEqual(parsed.options.stripePriceToPlan, {price_starter: "starter", price_pro: "pro"});
+    assert.equal(parsed.options.quota?.getQuota("any-tenant").plan, "starter");
+    assert.equal(parsed.options.compactEvery, 32);
+
+    assert.throws(
+        () => parseCloudServerEnv({STRIPE_PRICE_MAP: JSON.stringify({price_bad: "platinum"})}),
+        /free\|starter\|pro\|enterprise/,
+    );
 });
