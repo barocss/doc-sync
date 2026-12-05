@@ -128,3 +128,15 @@ export type {
     AgentParticipantOptions,
     StreamInsertOptions,
 } from "./agent-participant.ts";
+export {
+    MemoryApiKeyStore,
+    MemoryAuditLogStore,
+} from "./control-plane.ts";
+export type {
+    ApiKeyRecord,
+    AuditLogEntry,
+    CreateApiKeyInput,
+    IssuedApiKey,
+    RecordAuditInput,
+    SeedApiKeyInput,
+} from "./control-plane.ts";

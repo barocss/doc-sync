@@ -7,6 +7,8 @@ import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
 import {
     DurableHubStore,
     GuardError,
+    MemoryApiKeyStore,
+    MemoryAuditLogStore,
     MemoryStorageAdapter,
     MemoryThreadStore,
     PostgresStorageAdapter,
@@ -25,6 +27,7 @@ import {
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
     AnchorRange,
+    ApiKeyRecord,
     Authenticator,
     DocumentRole,
     QuotaEnforcer,
@@ -96,6 +99,8 @@ export interface CloudServerHandle {
     readonly meter: UsageMeter;
     readonly threads: ThreadStore;
     readonly webhooks: WebhookDispatcher;
+    readonly apiKeyStore: MemoryApiKeyStore;
+    readonly auditLog: MemoryAuditLogStore;
     readonly storageKind: "postgres" | "memory" | "custom";
     readonly authMode: "jwt" | "static" | "custom" | "open";
     listen(port?: number, host?: string): Promise<{port: number; host: string; url: string; wsUrl: string}>;
@@ -263,7 +268,11 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const startedAt = Date.now();
     const schema = options.schema ?? DEFAULT_CLOUD_SCHEMA;
     const jwtIssuer = options.jwtIssuer ?? "doc-sync-cloud";
-    const apiKeys = options.apiKeys ?? [];
+    const apiKeyStore = new MemoryApiKeyStore();
+    for (const entry of options.apiKeys ?? []) {
+        await apiKeyStore.seedKey(entry);
+    }
+    const auditLog = new MemoryAuditLogStore();
     const meter = options.meter ?? new UsageMeter();
     let threads: ThreadStore = options.threads ?? new MemoryThreadStore();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
@@ -339,7 +348,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             authEnabled: authMode !== "open",
             jwtSecret: options.jwtSecret,
             jwtIssuer,
-            apiKeys,
+            apiKeyStore,
+            auditLog,
         });
     });
 
@@ -363,6 +373,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         meter,
         threads,
         webhooks,
+        apiKeyStore,
+        auditLog,
         storageKind,
         authMode,
         async listen(port = 8080, host = "0.0.0.0") {
@@ -405,7 +417,8 @@ interface HttpContext {
     authEnabled: boolean;
     jwtSecret?: string;
     jwtIssuer: string;
-    apiKeys: readonly TenantApiKeyConfig[];
+    apiKeyStore: MemoryApiKeyStore;
+    auditLog: MemoryAuditLogStore;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -434,7 +447,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             if (!ctx.jwtSecret) {
                 throw new HttpError(503, "jwt_not_configured", "Room JWT signing is not enabled on this server");
             }
-            const apiKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+            const apiKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
             if (!apiKey) {
                 throw new HttpError(401, "unauthorized", "Valid tenant API key required");
             }
@@ -467,6 +480,14 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 ttlSec,
             });
 
+            ctx.auditLog.record({
+                tenantId: apiKey.tenantId,
+                projectId: apiKey.projectId,
+                actor: apiKey.id,
+                action: "room.authorized",
+                targetId: roomId,
+                metadata: {subject: signed.claims.sub, roles: signed.claims.roles},
+            });
             sendJson(res, 200, {
                 token: signed.token,
                 expiresAt: signed.claims.exp,
@@ -489,8 +510,8 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     if (req.method === "GET" && url.pathname === "/v1/usage") {
         let filterTenant: {tenantId: string; projectId: string} | null = null;
-        if (ctx.apiKeys.length > 0) {
-            const apiKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+        if (ctx.apiKeyStore.size > 0) {
+            const apiKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
             if (!apiKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
                 return;
@@ -616,9 +637,9 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     const webhookRetryMatch = /^\/v1\/webhooks\/deliveries\/([^/]+)\/retry$/.exec(url.pathname);
     if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch || webhookRetryMatch) {
         try {
-            let matchedKey: TenantApiKeyConfig | null = null;
-            if (ctx.apiKeys.length > 0) {
-                matchedKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+            let matchedKey: ApiKeyRecord | null = null;
+            if (ctx.apiKeyStore.size > 0) {
+                matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
                 if (!matchedKey) {
                     throw new HttpError(401, "unauthorized", "Valid tenant API key required");
                 }
@@ -679,6 +700,14 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 if (ctx.webhookOutbox) {
                     await ctx.webhookOutbox.saveSubscription(sub);
                 }
+                ctx.auditLog.record({
+                    tenantId,
+                    projectId,
+                    actor: matchedKey?.id ?? "open",
+                    action: "webhook.created",
+                    targetId: sub.id,
+                    metadata: {url: sub.url, events: sub.events},
+                });
                 sendJson(res, 201, {
                     subscription: {
                         id: sub.id,
@@ -700,6 +729,13 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(404, "webhook_not_found", `Webhook "${id}" not found`);
                 }
                 ctx.webhooks.removeSubscription(id);
+                ctx.auditLog.record({
+                    tenantId: existing.tenantId,
+                    projectId: existing.projectId ?? projectId,
+                    actor: matchedKey?.id ?? "open",
+                    action: "webhook.deleted",
+                    targetId: id,
+                });
                 sendJson(res, 200, {deleted: true, id});
                 return;
             }
@@ -722,6 +758,13 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 });
                 const deliveries = await ctx.webhooks.deliverDue();
                 const matched = deliveries.filter(d => d.subscriptionId === existing.id);
+                ctx.auditLog.record({
+                    tenantId: existing.tenantId,
+                    projectId: existing.projectId ?? projectId,
+                    actor: matchedKey?.id ?? "open",
+                    action: "webhook.tested",
+                    targetId: id,
+                });
                 sendJson(res, 200, {deliveries: matched});
                 return;
             }
@@ -735,6 +778,14 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(404, "delivery_not_found", `Webhook delivery "${deliveryId}" not found`);
                 }
                 const updated = await ctx.webhooks.retryDelivery(deliveryId);
+                ctx.auditLog.record({
+                    tenantId: existing.event.tenantId,
+                    projectId: existing.event.projectId,
+                    actor: matchedKey?.id ?? "open",
+                    action: "webhook.retried",
+                    targetId: deliveryId,
+                    metadata: {status: updated?.status ?? null},
+                });
                 sendJson(res, 200, {delivery: updated});
                 return;
             }
@@ -750,10 +801,121 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         }
     }
 
+    const keyIdMatch = /^\/v1\/keys\/([^/]+)$/.exec(url.pathname);
+    const keyRotateMatch = /^\/v1\/keys\/([^/]+)\/rotate$/.exec(url.pathname);
+    if (url.pathname === "/v1/keys" || keyIdMatch || keyRotateMatch) {
+        try {
+            let matchedKey: ApiKeyRecord | null = null;
+            if (ctx.apiKeyStore.size > 0) {
+                matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+                if (!matchedKey) {
+                    throw new HttpError(401, "unauthorized", "Valid tenant API key required");
+                }
+            }
+            const tenantId = matchedKey ? matchedKey.tenantId : "default";
+            const projectId = matchedKey ? matchedKey.projectId : "default";
+            const isAdmin = Boolean(matchedKey?.admin);
+
+            if (url.pathname === "/v1/keys" && req.method === "GET") {
+                sendJson(res, 200, {keys: ctx.apiKeyStore.listKeys(isAdmin ? undefined : tenantId)});
+                return;
+            }
+
+            if (url.pathname === "/v1/keys" && req.method === "POST") {
+                const raw = await readJsonBody(req);
+                const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+                const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "api-key";
+                const targetTenant = isAdmin && typeof body.tenantId === "string" && body.tenantId.trim() ? body.tenantId.trim() : tenantId;
+                const targetProject = isAdmin && typeof body.projectId === "string" && body.projectId.trim() ? body.projectId.trim() : projectId;
+                const targetAdmin = isAdmin && body.admin === true;
+                const issued = await ctx.apiKeyStore.createKey({
+                    name,
+                    tenantId: targetTenant,
+                    projectId: targetProject,
+                    admin: targetAdmin,
+                });
+                ctx.auditLog.record({
+                    tenantId: targetTenant,
+                    projectId: targetProject,
+                    actor: matchedKey?.id ?? "open",
+                    action: "api_key.created",
+                    targetId: issued.record.id,
+                    metadata: {name: issued.record.name, prefix: issued.record.prefix},
+                });
+                sendJson(res, 201, {key: issued.record, rawKey: issued.rawKey});
+                return;
+            }
+
+            if (keyRotateMatch && req.method === "POST") {
+                const id = decodeURIComponent(keyRotateMatch[1]);
+                const rotated = await ctx.apiKeyStore.rotateKey(id, isAdmin ? undefined : tenantId);
+                if (!rotated) {
+                    throw new HttpError(404, "key_not_found", `API key "${id}" not found`);
+                }
+                ctx.auditLog.record({
+                    tenantId: rotated.record.tenantId,
+                    projectId: rotated.record.projectId,
+                    actor: matchedKey?.id ?? "open",
+                    action: "api_key.rotated",
+                    targetId: id,
+                    metadata: {newKeyId: rotated.record.id, prefix: rotated.record.prefix},
+                });
+                sendJson(res, 200, {key: rotated.record, rawKey: rotated.rawKey});
+                return;
+            }
+
+            if (keyIdMatch && req.method === "DELETE") {
+                const id = decodeURIComponent(keyIdMatch[1]);
+                const revoked = ctx.apiKeyStore.revokeKey(id, isAdmin ? undefined : tenantId);
+                if (!revoked) {
+                    throw new HttpError(404, "key_not_found", `API key "${id}" not found`);
+                }
+                ctx.auditLog.record({
+                    tenantId: revoked.tenantId,
+                    projectId: revoked.projectId,
+                    actor: matchedKey?.id ?? "open",
+                    action: "api_key.revoked",
+                    targetId: id,
+                });
+                sendJson(res, 200, {key: revoked});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+            return;
+        }
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/audit-logs") {
+        let matchedKey: ApiKeyRecord | null = null;
+        if (ctx.apiKeyStore.size > 0) {
+            matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
+            if (!matchedKey) {
+                sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
+                return;
+            }
+        }
+        const isAdmin = Boolean(matchedKey?.admin);
+        const action = url.searchParams.get("action") ?? undefined;
+        const limitParam = url.searchParams.get("limit");
+        const limit = limitParam ? Number(limitParam) : 50;
+        const entries = ctx.auditLog.list({
+            tenantId: matchedKey && !isAdmin ? matchedKey.tenantId : undefined,
+            action,
+            limit: Number.isFinite(limit) ? limit : 50,
+        });
+        sendJson(res, 200, {entries});
+        return;
+    }
+
     if (req.method === "GET" && url.pathname === "/v1/desk/overview") {
-        let matchedKey: TenantApiKeyConfig | null = null;
-        if (ctx.apiKeys.length > 0) {
-            matchedKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+        let matchedKey: ApiKeyRecord | null = null;
+        if (ctx.apiKeyStore.size > 0) {
+            matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
             if (!matchedKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
                 return;
