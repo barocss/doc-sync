@@ -16,6 +16,7 @@ import type {
     TokenBucketRateLimiter,
 } from "./guard.ts";
 import type {HubOptions} from "./hub.ts";
+import type {UsageMeter} from "./metering.ts";
 import type {DurableHubStore} from "./storage.ts";
 
 const UTF8_ENCODER = new TextEncoder();
@@ -48,6 +49,8 @@ export interface WsRoomHandlerOptions {
     payloadLimits?: Partial<PayloadLimits>;
     /** Maximum serialized frame size in bytes (default: 512 KiB). */
     maxFrameBytes?: number;
+    /** Optional in-memory batch usage meter for multi-tenant connection and op tracking. */
+    meter?: UsageMeter;
 }
 
 type SessionState = {
@@ -71,6 +74,7 @@ export class WsRoomHandler {
     private readonly presenceLimiter?: TokenBucketRateLimiter;
     private readonly payloadLimits?: Partial<PayloadLimits>;
     private readonly maxFrameBytes: number;
+    private readonly meter?: UsageMeter;
     private readonly activeSessions = new Set<MessageSocket>();
 
     constructor(options: WsRoomHandlerOptions) {
@@ -81,6 +85,7 @@ export class WsRoomHandler {
         this.presenceLimiter = options.presenceLimiter;
         this.payloadLimits = options.payloadLimits;
         this.maxFrameBytes = options.maxFrameBytes ?? 512 * 1024;
+        this.meter = options.meter;
     }
 
     /** Number of currently connected sockets. */
@@ -112,6 +117,7 @@ export class WsRoomHandler {
                 const current = session;
                 session = null;
                 current.unsubscribe();
+                this.meter?.recordConnectionClose(current.auth.tenantId ?? "default", current.auth.projectId ?? "default");
                 if (!current.left) {
                     current.left = true;
                     void this.store.open(current.docId).then(hub => {
@@ -185,7 +191,8 @@ export class WsRoomHandler {
                     return;
                 }
 
-                const hub = await this.store.open(frame.docId, this.hubOptions?.(frame.docId));
+                const effectiveDocId = auth.scopedDocId ?? frame.docId;
+                const hub = await this.store.open(effectiveDocId, this.hubOptions?.(effectiveDocId));
                 if (closed) return;
 
                 if (frame.schemaVersion && hub.schemaVersion && frame.schemaVersion !== hub.schemaVersion) {
@@ -210,12 +217,13 @@ export class WsRoomHandler {
                 });
 
                 session = {
-                    docId: frame.docId,
+                    docId: effectiveDocId,
                     actor: frame.actor,
                     auth,
                     unsubscribe,
                     left: false,
                 };
+                this.meter?.recordConnectionOpen(auth.tenantId ?? "default", auth.projectId ?? "default", effectiveDocId);
 
                 sendFrame({type: "event", event: hello});
                 for (const envelope of backlog) {
@@ -248,6 +256,12 @@ export class WsRoomHandler {
                         }
                         hub.submit(frame.change);
                     });
+                    this.meter?.recordOps(
+                        session.auth.tenantId ?? "default",
+                        session.auth.projectId ?? "default",
+                        session.docId,
+                        frame.change.ops.length,
+                    );
                     sendFrame({type: "ok", requestId: frame.requestId});
                 } catch (error) {
                     this.sendError(sendFrame, error, frame.requestId);
