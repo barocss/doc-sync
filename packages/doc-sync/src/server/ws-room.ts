@@ -17,6 +17,7 @@ import type {
 } from "./guard.ts";
 import type {HubOptions} from "./hub.ts";
 import type {UsageMeter} from "./metering.ts";
+import type {QuotaEnforcer} from "./quota.ts";
 import type {DurableHubStore} from "./storage.ts";
 
 const UTF8_ENCODER = new TextEncoder();
@@ -51,6 +52,8 @@ export interface WsRoomHandlerOptions {
     maxFrameBytes?: number;
     /** Optional in-memory batch usage meter for multi-tenant connection and op tracking. */
     meter?: UsageMeter;
+    /** Optional plan quota enforcer for concurrent connections. */
+    quota?: QuotaEnforcer;
 }
 
 type SessionState = {
@@ -75,6 +78,7 @@ export class WsRoomHandler {
     private readonly payloadLimits?: Partial<PayloadLimits>;
     private readonly maxFrameBytes: number;
     private readonly meter?: UsageMeter;
+    private readonly quota?: QuotaEnforcer;
     private readonly activeSessions = new Set<MessageSocket>();
 
     constructor(options: WsRoomHandlerOptions) {
@@ -86,6 +90,7 @@ export class WsRoomHandler {
         this.payloadLimits = options.payloadLimits;
         this.maxFrameBytes = options.maxFrameBytes ?? 512 * 1024;
         this.meter = options.meter;
+        this.quota = options.quota;
     }
 
     /** Number of currently connected sockets. */
@@ -185,9 +190,11 @@ export class WsRoomHandler {
 
                 try {
                     assertRole(auth, "read");
+                    this.quota?.assertConnectionAllowed(auth.tenantId ?? "default", auth.projectId ?? "default");
                 } catch (error) {
                     this.sendError(sendFrame, error);
-                    socket.close(4003, "forbidden");
+                    const code = error instanceof GuardError && error.status === 429 ? 4029 : 4003;
+                    socket.close(code, code === 4029 ? "quota_exceeded" : "forbidden");
                     return;
                 }
 
