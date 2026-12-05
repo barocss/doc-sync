@@ -22,3 +22,22 @@ export type {ClientEngine, ClientEngineFactory, EngineReceiveResult, EngineEditi
 
 export type {ActorProfile, ResolvedActorProfile, ProfileJSON} from "../client/profile.ts";
 export type {PresenceInput} from "./protocol.ts";
+export {
+    SOCKET_READY_STATE,
+    isSupportedWsProtocol,
+    parseWsClientFrame,
+    parseWsServerFrame,
+} from "./ws-protocol.ts";
+export type {MessageSocket, WsClientFrame, WsServerFrame} from "./ws-protocol.ts";
+export {WebSocketTransport} from "./ws-transport.ts";
+export type {WebSocketTransportOptions} from "./ws-transport.ts";
+export {
+    RtcDataChannelSocket,
+    createWebRtcTransport,
+    isRtcDataChannelLike,
+} from "./webrtc-socket.ts";
+export type {
+    RtcDataChannelLike,
+    RtcDataChannelSocketOptions,
+    WebRtcTransportOptions,
+} from "./webrtc-socket.ts";
