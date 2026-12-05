@@ -11,6 +11,8 @@ import {
     MemoryAuditLogStore,
     MemoryStorageAdapter,
     MemoryThreadStore,
+    PostgresApiKeyStore,
+    PostgresAuditLogStore,
     PostgresStorageAdapter,
     PostgresThreadStore,
     PostgresWebhookOutbox,
@@ -28,6 +30,8 @@ import {
 import type {
     AnchorRange,
     ApiKeyRecord,
+    ApiKeyStore,
+    AuditLogStore,
     Authenticator,
     DocumentRole,
     QuotaEnforcer,
@@ -86,6 +90,10 @@ export interface CloudServerOptions {
     webhooks?: WebhookDispatcher;
     /** Optional initial webhook subscriptions when `webhooks` is not provided. */
     webhookSubscriptions?: readonly WebhookSubscription[];
+    /** Optional custom ApiKeyStore (defaults to PostgresApiKeyStore when databaseUrl is set, else MemoryApiKeyStore). */
+    apiKeyStore?: ApiKeyStore;
+    /** Optional custom AuditLogStore (defaults to PostgresAuditLogStore when databaseUrl is set, else MemoryAuditLogStore). */
+    auditLog?: AuditLogStore;
     /** Automatic checkpoint compaction interval (default: 64). */
     compactEvery?: number;
     /** Schema applied to rooms opened by this server. */
@@ -99,8 +107,8 @@ export interface CloudServerHandle {
     readonly meter: UsageMeter;
     readonly threads: ThreadStore;
     readonly webhooks: WebhookDispatcher;
-    readonly apiKeyStore: MemoryApiKeyStore;
-    readonly auditLog: MemoryAuditLogStore;
+    readonly apiKeyStore: ApiKeyStore;
+    readonly auditLog: AuditLogStore;
     readonly storageKind: "postgres" | "memory" | "custom";
     readonly authMode: "jwt" | "static" | "custom" | "open";
     listen(port?: number, host?: string): Promise<{port: number; host: string; url: string; wsUrl: string}>;
@@ -268,11 +276,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const startedAt = Date.now();
     const schema = options.schema ?? DEFAULT_CLOUD_SCHEMA;
     const jwtIssuer = options.jwtIssuer ?? "doc-sync-cloud";
-    const apiKeyStore = new MemoryApiKeyStore();
-    for (const entry of options.apiKeys ?? []) {
-        await apiKeyStore.seedKey(entry);
-    }
-    const auditLog = new MemoryAuditLogStore();
+    let apiKeyStore: ApiKeyStore = options.apiKeyStore ?? new MemoryApiKeyStore();
+    let auditLog: AuditLogStore = options.auditLog ?? new MemoryAuditLogStore();
     const meter = options.meter ?? new UsageMeter();
     let threads: ThreadStore = options.threads ?? new MemoryThreadStore();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
@@ -296,6 +301,16 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             await pgThreads.ensureSchema();
             threads = pgThreads;
         }
+        if (!options.apiKeyStore) {
+            const pgKeys = new PostgresApiKeyStore({sql: pg.sql});
+            await pgKeys.ensureSchema();
+            apiKeyStore = pgKeys;
+        }
+        if (!options.auditLog) {
+            const pgAudit = new PostgresAuditLogStore({sql: pg.sql});
+            await pgAudit.ensureSchema();
+            auditLog = pgAudit;
+        }
         webhookOutbox = new PostgresWebhookOutbox({sql: pg.sql});
         await webhookOutbox.ensureSchema();
         for (const persisted of await webhookOutbox.listSubscriptions()) {
@@ -304,6 +319,10 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     } else {
         storage = new MemoryStorageAdapter();
         storageKind = "memory";
+    }
+
+    for (const entry of options.apiKeys ?? []) {
+        await apiKeyStore.seedKey(entry);
     }
 
     const store = new DurableHubStore(storage, {compactEvery: options.compactEvery ?? 64});
@@ -417,8 +436,8 @@ interface HttpContext {
     authEnabled: boolean;
     jwtSecret?: string;
     jwtIssuer: string;
-    apiKeyStore: MemoryApiKeyStore;
-    auditLog: MemoryAuditLogStore;
+    apiKeyStore: ApiKeyStore;
+    auditLog: AuditLogStore;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -480,7 +499,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 ttlSec,
             });
 
-            ctx.auditLog.record({
+            await ctx.auditLog.record({
                 tenantId: apiKey.tenantId,
                 projectId: apiKey.projectId,
                 actor: apiKey.id,
@@ -510,7 +529,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     if (req.method === "GET" && url.pathname === "/v1/usage") {
         let filterTenant: {tenantId: string; projectId: string} | null = null;
-        if (ctx.apiKeyStore.size > 0) {
+        if (await ctx.apiKeyStore.hasKeys()) {
             const apiKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
             if (!apiKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
@@ -638,7 +657,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch || webhookRetryMatch) {
         try {
             let matchedKey: ApiKeyRecord | null = null;
-            if (ctx.apiKeyStore.size > 0) {
+            if (await ctx.apiKeyStore.hasKeys()) {
                 matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
                 if (!matchedKey) {
                     throw new HttpError(401, "unauthorized", "Valid tenant API key required");
@@ -700,7 +719,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 if (ctx.webhookOutbox) {
                     await ctx.webhookOutbox.saveSubscription(sub);
                 }
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId,
                     projectId,
                     actor: matchedKey?.id ?? "open",
@@ -729,7 +748,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(404, "webhook_not_found", `Webhook "${id}" not found`);
                 }
                 ctx.webhooks.removeSubscription(id);
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId: existing.tenantId,
                     projectId: existing.projectId ?? projectId,
                     actor: matchedKey?.id ?? "open",
@@ -758,7 +777,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 });
                 const deliveries = await ctx.webhooks.deliverDue();
                 const matched = deliveries.filter(d => d.subscriptionId === existing.id);
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId: existing.tenantId,
                     projectId: existing.projectId ?? projectId,
                     actor: matchedKey?.id ?? "open",
@@ -778,7 +797,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(404, "delivery_not_found", `Webhook delivery "${deliveryId}" not found`);
                 }
                 const updated = await ctx.webhooks.retryDelivery(deliveryId);
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId: existing.event.tenantId,
                     projectId: existing.event.projectId,
                     actor: matchedKey?.id ?? "open",
@@ -806,7 +825,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     if (url.pathname === "/v1/keys" || keyIdMatch || keyRotateMatch) {
         try {
             let matchedKey: ApiKeyRecord | null = null;
-            if (ctx.apiKeyStore.size > 0) {
+            if (await ctx.apiKeyStore.hasKeys()) {
                 matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
                 if (!matchedKey) {
                     throw new HttpError(401, "unauthorized", "Valid tenant API key required");
@@ -817,7 +836,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             const isAdmin = Boolean(matchedKey?.admin);
 
             if (url.pathname === "/v1/keys" && req.method === "GET") {
-                sendJson(res, 200, {keys: ctx.apiKeyStore.listKeys(isAdmin ? undefined : tenantId)});
+                sendJson(res, 200, {keys: await ctx.apiKeyStore.listKeys(isAdmin ? undefined : tenantId)});
                 return;
             }
 
@@ -834,7 +853,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     projectId: targetProject,
                     admin: targetAdmin,
                 });
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId: targetTenant,
                     projectId: targetProject,
                     actor: matchedKey?.id ?? "open",
@@ -852,7 +871,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 if (!rotated) {
                     throw new HttpError(404, "key_not_found", `API key "${id}" not found`);
                 }
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId: rotated.record.tenantId,
                     projectId: rotated.record.projectId,
                     actor: matchedKey?.id ?? "open",
@@ -866,11 +885,11 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
             if (keyIdMatch && req.method === "DELETE") {
                 const id = decodeURIComponent(keyIdMatch[1]);
-                const revoked = ctx.apiKeyStore.revokeKey(id, isAdmin ? undefined : tenantId);
+                const revoked = await ctx.apiKeyStore.revokeKey(id, isAdmin ? undefined : tenantId);
                 if (!revoked) {
                     throw new HttpError(404, "key_not_found", `API key "${id}" not found`);
                 }
-                ctx.auditLog.record({
+                await ctx.auditLog.record({
                     tenantId: revoked.tenantId,
                     projectId: revoked.projectId,
                     actor: matchedKey?.id ?? "open",
@@ -892,7 +911,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     if (req.method === "GET" && url.pathname === "/v1/audit-logs") {
         let matchedKey: ApiKeyRecord | null = null;
-        if (ctx.apiKeyStore.size > 0) {
+        if (await ctx.apiKeyStore.hasKeys()) {
             matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
             if (!matchedKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
@@ -903,7 +922,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         const action = url.searchParams.get("action") ?? undefined;
         const limitParam = url.searchParams.get("limit");
         const limit = limitParam ? Number(limitParam) : 50;
-        const entries = ctx.auditLog.list({
+        const entries = await ctx.auditLog.list({
             tenantId: matchedKey && !isAdmin ? matchedKey.tenantId : undefined,
             action,
             limit: Number.isFinite(limit) ? limit : 50,
@@ -914,7 +933,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     if (req.method === "GET" && url.pathname === "/v1/desk/overview") {
         let matchedKey: ApiKeyRecord | null = null;
-        if (ctx.apiKeyStore.size > 0) {
+        if (await ctx.apiKeyStore.hasKeys()) {
             matchedKey = await ctx.apiKeyStore.authenticate(extractBearerToken(req.headers.authorization));
             if (!matchedKey) {
                 sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
