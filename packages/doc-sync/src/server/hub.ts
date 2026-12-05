@@ -1,5 +1,6 @@
 import {keyOf} from "../crdt/ticket.ts";
 import {Doc} from "../crdt/doc.ts";
+import type {Snapshot} from "../crdt/doc.ts";
 import {assertCompatibleSchema, schemaVersion, sha256} from "../crdt/schema-version.ts";
 import type {Schema} from "../crdt/schema.ts";
 import {requiredDocumentCapabilities, PROTOCOL_VERSION} from "../sync/protocol.ts";
@@ -26,6 +27,26 @@ export type ConditionalSettlement = {status: "accepted"; generation: string; ser
     | {status: "not_applied"; generation: string; requestDigest: string; changeDigest: string; sealId: string}
     | {status: "unknown"};
 type RecoveryState = {era: number; active: Array<{actor: string; reservationId: string; pin: number}>};
+
+/** Atomic hub checkpoint for durable restart (preserving epoch) and log prefix truncation. */
+export type HubCheckpoint = {
+    format: "doc-sync-hub-checkpoint-v1";
+    epoch: string;
+    generation: string | null;
+    serverSeq: number;
+    schemaVersion: string | null;
+    schema: Schema | null;
+    snapshot: Snapshot;
+    lastSeq: Array<[string, number]>;
+    delSeq: Array<[string, number]>;
+    lastGc: number;
+    reservationEra: number;
+    recoveryPins: Array<[string, number]>;
+    releasedRecoveryPins: string[];
+    acceptedChanges: Array<[string, {serverSeq: number; digest: string}]>;
+    conditionalReceipts: Array<{base: ConditionalBase; change: Change; serverSeq: number}>;
+    conditionalSeals: ConditionalSeal[];
+};
 
 /** Unversioned identifiers predate compaction and belong to era zero. */
 function reservationEra(id: string): number | null {
@@ -67,13 +88,16 @@ export type HubOptions = {
 
 export class DocHub {
     /** A restart gets a new epoch; clients with unconfirmed edits must stop safely. */
-    epoch = crypto.randomUUID();
+    epoch: string = crypto.randomUUID();
     generation: string | null;
     doc: Doc;
     log: Envelope[] = [];
+    /** Number of leading log entries compacted into a durable checkpoint. */
+    private baseSeq = 0;
     private readonly lastSeq = new Map<string, number>();
     private readonly conditionalSeals = new Map<string, ConditionalSeal>();
     private readonly acceptedChanges = new Map<string, number>();
+    private readonly acceptedDigests = new Map<string, string>();
     private readonly conditionalReceipts = new Map<string, {base: ConditionalBase; change: Change; serverSeq: number}>();
     /** 지우기 연산 이름표 → 그 지우기가 들어간 서버 번호 */
     private readonly delSeq = new Map<string, number>();
@@ -125,7 +149,23 @@ export class DocHub {
     }
 
     get serverSeq(): number {
-        return this.log.length;
+        return this.baseSeq + this.log.length;
+    }
+
+    /** Highest serverSeq that has been truncated from the in-memory log prefix. */
+    get logBaseSeq(): number {
+        return this.baseSeq;
+    }
+
+    private envelopeAt(serverSeq: number): Envelope | undefined {
+        return serverSeq > this.baseSeq ? this.log[serverSeq - this.baseSeq - 1] : undefined;
+    }
+
+    private matchesAcceptedChange(key: string, acceptedSeq: number, change: Change): boolean {
+        const retained = this.envelopeAt(acceptedSeq)?.change;
+        if (retained) return JSON.stringify(retained) === JSON.stringify(change);
+        const digest = this.acceptedDigests.get(key);
+        return !!digest && digest === sha256(JSON.stringify(change));
     }
 
     readonly seqOf = (delKey: string): number | undefined => this.delSeq.get(delKey);
@@ -139,8 +179,9 @@ export class DocHub {
         const last = this.lastSeq.get(change.actor) ?? 0;
 
         if (change.seq <= last) {
-            const accepted = this.acceptedChanges.get(JSON.stringify([change.actor, change.seq]));
-            if (!accepted || JSON.stringify(this.log[accepted - 1]?.change) !== JSON.stringify(change)) throw new Error("change_conflict");
+            const key = JSON.stringify([change.actor, change.seq]);
+            const accepted = this.acceptedChanges.get(key);
+            if (!accepted || !this.matchesAcceptedChange(key, accepted, change)) throw new Error("change_conflict");
             return null;
         }
 
@@ -161,8 +202,9 @@ export class DocHub {
         if (retainedProblem) throw new Error(retainedProblem);
         this.validateChange?.(this.doc, change);
         // Hash only the owned, validated payload. Serializing an untrusted body can invoke accessors.
-        if (this.conditionalSeals.size > 0 && this.conditionalSeals.has(JSON.stringify([change.actor, change.seq, sha256(JSON.stringify(change))]))) throw new Error("conditional_sealed");
-        const envelope: Envelope = {serverSeq: this.log.length + 1, change};
+        const changeDigest = sha256(JSON.stringify(change));
+        if (this.conditionalSeals.size > 0 && this.conditionalSeals.has(JSON.stringify([change.actor, change.seq, changeDigest]))) throw new Error("conditional_sealed");
+        const envelope: Envelope = {serverSeq: this.serverSeq + 1, change};
         // Persist before changing the document or claiming an accepted request.
         // An I/O failure must leave the revision available for an exact retry.
         this.onAppend?.(structuredClone(envelope), conditionalBase ? structuredClone(conditionalBase) : undefined);
@@ -174,7 +216,9 @@ export class DocHub {
             for (const [key, seal] of this.conditionalSeals) {
                 if (seal.change.actor === change.actor && seal.change.seq <= change.seq) this.conditionalSeals.delete(key);
             }
-            this.acceptedChanges.set(JSON.stringify([change.actor, change.seq]), envelope.serverSeq);
+            const acceptedKey = JSON.stringify([change.actor, change.seq]);
+            this.acceptedChanges.set(acceptedKey, envelope.serverSeq);
+            this.acceptedDigests.set(acceptedKey, changeDigest);
             if (conditionalBase) this.conditionalReceipts.set(JSON.stringify([change.actor, change.seq]), {
                 base: structuredClone(conditionalBase), change: structuredClone(change), serverSeq: envelope.serverSeq,
             });
@@ -267,8 +311,9 @@ export class DocHub {
     findChangeReceipt(generation: string, change: Change): {status: "accepted"; generation: string; serverSeq: number} | {status: "unknown"} {
         this.validatePayload?.(change);
         if (!this.generation || generation !== this.generation) return {status: "unknown"};
-        const serverSeq = this.acceptedChanges.get(JSON.stringify([change.actor, change.seq]));
-        if (!serverSeq || JSON.stringify(this.log[serverSeq - 1]?.change) !== JSON.stringify(change)) return {status: "unknown"};
+        const key = JSON.stringify([change.actor, change.seq]);
+        const serverSeq = this.acceptedChanges.get(key);
+        if (!serverSeq || !this.matchesAcceptedChange(key, serverSeq, change)) return {status: "unknown"};
         return {status: "accepted", generation: this.generation, serverSeq};
     }
 
@@ -477,7 +522,7 @@ export class DocHub {
             return null;
         }
 
-        const envelope: Envelope = {serverSeq: this.log.length + 1, gc: f};
+        const envelope: Envelope = {serverSeq: this.serverSeq + 1, gc: f};
         // Keep the document and frontier unchanged until durable storage accepts
         // the GC record, just as for an ordinary change.
         this.onAppend?.(structuredClone(envelope));
@@ -500,18 +545,106 @@ export class DocHub {
         }
         this.doc.compact(frontier, this.seqOf);
         this.lastGc = frontier;
-        this.append({serverSeq: this.log.length + 1, gc: frontier}, false);
+        this.append({serverSeq: this.serverSeq + 1, gc: frontier}, false);
+    }
+
+    // ── 체크포인트 · 로그 절삭 ───────────────────────────────────────────
+
+    /** Capture an authoritative checkpoint for durable restart and log truncation. */
+    checkpoint(): HubCheckpoint {
+        const acceptedChanges: Array<[string, {serverSeq: number; digest: string}]> = [];
+        for (const [key, serverSeq] of this.acceptedChanges) {
+            const digest = this.acceptedDigests.get(key) ?? sha256(JSON.stringify(this.envelopeAt(serverSeq)?.change ?? null));
+            acceptedChanges.push([key, {serverSeq, digest}]);
+        }
+        return structuredClone({
+            format: "doc-sync-hub-checkpoint-v1" as const,
+            epoch: this.epoch,
+            generation: this.generation,
+            serverSeq: this.serverSeq,
+            schemaVersion: this.schemaVersion,
+            schema: this.schema,
+            snapshot: this.doc.snapshot(),
+            lastSeq: [...this.lastSeq],
+            delSeq: [...this.delSeq],
+            lastGc: this.lastGc,
+            reservationEra: this.reservationEra,
+            recoveryPins: [...this.recoveryPins],
+            releasedRecoveryPins: [...this.releasedRecoveryPins],
+            acceptedChanges,
+            conditionalReceipts: this.recoveryReceiptState(),
+            conditionalSeals: [...this.conditionalSeals.values()],
+        });
+    }
+
+    /** Restore a hub from a durable checkpoint, preserving epoch and log base sequence. */
+    static fromCheckpoint(checkpoint: HubCheckpoint, options: HubOptions = {}): DocHub {
+        if (!checkpoint || checkpoint.format !== "doc-sync-hub-checkpoint-v1") {
+            throw new Error("Unsupported hub checkpoint format");
+        }
+        if (typeof checkpoint.epoch !== "string" || !checkpoint.epoch) {
+            throw new Error("Invalid hub checkpoint epoch");
+        }
+        if (!Number.isSafeInteger(checkpoint.serverSeq) || checkpoint.serverSeq < 0) {
+            throw new Error("Invalid hub checkpoint serverSeq");
+        }
+        if (!Number.isSafeInteger(checkpoint.lastGc) || checkpoint.lastGc < 0 || checkpoint.lastGc > checkpoint.serverSeq) {
+            throw new Error("Invalid hub checkpoint lastGc");
+        }
+        const selectedSchema = options.schema !== undefined ? options.schema : checkpoint.schema;
+        const hub = new DocHub({...options, schema: selectedSchema, generation: checkpoint.generation});
+        if (hub.schemaVersion !== checkpoint.schemaVersion) {
+            throw new Error("Hub checkpoint schemaVersion mismatch");
+        }
+        hub.epoch = checkpoint.epoch;
+        hub.baseSeq = checkpoint.serverSeq;
+        hub.doc = Doc.fromSnapshot("~server", structuredClone(checkpoint.snapshot), hub.schema);
+        hub.lastGc = checkpoint.lastGc;
+        hub.reservationEra = checkpoint.reservationEra;
+        for (const [actor, seq] of checkpoint.lastSeq) hub.lastSeq.set(actor, seq);
+        for (const [delKey, seq] of checkpoint.delSeq) hub.delSeq.set(delKey, seq);
+        for (const [key, pin] of checkpoint.recoveryPins) hub.recoveryPins.set(key, pin);
+        for (const key of checkpoint.releasedRecoveryPins) hub.releasedRecoveryPins.add(key);
+        for (const [key, entry] of checkpoint.acceptedChanges) {
+            hub.acceptedChanges.set(key, entry.serverSeq);
+            hub.acceptedDigests.set(key, entry.digest);
+        }
+        for (const receipt of checkpoint.conditionalReceipts) {
+            hub.conditionalReceipts.set(JSON.stringify([receipt.change.actor, receipt.change.seq]), structuredClone(receipt));
+        }
+        for (const seal of checkpoint.conditionalSeals) {
+            hub.conditionalSeals.set(JSON.stringify([seal.change.actor, seal.change.seq, seal.changeDigest]), structuredClone(seal));
+        }
+        return hub;
+    }
+
+    /**
+     * Drop retained log prefix entries up to `upToSeq` after a durable checkpoint
+     * at or beyond `upToSeq` has been persisted. Clients with `since < logBaseSeq`
+     * automatically receive a full snapshot on `hello()`.
+     */
+    truncateLog(upToSeq: number = this.serverSeq): {baseSeq: number; truncated: number} {
+        if (!Number.isSafeInteger(upToSeq) || upToSeq < this.baseSeq || upToSeq > this.serverSeq) {
+            throw new Error(`Invalid truncation target ${upToSeq} (retained ${this.baseSeq}..${this.serverSeq})`);
+        }
+        const truncated = upToSeq - this.baseSeq;
+        if (truncated > 0) {
+            this.log.splice(0, truncated);
+            this.baseSeq = upToSeq;
+        }
+        return {baseSeq: this.baseSeq, truncated};
     }
 
     // ── 그 밖 ─────────────────────────────────────────────────────────────
 
     since(serverSeq: number): Envelope[] {
-        return structuredClone(this.log.slice(serverSeq));
+        const offset = Math.max(0, serverSeq - this.baseSeq);
+        return structuredClone(this.log.slice(offset));
     }
 
-    /** Include a full snapshot for new clients or a different document generation. */
+    /** Include a full snapshot for new clients, truncated log prefixes, or a different epoch. */
     hello(since: number, epoch?: string): ServerEvent {
-        const snapshot = since === 0 || epoch !== this.epoch;
+        const snapshot = since === 0 || since < this.baseSeq || epoch !== this.epoch;
         return {
             type: "hello",
             protocol: PROTOCOL_VERSION,
@@ -563,8 +696,10 @@ export class DocHub {
         this.generation = generation;
         this.doc = new Doc("~server", this.schema);
         this.log = [];
+        this.baseSeq = 0;
         this.lastSeq.clear();
         this.acceptedChanges.clear();
+        this.acceptedDigests.clear();
         this.conditionalReceipts.clear();
         this.conditionalSeals.clear();
         this.delSeq.clear();
