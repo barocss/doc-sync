@@ -19,6 +19,9 @@ Each package README lists its peers and lifecycle requirements.
 
 [Documentation](https://barocss.github.io/doc-sync/) ·
 [Getting started](apps/docs/src/guide/getting-started.md) ·
+[Benchmarks](docs/benchmarks.md) ·
+[Rust SDK guide](docs/rust-sdk-guide.md) ·
+[v0.2.0 milestone](docs/v0.2.0-milestone.md) ·
 [Roadmap and verification](docs/roadmap-status.md) ·
 [Maintainer handoff](HANDOFF.md)
 
@@ -140,47 +143,75 @@ must not be mixed with StarterKit schema/history extensions.
 - [AI and bots](apps/docs/src/ai/index.md): private MCP/bot workspaces, bounded reads,
   conditional edits and owner proposals. Real-model quality, public deployment and
   automatic authority are not implied. See [bot roadmap](docs/bot-roadmap.md).
-- [Rust SDK](experiments/rust-sdk/README.md): experimental native APIs with a bounded
+- [Rust SDK](docs/rust-sdk-guide.md): experimental native APIs with a bounded
   support matrix. Rust/WASM is not a selectable production Client backend.
+
+## Benchmarks and performance summary
+
+Recorded benchmarks live in [`benchmarks/results`](benchmarks/results) and are
+summarized in [docs/benchmarks.md](docs/benchmarks.md) and
+[apps/docs/src/performance.md](apps/docs/src/performance.md).
+
+| Area | Workload & environment | Recorded result |
+| --- | --- | --- |
+| Core receive (`Doc.apply + toJSON`) | 100k / 1M UTF-16 units (Node 22.19.0, p95 median) | `82.955 -> 25.697 ms` (-69.0%); `1,049.757 -> 352.018 ms` (-66.5%) |
+| Scoped text receive | 100k-char remote insert (Node 22.19.0, p95) | Plain `0.999 ms`; prior move `95.088 -> 14.220 ms`; required-child `35.144 -> 2.061 ms` (full-model reads `2 -> 0`) |
+| Editor single-char insert | 100k chars, median (Node / Chrome 4-editor) | Slate `19.170 -> 5.985 ms`; Lexical `31.259 -> 18.450 ms`; 59/64 paired Chrome cells pass (5 local 10k p95 cells `INVESTIGATE`) |
+| Sparse spreadsheet sync | 10,000 populated cells (Chrome 156 / Apple M3 Max) | 10k peer convergence p95 `287.0 -> 33.8 ms` (-88.2%); render CPU p95 `5.4 ms` |
+| Native Rust vs Node gap storage | 100k UTF-16, 10k edits (seed `305419896`) | Cursor-local `0.139 ms` vs `0.928 ms`; RSS `2,928-3,056 KiB` vs `63,616-65,104 KiB` (isolated WASM batch slower than JS) |
+
+No third-party CRDT library (such as Yjs or Automerge) head-to-head benchmark is
+currently recorded in `benchmarks/results`. Reproduce the structural baseline locally:
+
+```sh
+node benchmarks/structure.ts --chars 10000,100000 --samples 30 --out /tmp/new-structure.json
+```
+
+See [docs/benchmarks.md](docs/benchmarks.md) for the complete breakdown, memory figures,
+and measurement caveats.
 
 ## Experimental native Rust SDK
 
 The private [Rust SDK](experiments/rust-sdk/README.md) provides native document,
 operation, History, selection and checkpoint APIs over the experimental core.
-It supports six fixed presets and a bounded runtime-schema subset: recursive
-Document blocks and groups, inline nodes and value marks, explicit composite
-references and declared field-leaf sources, nested fields, required children,
-text-disabled blocks, valid unused declarations and dense grids. Graphic
-container/text/atom schemas and custom sparse-sheet fields have separate APIs.
-The supported product link and hex-color patterns retain their declared limits.
-Full arbitrary schemas and live schema transitions remain open.
+Production server (`DocHub`), browser `Client`, all four editor bindings, and MCP
+run on TypeScript (`typescriptClientEngineFactory`); Rust is experimental and
+does not ship a selectable production Rust/WASM `ClientEngineFactory`.
 
-Bounded model-path commands include paragraphs, recursive flow/text insertion
-after moves, derived groups, grids, rows and cell bodies. The
-[insert-only atomic batch](apps/docs/src/guide/rust.md#insert-several-models-atomically)
-shares column identities and preserves optional requested IDs and reserved clocks.
-[Strict stored-ID insertion](apps/docs/src/guide/rust.md#insert-relative-to-stored-ids)
-and [typed row/cell targeting](apps/docs/src/guide/rust.md#address-rows-and-cell-bodies-with-stable-ids)
-use an opaque process-local instance/revision/schema base. Missing, stale,
-hidden and covered targets reject. The
-[explicit one-column command](apps/docs/src/guide/rust.md#insert-one-column-by-stable-ids)
-resolves one stable boundary and fills unique row payloads in caller order.
+| Directory | Role |
+| --- | --- |
+| `experiments/rust-sdk` | Private Cargo crate `doc-sync-native-sdk` (6 fixed presets, `GraphicDocument`, `SparseSheet`, bounded `RuntimeDocument`/`RuntimeSheet`) |
+| `experiments/rust-shadow` | Native semantic CRDT core (`general`, `nested`, `movement`, `shapes`, `fields`, `required`, `history`, `selection`) |
+| `experiments/rust-core` & `experiments/rust-bridge` | Isolated UTF-16 Vec/Gap storage and storage-only `wasm32-unknown-unknown` target (no `wasm-bindgen`, 1,048,576 UTF-16 limit) |
+| `experiments/rust-*-harness` & `experiments/runtime-schema-native` | Differential comparison harnesses against the TypeScript core |
 
-The [local catalog prototype](apps/docs/src/guide/rust.md#discover-current-stored-targets)
-returns the captured model/base, stored primary blocks, owned grid axes and
-uncovered cell tuples. Its Nov 16 receipt records five focused and 30 inherited
-targeting tests plus an example PASS. Broader fixtures, independent comparison,
-complete consumers and alias diagnostics remain open. It is not full Q1.3.4
-qualification. Paths are diagnostic at that base; commands revalidate targets.
-Native model reading and lookup still have document-sized costs.
+Run native tests, examples, and differential checks locally:
 
-Start with the [Cargo path-dependency quickstart](apps/docs/src/guide/rust.md#use-the-native-rust-sdk)
+```sh
+cargo test --offline --manifest-path experiments/rust-shadow/Cargo.toml
+cargo run --offline --locked --manifest-path experiments/rust-sdk/Cargo.toml --example runtime_quickstart
+cargo run --offline --manifest-path experiments/rust-sdk/Cargo.toml --example two_actors
+node experiments/runtime-schema-native/compare.mjs
+```
+
+See [docs/rust-sdk-guide.md](docs/rust-sdk-guide.md) for the full crate map, WASM
+build steps, and TypeScript core integration boundaries, or start with the
+[Cargo path-dependency quickstart](apps/docs/src/guide/rust.md#use-the-native-rust-sdk)
 and [selection, checkpoint, retry and History recipe](apps/docs/src/guide/rust.md#checkpoint-retry-selection-and-history-recipe).
 The [Rust delivery roadmap](docs/rust-roadmap.md) and
-[schema editing queue](docs/schema-editing-roadmap.md) separate bounded commands
-from remaining native compilation, sessions/recovery/GC, WASM and editor gates.
-These APIs do not select a production Rust/WASM backend in `Client`, provide a
-Node adapter, or replace server conditional acceptance and host permissions.
+[schema editing queue](docs/schema-editing-roadmap.md) track remaining native
+compilation, sessions/recovery/GC, WASM and editor gates.
+
+## v0.2.0 milestone and roadmap
+
+Open core and follow-up issues are organized into the `v0.2.0` milestone plan in
+[docs/v0.2.0-milestone.md](docs/v0.2.0-milestone.md):
+
+- **P0 — Core correctness & server readiness**: `#32` (versioned history provenance for safe checkpoint recovery), `#40` (production `DocHub` auth/authz, rate limiting, durable snapshot & log compaction).
+- **P1 — Schema evolution, editor latency & Rust parity**: `#22` (schema-value source identity in Rust model command inputs), `#41` (incompatible schema migration & rollback contract), `#42` (real OS IME verification & Slate/large-doc tail latency).
+- **P2 — AI/bot authoring & data/sheet integration**: `#10` (creator-only planning connected to bounded owner proposal workflow), `#14` (actual-model bounded authoring evaluation), `#43` (`Client.data` GC compaction & `StructuralSheet` S3 sync integration).
+
+See [docs/v0.2.0-milestone.md](docs/v0.2.0-milestone.md) for dependencies and release exit criteria.
 
 ## Development and documentation
 
