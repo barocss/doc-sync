@@ -269,3 +269,86 @@ test("cloud server exposes anchor-bound /v1/rooms/:id/threads REST API and dispa
         await app.close();
     }
 });
+
+test("cloud server serves Channel Desk HTML at /desk and tenant-scoped /v1/desk/overview", async () => {
+    const webhooks = new WebhookDispatcher({
+        subscriptions: [
+            {
+                id: "sub-acme",
+                tenantId: "acme",
+                projectId: "docs",
+                url: "https://acme.example/hook",
+                secret: "whsec_desk_test",
+                events: ["thread.created"],
+            },
+        ],
+        fetchImpl: async () => ({ok: true, status: 200}),
+    });
+
+    const app = await createCloudServer({
+        jwtSecret: "cloud-desk-jwt-secret",
+        apiKeys: [
+            {key: "sk_live_acme", tenantId: "acme", projectId: "docs"},
+            {key: "sk_live_globex", tenantId: "globex", projectId: "docs"},
+            {key: "sk_admin_root", tenantId: "root", projectId: "ops", admin: true},
+        ],
+        webhooks,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        const htmlRes = await fetch(`${bound.url}/desk`);
+        assert.equal(htmlRes.status, 200);
+        const html = await htmlRes.text();
+        assert.equal(html.includes("DocSync Channel Desk"), true);
+        assert.equal(html.includes("1-Line Widget Embed Generator"), true);
+
+        const unauthRes = await fetch(`${bound.url}/v1/desk/overview`);
+        assert.equal(unauthRes.status, 401);
+
+        // Mint an acme token and create a thread to trigger a webhook delivery.
+        const acmeAuth = (await (await fetch(`${bound.url}/v1/rooms/desk-doc/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+        })).json()) as {token: string};
+
+        const createThreadRes = await fetch(`${bound.url}/v1/rooms/desk-doc/threads`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${acmeAuth.token}`},
+            body: JSON.stringify({body: "Check desk metrics"}),
+        });
+        assert.equal(createThreadRes.status, 201);
+        await waitFor(() => app.webhooks.listDeliveries({status: "delivered"}).length === 1);
+
+        const acmeDeskRes = await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(acmeDeskRes.status, 200);
+        const acmeDesk = (await acmeDeskRes.json()) as {
+            status: string;
+            tenant: {tenantId: string; projectId: string; admin: boolean};
+            webhooks: {delivered: number; pending: number; deadLetters: number; recent: Array<{eventType: string}>};
+        };
+        assert.equal(acmeDesk.status, "ok");
+        assert.equal(acmeDesk.tenant.tenantId, "acme");
+        assert.equal(acmeDesk.tenant.admin, false);
+        assert.equal(acmeDesk.webhooks.delivered, 1);
+        assert.equal(acmeDesk.webhooks.recent[0].eventType, "thread.created");
+
+        // Globex cannot see Acme's webhook deliveries.
+        const globexDesk = (await (await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_globex"},
+        })).json()) as {webhooks: {delivered: number}};
+        assert.equal(globexDesk.webhooks.delivered, 0);
+
+        // Admin key sees global summary across tenants.
+        const adminDesk = (await (await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_admin_root"},
+        })).json()) as {tenant: {admin: boolean}; webhooks: {delivered: number}};
+        assert.equal(adminDesk.tenant.admin, true);
+        assert.equal(adminDesk.webhooks.delivered, 1);
+    } finally {
+        await app.close();
+    }
+});
