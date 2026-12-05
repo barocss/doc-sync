@@ -17,6 +17,8 @@ import {
     PostgresStorageAdapter,
     PostgresThreadStore,
     PostgresWebhookOutbox,
+    QuotaEnforcer,
+    StripeBillingHandler,
     TokenBucketRateLimiter,
     UsageMeter,
     WebhookDispatcher,
@@ -38,7 +40,7 @@ import type {
     AuditLogStore,
     Authenticator,
     DocumentRole,
-    QuotaEnforcer,
+    PlanTier,
     SqlExecutor,
     StaticTokenGrant,
     StorageAdapter,
@@ -100,6 +102,10 @@ export interface CloudServerOptions {
     apiKeyStore?: ApiKeyStore;
     /** Optional custom AuditLogStore (defaults to PostgresAuditLogStore when databaseUrl is set, else MemoryAuditLogStore). */
     auditLog?: AuditLogStore;
+    /** Optional Stripe webhook signing secret (`whsec_...`) enabling `POST /v1/billing/stripe/webhook`. */
+    stripeWebhookSecret?: string;
+    /** Optional mapping from Stripe Price IDs to DocSync `PlanTier` values for automatic plan upgrades. */
+    stripePriceToPlan?: Readonly<Record<string, PlanTier>>;
     /** Automatic checkpoint compaction interval (default: 64). */
     compactEvery?: number;
     /** Schema applied to rooms opened by this server. */
@@ -111,6 +117,8 @@ export interface CloudServerHandle {
     readonly store: DurableHubStore;
     readonly handler: WsRoomHandler;
     readonly meter: UsageMeter;
+    readonly quota?: QuotaEnforcer;
+    readonly billing?: StripeBillingHandler;
     readonly threads: ThreadStore;
     readonly webhooks: WebhookDispatcher;
     readonly apiKeyStore: ApiKeyStore;
@@ -162,7 +170,7 @@ function matchApiKey(authorization: string | undefined, keys: readonly TenantApi
     return matched;
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 16 * 1024): Promise<unknown> {
+async function readRawBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<string> {
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of req) {
@@ -173,9 +181,14 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 16 * 1024): Promise
         }
         chunks.push(buf);
     }
-    if (total === 0) return {};
+    return total === 0 ? "" : Buffer.concat(chunks, total).toString("utf8");
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 16 * 1024): Promise<unknown> {
+    const raw = await readRawBody(req, maxBytes);
+    if (!raw) return {};
     try {
-        return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+        return JSON.parse(raw);
     } catch {
         throw new HttpError(400, "invalid_json", "Request body must be valid JSON");
     }
@@ -353,6 +366,16 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         authMode = "open";
     }
 
+    const quota = options.quota ?? (options.stripeWebhookSecret ? new QuotaEnforcer({meter}) : undefined);
+    const billing = options.stripeWebhookSecret && quota
+        ? new StripeBillingHandler({
+            webhookSecret: options.stripeWebhookSecret,
+            quota,
+            priceToPlan: options.stripePriceToPlan,
+            auditLog,
+        })
+        : undefined;
+
     const handler = new WsRoomHandler({
         store,
         authenticator,
@@ -360,14 +383,15 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         changeLimiter: new TokenBucketRateLimiter({capacity: 120, refillPerSec: 40}),
         presenceLimiter: new TokenBucketRateLimiter({capacity: 60, refillPerSec: 30}),
         meter,
-        quota: options.quota,
+        quota,
     });
 
     const server = createServer((req, res) => {
         void handleHttp(req, res, {
             handler,
             meter,
-            quota: options.quota,
+            quota,
+            billing,
             threads,
             webhooks,
             webhookOutbox,
@@ -402,6 +426,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         store,
         handler,
         meter,
+        quota,
+        billing,
         threads,
         webhooks,
         apiKeyStore,
@@ -438,6 +464,7 @@ interface HttpContext {
     handler: WsRoomHandler;
     meter: UsageMeter;
     quota?: QuotaEnforcer;
+    billing?: StripeBillingHandler;
     threads: ThreadStore;
     webhooks: WebhookDispatcher;
     webhookOutbox?: PostgresWebhookOutbox;
@@ -957,6 +984,26 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             limit: Number.isFinite(limit) ? limit : 50,
         });
         sendJson(res, 200, {entries});
+        return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/billing/stripe/webhook") {
+        try {
+            if (!ctx.billing) {
+                throw new HttpError(503, "stripe_not_configured", "Stripe billing webhook is not enabled on this server");
+            }
+            const rawBody = await readRawBody(req, 256 * 1024);
+            const result = await ctx.billing.handleWebhook(rawBody, req.headers["stripe-signature"]);
+            sendJson(res, 200, {received: true, ...result});
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
         return;
     }
 

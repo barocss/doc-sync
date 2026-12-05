@@ -12,6 +12,8 @@ import {
     buildPostgresCollabSchemaSql,
     buildPostgresControlPlaneSchemaSql,
     createAgentParticipant,
+    signStripeWebhookPayload,
+    verifyStripeWebhookSignature,
 } from "../src/server/index.ts";
 import type {SqlExecutor} from "../src/server/index.ts";
 import {WebSocketTransport} from "../src/sync/index.ts";
@@ -651,6 +653,123 @@ test("PostgresApiKeyStore and PostgresAuditLogStore persist keys, rotations, rev
         assert.equal(auditBody.entries.length, 1);
         assert.equal(auditBody.entries[0].action, "api_key.rotated");
         assert.equal(auditBody.entries[0].targetId, created.key.id);
+    } finally {
+        await app.close();
+    }
+});
+
+test("Stripe billing webhook verifies Stripe-Signature, upgrades/downgrades tenant QuotaEnforcer plans, deduplicates replays, and logs audits", async () => {
+    const secret = "whsec_stripe_test_signing_secret";
+    const samplePayload = JSON.stringify({id: "evt_sig_1", type: "ping"});
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validSig = await signStripeWebhookPayload(samplePayload, secret, nowSec);
+    assert.equal(await verifyStripeWebhookSignature(samplePayload, validSig, secret, {nowSec}), true);
+    assert.equal(await verifyStripeWebhookSignature(`${samplePayload} `, validSig, secret, {nowSec}), false);
+    assert.equal(await verifyStripeWebhookSignature(samplePayload, validSig, secret, {nowSec: nowSec + 600, toleranceSec: 300}), false);
+
+    const app = await createCloudServer({
+        jwtSecret: "stripe-billing-jwt-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+        stripeWebhookSecret: secret,
+        stripePriceToPlan: {
+            price_starter_monthly: "starter",
+            price_pro_monthly: "pro",
+        },
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const sendStripeEvent = async (event: Record<string, unknown>, sigOverride?: string) => {
+        const raw = JSON.stringify(event);
+        const sig = sigOverride ?? (await signStripeWebhookPayload(raw, secret));
+        return fetch(`${bound.url}/v1/billing/stripe/webhook`, {
+            method: "POST",
+            headers: {"content-type": "application/json", "stripe-signature": sig},
+            body: raw,
+        });
+    };
+
+    try {
+        // Initial plan is free (maxWebhooks: 1).
+        const initialDesk = (await (await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        })).json()) as {quota: {plan: string; limits: {maxWebhooks: number}}};
+        assert.equal(initialDesk.quota.plan, "free");
+        assert.equal(initialDesk.quota.limits.maxWebhooks, 1);
+
+        // Invalid signature is rejected with 400.
+        const badRes = await sendStripeEvent({id: "evt_bad", type: "customer.subscription.created"}, "t=123,v1=deadbeef");
+        assert.equal(badRes.status, 400);
+
+        // Subscription created with price_pro_monthly upgrades acme -> pro immediately.
+        const upgradeEvent = {
+            id: "evt_sub_pro_1",
+            type: "customer.subscription.created",
+            data: {
+                object: {
+                    id: "sub_123",
+                    status: "active",
+                    metadata: {tenantId: "acme", projectId: "docs"},
+                    items: {data: [{price: {id: "price_pro_monthly"}}]},
+                },
+            },
+        };
+        const upgradeRes = await sendStripeEvent(upgradeEvent);
+        assert.equal(upgradeRes.status, 200);
+        const upgradeBody = (await upgradeRes.json()) as {received: boolean; handled: boolean; duplicate: boolean; previousPlan: string; newPlan: string};
+        assert.equal(upgradeBody.received, true);
+        assert.equal(upgradeBody.handled, true);
+        assert.equal(upgradeBody.duplicate, false);
+        assert.equal(upgradeBody.previousPlan, "free");
+        assert.equal(upgradeBody.newPlan, "pro");
+
+        // Replaying the exact same event ID is deduplicated idempotently.
+        const replayRes = await sendStripeEvent(upgradeEvent);
+        assert.equal(replayRes.status, 200);
+        const replayBody = (await replayRes.json()) as {duplicate: boolean};
+        assert.equal(replayBody.duplicate, true);
+
+        // Desk overview immediately reflects pro tier (maxWebhooks: 25) and allows registering 2 webhooks.
+        const proDesk = (await (await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        })).json()) as {quota: {plan: string; limits: {maxWebhooks: number}}};
+        assert.equal(proDesk.quota.plan, "pro");
+        assert.equal(proDesk.quota.limits.maxWebhooks, 25);
+
+        for (const i of [1, 2]) {
+            const whRes = await fetch(`${bound.url}/v1/webhooks`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+                body: JSON.stringify({url: `https://acme.example/hook-${i}`, secret: `whsec_${i}`}),
+            });
+            assert.equal(whRes.status, 201);
+        }
+
+        // Subscription deleted downgrades acme back to free.
+        const cancelRes = await sendStripeEvent({
+            id: "evt_sub_del_1",
+            type: "customer.subscription.deleted",
+            data: {
+                object: {
+                    id: "sub_123",
+                    status: "canceled",
+                    metadata: {tenantId: "acme", projectId: "docs"},
+                },
+            },
+        });
+        assert.equal(cancelRes.status, 200);
+        const cancelBody = (await cancelRes.json()) as {previousPlan: string; newPlan: string};
+        assert.equal(cancelBody.previousPlan, "pro");
+        assert.equal(cancelBody.newPlan, "free");
+
+        // Audit log contains exactly 2 billing.plan_updated entries (replay was deduplicated).
+        const auditRes = await fetch(`${bound.url}/v1/audit-logs?action=billing.plan_updated`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(auditRes.status, 200);
+        const auditBody = (await auditRes.json()) as {entries: Array<{action: string; metadata: {newPlan: string}}>};
+        assert.equal(auditBody.entries.length, 2);
+        assert.equal(auditBody.entries[0].metadata.newPlan, "free");
+        assert.equal(auditBody.entries[1].metadata.newPlan, "pro");
     } finally {
         await app.close();
     }
