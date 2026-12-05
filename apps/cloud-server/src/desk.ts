@@ -1,4 +1,4 @@
-import type {UsageBucket, WebhookDeliveryRecord} from "../../../packages/doc-sync/src/server/index.ts";
+import type {QuotaStatus, UsageRollupBucket, WebhookDeliveryRecord} from "../../../packages/doc-sync/src/server/index.ts";
 
 export interface DeskOverviewTenant {
     tenantId: string;
@@ -13,8 +13,9 @@ export interface DeskOverview {
     uptimeSec: number;
     liveConnections: number;
     tenant: DeskOverviewTenant | null;
+    quota: QuotaStatus | null;
     usage: {
-        buckets: UsageBucket[];
+        buckets: UsageRollupBucket[];
         totals: {
             activeRooms: number;
             peakConnections: number;
@@ -44,7 +45,8 @@ export function buildDeskOverview(params: {
     uptimeSec: number;
     liveConnections: number;
     tenant: DeskOverviewTenant | null;
-    buckets: UsageBucket[];
+    quota?: QuotaStatus | null;
+    buckets: UsageRollupBucket[];
     deliveries: WebhookDeliveryRecord[];
 }): DeskOverview {
     let activeRooms = 0;
@@ -84,6 +86,7 @@ export function buildDeskOverview(params: {
         uptimeSec: params.uptimeSec,
         liveConnections: params.liveConnections,
         tenant: params.tenant,
+        quota: params.quota ?? null,
         usage: {
             buckets: params.buckets,
             totals: {activeRooms, peakConnections, changesSubmitted, opsSubmitted},

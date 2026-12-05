@@ -98,3 +98,33 @@ export type {
     WebhookFetchLike,
     WebhookSubscription,
 } from "./webhooks.ts";
+export {
+    PLAN_QUOTAS,
+    QuotaEnforcer,
+} from "./quota.ts";
+export type {
+    PlanQuota,
+    PlanTier,
+    QuotaEnforcerOptions,
+    QuotaStatus,
+} from "./quota.ts";
+export {
+    POSTGRES_COLLAB_SCHEMA_SQL,
+    PostgresThreadStore,
+    PostgresWebhookOutbox,
+    buildPostgresCollabSchemaSql,
+} from "./postgres-collab.ts";
+export type {
+    PostgresCollabSchemaOptions,
+    PostgresThreadStoreOptions,
+    PostgresWebhookOutboxOptions,
+} from "./postgres-collab.ts";
+export {
+    AgentParticipant,
+    DEFAULT_AGENT_SCHEMA,
+    createAgentParticipant,
+} from "./agent-participant.ts";
+export type {
+    AgentParticipantOptions,
+    StreamInsertOptions,
+} from "./agent-participant.ts";
