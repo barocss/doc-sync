@@ -54,5 +54,9 @@ export interface CfWebSocket {
 export interface CfWorkerEnv {
     DOC_SYNC_ROOMS: CfDurableObjectNamespace;
     DOC_SYNC_TOKENS?: string;
+    DOC_SYNC_JWT_SECRET?: string;
+    DOC_SYNC_JWT_ISSUER?: string;
+    DOC_SYNC_API_KEYS?: string;
+    DOC_SYNC_PLANS?: string;
     COMPACT_EVERY?: string;
 }
