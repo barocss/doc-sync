@@ -27,7 +27,7 @@ test("History v2 preserves delete origin provenance across undo, checkpoint rest
     const insertOps = docB.edit([{op: "insert", at: [0, 0], content: "abc"}]).ops;
 
     const docA = new Doc("A", SCHEMA);
-    docA.apply(insertOps);
+    for (const op of insertOps) docA.apply(op);
 
     const history = new History();
     const deleteOps = docA.edit([{op: "delete", at: [0, 0], count: 1}]).ops;
