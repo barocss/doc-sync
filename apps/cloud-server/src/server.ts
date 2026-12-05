@@ -6,22 +6,31 @@ import {fileURLToPath} from "node:url";
 import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
 import {
     DurableHubStore,
+    GuardError,
     MemoryStorageAdapter,
+    MemoryThreadStore,
     PostgresStorageAdapter,
     TokenBucketRateLimiter,
     UsageMeter,
+    WebhookDispatcher,
     WsRoomHandler,
+    assertRole,
     createJwtAuthenticator,
     createStaticTokenAuthenticator,
     extractBearerToken,
     signRoomJwt,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
+    AnchorRange,
     Authenticator,
     DocumentRole,
     SqlExecutor,
     StaticTokenGrant,
     StorageAdapter,
+    ThreadStatus,
+    ThreadStore,
+    WebhookEventType,
+    WebhookSubscription,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import {upgradeToMessageSocket} from "./ws-upgrade.ts";
 
@@ -60,6 +69,12 @@ export interface CloudServerOptions {
     authenticator?: Authenticator;
     /** Optional UsageMeter instance (defaults to a fresh in-memory UsageMeter). */
     meter?: UsageMeter;
+    /** Optional ThreadStore for anchor-bound comment threads (defaults to MemoryThreadStore). */
+    threads?: ThreadStore;
+    /** Optional WebhookDispatcher for room/thread events (defaults to an in-memory WebhookDispatcher). */
+    webhooks?: WebhookDispatcher;
+    /** Optional initial webhook subscriptions when `webhooks` is not provided. */
+    webhookSubscriptions?: readonly WebhookSubscription[];
     /** Automatic checkpoint compaction interval (default: 64). */
     compactEvery?: number;
     /** Schema applied to rooms opened by this server. */
@@ -71,6 +86,8 @@ export interface CloudServerHandle {
     readonly store: DurableHubStore;
     readonly handler: WsRoomHandler;
     readonly meter: UsageMeter;
+    readonly threads: ThreadStore;
+    readonly webhooks: WebhookDispatcher;
     readonly storageKind: "postgres" | "memory" | "custom";
     readonly authMode: "jwt" | "static" | "custom" | "open";
     listen(port?: number, host?: string): Promise<{port: number; host: string; url: string; wsUrl: string}>;
@@ -137,6 +154,30 @@ class HttpError extends Error {
         this.status = status;
         this.code = code;
     }
+}
+
+async function authenticateRoomHttp(
+    req: IncomingMessage,
+    roomId: string,
+    authenticator: Authenticator | undefined,
+): Promise<{actor: string | null; scopedRoomId: string; tenantId: string; projectId: string}> {
+    if (!authenticator) {
+        return {actor: null, scopedRoomId: roomId, tenantId: "default", projectId: "default"};
+    }
+    const auth = await authenticator.authenticate({
+        authorization: req.headers.authorization,
+        docId: roomId,
+    });
+    if (!auth) {
+        throw new HttpError(401, "unauthorized", "Valid room token required");
+    }
+    assertRole(auth, "read");
+    return {
+        actor: auth.actor,
+        scopedRoomId: auth.scopedDocId ?? roomId,
+        tenantId: auth.tenantId ?? "default",
+        projectId: auth.projectId ?? "default",
+    };
 }
 
 /** Dynamically connect to Postgres using `pg` only when `DATABASE_URL` is configured. */
@@ -208,6 +249,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const jwtIssuer = options.jwtIssuer ?? "doc-sync-cloud";
     const apiKeys = options.apiKeys ?? [];
     const meter = options.meter ?? new UsageMeter();
+    const threads = options.threads ?? new MemoryThreadStore();
+    const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
     let storage: StorageAdapter;
     let storageKind: "postgres" | "memory" | "custom";
     let closePool: (() => Promise<void>) | null = null;
@@ -257,6 +300,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         void handleHttp(req, res, {
             handler,
             meter,
+            threads,
+            webhooks,
+            authenticator,
             storageKind,
             startedAt,
             authMode,
@@ -285,6 +331,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         store,
         handler,
         meter,
+        threads,
+        webhooks,
         storageKind,
         authMode,
         async listen(port = 8080, host = "0.0.0.0") {
@@ -316,6 +364,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
 interface HttpContext {
     handler: WsRoomHandler;
     meter: UsageMeter;
+    threads: ThreadStore;
+    webhooks: WebhookDispatcher;
+    authenticator?: Authenticator;
     storageKind: string;
     startedAt: number;
     authMode: "jwt" | "static" | "custom" | "open";
@@ -427,6 +478,101 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
         sendJson(res, 200, {buckets, liveConnections});
         return;
+    }
+
+    const threadsListMatch = /^\/v1\/rooms\/([^/]+)\/threads$/.exec(url.pathname);
+    const threadCommentMatch = /^\/v1\/rooms\/([^/]+)\/threads\/([^/]+)\/comments$/.exec(url.pathname);
+    const threadPatchMatch = /^\/v1\/rooms\/([^/]+)\/threads\/([^/]+)$/.exec(url.pathname);
+    if (threadsListMatch || threadCommentMatch || threadPatchMatch) {
+        try {
+            const roomId = decodeURIComponent((threadsListMatch ?? threadCommentMatch ?? threadPatchMatch)![1]);
+            const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+            const emitWebhook = (type: WebhookEventType, data: Record<string, unknown>) => {
+                ctx.webhooks.enqueue({
+                    id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                    type,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    roomId,
+                    occurredAt: Date.now(),
+                    data,
+                });
+                void ctx.webhooks.deliverDue().catch(() => undefined);
+            };
+
+            if (threadsListMatch && req.method === "GET") {
+                const statusParam = url.searchParams.get("status");
+                const status = statusParam === "open" || statusParam === "resolved" ? statusParam : undefined;
+                const list = await ctx.threads.listThreads(resolved.scopedRoomId, {status});
+                sendJson(res, 200, {threads: list});
+                return;
+            }
+
+            if (threadsListMatch && req.method === "POST") {
+                const raw = await readJsonBody(req);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Thread payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                const actor = resolved.actor ?? (typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "anonymous");
+                const thread = await ctx.threads.createThread({
+                    roomId: resolved.scopedRoomId,
+                    actor,
+                    body: typeof body.body === "string" ? body.body : "",
+                    anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
+                });
+                emitWebhook("thread.created", {threadId: thread.id, actor, anchor: thread.anchor, body: thread.comments[0]?.body ?? ""});
+                sendJson(res, 201, {thread});
+                return;
+            }
+
+            if (threadCommentMatch && req.method === "POST") {
+                const threadId = decodeURIComponent(threadCommentMatch[2]);
+                const raw = await readJsonBody(req);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Comment payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                const actor = resolved.actor ?? (typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "anonymous");
+                const comment = await ctx.threads.addComment({
+                    roomId: resolved.scopedRoomId,
+                    threadId,
+                    actor,
+                    body: typeof body.body === "string" ? body.body : "",
+                });
+                emitWebhook("comment.created", {threadId, commentId: comment.id, actor, mentions: comment.mentions});
+                sendJson(res, 201, {comment});
+                return;
+            }
+
+            if (threadPatchMatch && req.method === "PATCH") {
+                const threadId = decodeURIComponent(threadPatchMatch[2]);
+                const raw = await readJsonBody(req);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Thread update payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                if (body.status !== "open" && body.status !== "resolved") {
+                    throw new HttpError(400, "invalid_status", "status must be 'open' or 'resolved'");
+                }
+                const actor = resolved.actor ?? (typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "anonymous");
+                const thread = await ctx.threads.setThreadStatus(resolved.scopedRoomId, threadId, actor, body.status as ThreadStatus);
+                if (thread.status === "resolved") {
+                    emitWebhook("thread.resolved", {threadId: thread.id, actor, status: thread.status});
+                }
+                sendJson(res, 200, {thread});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+            return;
+        }
     }
 
     if (req.method === "GET" && url.pathname === "/") {
