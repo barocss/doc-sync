@@ -9,11 +9,16 @@ import {
     MemoryStorageAdapter,
     PostgresStorageAdapter,
     TokenBucketRateLimiter,
+    UsageMeter,
     WsRoomHandler,
+    createJwtAuthenticator,
     createStaticTokenAuthenticator,
+    extractBearerToken,
+    signRoomJwt,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
     Authenticator,
+    DocumentRole,
     SqlExecutor,
     StaticTokenGrant,
     StorageAdapter,
@@ -29,15 +34,32 @@ export const DEFAULT_CLOUD_SCHEMA: Schema = {
     },
 };
 
+/** Server-side tenant API key authorized to mint short-lived Room JWTs and read project usage. */
+export interface TenantApiKeyConfig {
+    key: string;
+    tenantId: string;
+    projectId: string;
+    /** Optional admin flag allowing `GET /v1/usage` to inspect all tenants. */
+    admin?: boolean;
+}
+
 export interface CloudServerOptions {
     /** Optional Postgres connection URL. When omitted, falls back to MemoryStorageAdapter. */
     databaseUrl?: string;
     /** Optional custom StorageAdapter (overrides databaseUrl / MemoryStorageAdapter). */
     storage?: StorageAdapter;
-    /** Optional static token grants for auth. When omitted, rooms allow open read/write testing. */
+    /** Optional HS256 JWT secret enabling multi-tenant Room JWT auth and `POST /v1/rooms/:roomId/authorize`. */
+    jwtSecret?: string;
+    /** Optional JWT issuer claim (default: `"doc-sync-cloud"`). */
+    jwtIssuer?: string;
+    /** Optional tenant API keys for Control Plane endpoints (`/v1/rooms/:roomId/authorize`, `/v1/usage`). */
+    apiKeys?: readonly TenantApiKeyConfig[];
+    /** Optional static token grants for single-tenant auth (used when `jwtSecret` is unset). */
     tokens?: readonly StaticTokenGrant[];
-    /** Optional custom Authenticator (overrides tokens). */
+    /** Optional custom Authenticator (overrides `jwtSecret` and `tokens`). */
     authenticator?: Authenticator;
+    /** Optional UsageMeter instance (defaults to a fresh in-memory UsageMeter). */
+    meter?: UsageMeter;
     /** Automatic checkpoint compaction interval (default: 64). */
     compactEvery?: number;
     /** Schema applied to rooms opened by this server. */
@@ -48,12 +70,15 @@ export interface CloudServerHandle {
     readonly server: Server;
     readonly store: DurableHubStore;
     readonly handler: WsRoomHandler;
+    readonly meter: UsageMeter;
     readonly storageKind: "postgres" | "memory" | "custom";
+    readonly authMode: "jwt" | "static" | "custom" | "open";
     listen(port?: number, host?: string): Promise<{port: number; host: string; url: string; wsUrl: string}>;
     close(): Promise<void>;
 }
 
 const PKG_DIST_DIR = resolve(fileURLToPath(new URL("../../../packages/doc-sync/dist", import.meta.url)));
+const VALID_ROLES = new Set<DocumentRole>(["read", "write", "admin"]);
 
 const MIME_TYPES: Record<string, string> = {
     ".js": "application/javascript; charset=utf-8",
@@ -63,6 +88,56 @@ const MIME_TYPES: Record<string, string> = {
     ".html": "text/html; charset=utf-8",
     ".map": "application/json; charset=utf-8",
 };
+
+function constantTimeEqual(a: string, b: string): boolean {
+    const maxLen = Math.max(a.length, b.length);
+    let diff = a.length ^ b.length;
+    for (let i = 0; i < maxLen; i += 1) {
+        diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+    }
+    return diff === 0;
+}
+
+function matchApiKey(authorization: string | undefined, keys: readonly TenantApiKeyConfig[]): TenantApiKeyConfig | null {
+    const candidate = extractBearerToken(authorization);
+    if (!candidate) return null;
+    let matched: TenantApiKeyConfig | null = null;
+    for (const entry of keys) {
+        if (constantTimeEqual(candidate, entry.key) && !matched) {
+            matched = entry;
+        }
+    }
+    return matched;
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = 16 * 1024): Promise<unknown> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        total += buf.length;
+        if (total > maxBytes) {
+            throw new HttpError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(buf);
+    }
+    if (total === 0) return {};
+    try {
+        return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+    } catch {
+        throw new HttpError(400, "invalid_json", "Request body must be valid JSON");
+    }
+}
+
+class HttpError extends Error {
+    readonly status: number;
+    readonly code: string;
+    constructor(status: number, code: string, message: string) {
+        super(message);
+        this.status = status;
+        this.code = code;
+    }
+}
 
 /** Dynamically connect to Postgres using `pg` only when `DATABASE_URL` is configured. */
 async function createPostgresExecutor(databaseUrl: string): Promise<{sql: SqlExecutor; close: () => Promise<void>}> {
@@ -130,6 +205,9 @@ interface PgPoolLike {
 export async function createCloudServer(options: CloudServerOptions = {}): Promise<CloudServerHandle> {
     const startedAt = Date.now();
     const schema = options.schema ?? DEFAULT_CLOUD_SCHEMA;
+    const jwtIssuer = options.jwtIssuer ?? "doc-sync-cloud";
+    const apiKeys = options.apiKeys ?? [];
+    const meter = options.meter ?? new UsageMeter();
     let storage: StorageAdapter;
     let storageKind: "postgres" | "memory" | "custom";
     let closePool: (() => Promise<void>) | null = null;
@@ -150,8 +228,21 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     }
 
     const store = new DurableHubStore(storage, {compactEvery: options.compactEvery ?? 64});
-    const authenticator: Authenticator | undefined = options.authenticator
-        ?? (options.tokens && options.tokens.length > 0 ? createStaticTokenAuthenticator(options.tokens) : undefined);
+
+    let authenticator: Authenticator | undefined;
+    let authMode: "jwt" | "static" | "custom" | "open";
+    if (options.authenticator) {
+        authenticator = options.authenticator;
+        authMode = "custom";
+    } else if (options.jwtSecret) {
+        authenticator = createJwtAuthenticator({secret: options.jwtSecret, issuer: jwtIssuer});
+        authMode = "jwt";
+    } else if (options.tokens && options.tokens.length > 0) {
+        authenticator = createStaticTokenAuthenticator(options.tokens);
+        authMode = "static";
+    } else {
+        authMode = "open";
+    }
 
     const handler = new WsRoomHandler({
         store,
@@ -159,10 +250,21 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         hubOptions: () => ({schema}),
         changeLimiter: new TokenBucketRateLimiter({capacity: 120, refillPerSec: 40}),
         presenceLimiter: new TokenBucketRateLimiter({capacity: 60, refillPerSec: 30}),
+        meter,
     });
 
     const server = createServer((req, res) => {
-        void handleHttp(req, res, {handler, storageKind, startedAt, authEnabled: Boolean(authenticator)});
+        void handleHttp(req, res, {
+            handler,
+            meter,
+            storageKind,
+            startedAt,
+            authMode,
+            authEnabled: authMode !== "open",
+            jwtSecret: options.jwtSecret,
+            jwtIssuer,
+            apiKeys,
+        });
     });
 
     server.on("upgrade", (req, socket, head) => {
@@ -182,7 +284,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         server,
         store,
         handler,
+        meter,
         storageKind,
+        authMode,
         async listen(port = 8080, host = "0.0.0.0") {
             await new Promise<void>((resolveListen, rejectListen) => {
                 server.once("error", rejectListen);
@@ -202,28 +306,126 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             };
         },
         async close() {
+            meter.stopAutoFlush();
             await new Promise<void>(resolveClose => server.close(() => resolveClose()));
             if (closePool) await closePool();
         },
     };
 }
 
-async function handleHttp(
-    req: IncomingMessage,
-    res: ServerResponse,
-    ctx: {handler: WsRoomHandler; storageKind: string; startedAt: number; authEnabled: boolean},
-): Promise<void> {
+interface HttpContext {
+    handler: WsRoomHandler;
+    meter: UsageMeter;
+    storageKind: string;
+    startedAt: number;
+    authMode: "jwt" | "static" | "custom" | "open";
+    authEnabled: boolean;
+    jwtSecret?: string;
+    jwtIssuer: string;
+    apiKeys: readonly TenantApiKeyConfig[];
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+    res.writeHead(status, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
+    res.end(JSON.stringify(body));
+}
+
+async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpContext): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
 
     if (req.method === "GET" && url.pathname === "/healthz") {
-        res.writeHead(200, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
-        res.end(JSON.stringify({
+        sendJson(res, 200, {
             status: "ok",
             storage: ctx.storageKind,
+            authMode: ctx.authMode,
             authEnabled: ctx.authEnabled,
             connections: ctx.handler.connectionCount,
             uptimeSec: Math.floor((Date.now() - ctx.startedAt) / 1000),
-        }));
+        });
+        return;
+    }
+
+    const authMatch = /^\/v1\/rooms\/([^/]+)\/authorize$/.exec(url.pathname);
+    if (req.method === "POST" && authMatch) {
+        try {
+            if (!ctx.jwtSecret) {
+                throw new HttpError(503, "jwt_not_configured", "Room JWT signing is not enabled on this server");
+            }
+            const apiKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+            if (!apiKey) {
+                throw new HttpError(401, "unauthorized", "Valid tenant API key required");
+            }
+            const roomId = decodeURIComponent(authMatch[1]);
+            const raw = await readJsonBody(req);
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                throw new HttpError(400, "invalid_body", "Authorization payload must be a JSON object");
+            }
+            const body = raw as Record<string, unknown>;
+            if (typeof body.actor !== "string" || !body.actor.trim()) {
+                throw new HttpError(400, "invalid_actor", "actor must be a non-empty string");
+            }
+            const rawRoles = body.roles ?? ["read", "write"];
+            if (!Array.isArray(rawRoles) || rawRoles.length === 0 || rawRoles.some(r => typeof r !== "string" || !VALID_ROLES.has(r as DocumentRole))) {
+                throw new HttpError(400, "invalid_roles", "roles must be a non-empty array of read|write|admin");
+            }
+            const ttlSec = body.ttlSec === undefined ? 900 : Number(body.ttlSec);
+            if (!Number.isSafeInteger(ttlSec) || ttlSec < 60 || ttlSec > 3600) {
+                throw new HttpError(400, "invalid_ttl", "ttlSec must be an integer between 60 and 3600");
+            }
+
+            const signed = await signRoomJwt({
+                secret: ctx.jwtSecret,
+                issuer: ctx.jwtIssuer,
+                actor: body.actor.trim(),
+                tenantId: apiKey.tenantId,
+                projectId: apiKey.projectId,
+                roomId,
+                roles: rawRoles as DocumentRole[],
+                ttlSec,
+            });
+
+            sendJson(res, 200, {
+                token: signed.token,
+                expiresAt: signed.claims.exp,
+                scopedRoomId: signed.scopedDocId,
+                tenantId: apiKey.tenantId,
+                projectId: apiKey.projectId,
+                roomId,
+                actor: signed.claims.sub,
+                roles: signed.claims.roles,
+            });
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
+        return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/v1/usage") {
+        let filterTenant: {tenantId: string; projectId: string} | null = null;
+        if (ctx.apiKeys.length > 0) {
+            const apiKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+            if (!apiKey) {
+                sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
+                return;
+            }
+            if (!apiKey.admin) {
+                filterTenant = {tenantId: apiKey.tenantId, projectId: apiKey.projectId};
+            }
+        }
+
+        const allBuckets = ctx.meter.snapshot();
+        const buckets = filterTenant
+            ? allBuckets.filter(b => b.tenantId === filterTenant.tenantId && b.projectId === filterTenant.projectId)
+            : allBuckets;
+        const liveConnections = filterTenant
+            ? ctx.meter.currentConnections(filterTenant.tenantId, filterTenant.projectId)
+            : ctx.handler.connectionCount;
+
+        sendJson(res, 200, {buckets, liveConnections});
         return;
     }
 
@@ -253,8 +455,7 @@ async function handleHttp(
         return;
     }
 
-    res.writeHead(404, {"content-type": "application/json; charset=utf-8"});
-    res.end(JSON.stringify({error: "not_found"}));
+    sendJson(res, 404, {error: "not_found"});
 }
 
 function renderPlaygroundHtml(storageKind: string, authEnabled: boolean): string {
