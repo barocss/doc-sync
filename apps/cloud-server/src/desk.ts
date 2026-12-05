@@ -317,6 +317,34 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         <tbody id="webhookBody"><tr><td colspan="7" class="muted">No webhook deliveries recorded yet.</td></tr></tbody>
       </table>
     </section>
+
+    <div class="cols">
+      <section class="card">
+        <h2>API Keys (Create / Rotate / Revoke)</h2>
+        <div class="row">
+          <input id="newKeyName" placeholder="Key label (e.g. prod-backend)" style="flex:1;" />
+          <button id="createKeyBtn" type="button">Create Key</button>
+        </div>
+        <div id="issuedKeyBanner" class="muted" style="margin-bottom:8px;">Raw secret keys are revealed once upon creation or rotation.</div>
+        <table>
+          <thead>
+            <tr><th>Name</th><th>Prefix</th><th>Status</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="keysBody"><tr><td colspan="4" class="muted">No API keys configured.</td></tr></tbody>
+        </table>
+      </section>
+
+      <section class="card">
+        <h2>Audit Log</h2>
+        <div class="muted" style="margin-bottom:8px;">Recent Control Plane mutations (API keys, webhooks, room authorizations).</div>
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Action</th><th>Actor</th><th>Target</th></tr>
+          </thead>
+          <tbody id="auditBody"><tr><td colspan="4" class="muted">No audit events recorded yet.</td></tr></tbody>
+        </table>
+      </section>
+    </div>
   </div>
 
   <script type="module">
@@ -450,6 +478,8 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
           }
         }
         void loadWebhooks();
+        void loadKeys();
+        void loadAuditLogs();
       } catch (err) {
         deskErrorEl.hidden = false;
         deskErrorEl.textContent = "Failed to load desk overview: " + (err instanceof Error ? err.message : String(err));
@@ -613,6 +643,77 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       previewVisible = !previewVisible;
       void renderLivePreview();
     });
+    async function loadKeys() {
+      const body = document.getElementById("keysBody");
+      try {
+        const res = await fetch("/v1/keys", {headers: authHeaders()});
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.keys.length) {
+          body.innerHTML = '<tr><td colspan="4" class="muted">No API keys configured.</td></tr>';
+          return;
+        }
+        body.innerHTML = data.keys.map(k =>
+          "<tr><td>" + esc(k.name) + "</td><td><code>" + esc(k.prefix) + "</code></td><td>" +
+          (k.revokedAt ? "revoked" : "active") + "</td><td>" +
+          (!k.revokedAt
+            ? '<button class="ghost sm" data-rotate-key="' + esc(k.id) + '" type="button">Rotate</button> <button class="ghost sm" data-revoke-key="' + esc(k.id) + '" type="button">Revoke</button>'
+            : "-") +
+          "</td></tr>"
+        ).join("");
+        for (const btn of body.querySelectorAll("button[data-rotate-key]")) {
+          btn.addEventListener("click", async () => {
+            const r = await fetch("/v1/keys/" + encodeURIComponent(btn.dataset.rotateKey) + "/rotate", {method: "POST", headers: authHeaders()});
+            const d = await r.json().catch(() => ({}));
+            if (r.ok && d.rawKey) {
+              document.getElementById("issuedKeyBanner").innerHTML = "Rotated key (copy once): <code>" + esc(d.rawKey) + "</code>";
+            }
+            void refreshDesk();
+          });
+        }
+        for (const btn of body.querySelectorAll("button[data-revoke-key]")) {
+          btn.addEventListener("click", async () => {
+            await fetch("/v1/keys/" + encodeURIComponent(btn.dataset.revokeKey), {method: "DELETE", headers: authHeaders()});
+            void refreshDesk();
+          });
+        }
+      } catch { /* ignore */ }
+    }
+
+    async function createKey() {
+      const nameEl = document.getElementById("newKeyName");
+      const name = nameEl.value.trim() || "api-key";
+      const res = await fetch("/v1/keys", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({name}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.rawKey) {
+        nameEl.value = "";
+        document.getElementById("issuedKeyBanner").innerHTML = "New key (copy once): <code>" + esc(data.rawKey) + "</code>";
+        void refreshDesk();
+      }
+    }
+
+    async function loadAuditLogs() {
+      const body = document.getElementById("auditBody");
+      try {
+        const res = await fetch("/v1/audit-logs?limit=15", {headers: authHeaders()});
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.entries.length) {
+          body.innerHTML = '<tr><td colspan="4" class="muted">No audit events recorded yet.</td></tr>';
+          return;
+        }
+        body.innerHTML = data.entries.map(e =>
+          "<tr><td>" + esc(new Date(e.occurredAt).toLocaleTimeString()) + "</td><td><code>" + esc(e.action) +
+          "</code></td><td>" + esc(e.actor) + "</td><td>" + esc(e.targetId ?? "-") + "</td></tr>"
+        ).join("");
+      } catch { /* ignore */ }
+    }
+
+    document.getElementById("createKeyBtn").addEventListener("click", () => { void createKey(); });
     document.getElementById("addWebhookBtn").addEventListener("click", () => { void addWebhook(); });
     document.getElementById("refreshBtn").addEventListener("click", refreshDesk);
     document.getElementById("mintBtn").addEventListener("click", loadInbox);

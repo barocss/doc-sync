@@ -598,3 +598,93 @@ test("Channel Desk exposes live activeRooms in /v1/desk/overview and retries dea
         await app.close();
     }
 });
+
+test("cloud server manages API keys (create, rotate, revoke) and records tenant-scoped audit logs", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "keys-audit-jwt-secret",
+        apiKeys: [
+            {key: "sk_live_acme", tenantId: "acme", projectId: "docs"},
+            {key: "sk_live_globex", tenantId: "globex", projectId: "docs"},
+        ],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        const html = await (await fetch(`${bound.url}/desk`)).text();
+        assert.equal(html.includes("API Keys (Create / Rotate / Revoke)"), true);
+        assert.equal(html.includes("Audit Log"), true);
+
+        // Non-admin Acme creates a new key; attempting admin: true is ignored.
+        const createRes = await fetch(`${bound.url}/v1/keys`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({name: "ci-runner", admin: true, tenantId: "globex"}),
+        });
+        assert.equal(createRes.status, 201);
+        const created = (await createRes.json()) as {
+            key: {id: string; name: string; tenantId: string; admin: boolean; prefix: string};
+            rawKey: string;
+        };
+        assert.equal(created.key.tenantId, "acme");
+        assert.equal(created.key.admin, false);
+        assert.equal(created.rawKey.startsWith("sk_live_"), true);
+
+        // New key immediately authenticates against Control Plane endpoints.
+        const checkNewKey = await fetch(`${bound.url}/v1/keys`, {
+            headers: {authorization: `Bearer ${created.rawKey}`},
+        });
+        assert.equal(checkNewKey.status, 200);
+
+        // Rotate the new key: old rawKey immediately fails (401), rotated rawKey succeeds.
+        const rotateRes = await fetch(`${bound.url}/v1/keys/${encodeURIComponent(created.key.id)}/rotate`, {
+            method: "POST",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(rotateRes.status, 200);
+        const rotated = (await rotateRes.json()) as {key: {id: string}; rawKey: string};
+
+        const oldAfterRotate = await fetch(`${bound.url}/v1/keys`, {
+            headers: {authorization: `Bearer ${created.rawKey}`},
+        });
+        assert.equal(oldAfterRotate.status, 401);
+
+        const newAfterRotate = await fetch(`${bound.url}/v1/keys`, {
+            headers: {authorization: `Bearer ${rotated.rawKey}`},
+        });
+        assert.equal(newAfterRotate.status, 200);
+
+        // Globex cannot revoke Acme's rotated key.
+        const crossTenantRevoke = await fetch(`${bound.url}/v1/keys/${encodeURIComponent(rotated.key.id)}`, {
+            method: "DELETE",
+            headers: {authorization: "Bearer sk_live_globex"},
+        });
+        assert.equal(crossTenantRevoke.status, 404);
+
+        // Acme revokes the rotated key -> immediately returns 401.
+        const revokeRes = await fetch(`${bound.url}/v1/keys/${encodeURIComponent(rotated.key.id)}`, {
+            method: "DELETE",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(revokeRes.status, 200);
+        const revokedCheck = await fetch(`${bound.url}/v1/keys`, {
+            headers: {authorization: `Bearer ${rotated.rawKey}`},
+        });
+        assert.equal(revokedCheck.status, 401);
+
+        // Audit log recorded api_key.created, api_key.rotated, api_key.revoked for Acme only.
+        const acmeAudit = (await (await fetch(`${bound.url}/v1/audit-logs`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        })).json()) as {entries: Array<{action: string; tenantId: string}>};
+        const actions = acmeAudit.entries.map(e => e.action);
+        assert.equal(actions.includes("api_key.created"), true);
+        assert.equal(actions.includes("api_key.rotated"), true);
+        assert.equal(actions.includes("api_key.revoked"), true);
+
+        const globexAudit = (await (await fetch(`${bound.url}/v1/audit-logs`, {
+            headers: {authorization: "Bearer sk_live_globex"},
+        })).json()) as {entries: unknown[]};
+        assert.equal(globexAudit.entries.length, 0);
+    } finally {
+        await app.close();
+    }
+});
