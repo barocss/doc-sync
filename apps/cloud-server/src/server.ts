@@ -10,6 +10,8 @@ import {
     MemoryStorageAdapter,
     MemoryThreadStore,
     PostgresStorageAdapter,
+    PostgresThreadStore,
+    PostgresWebhookOutbox,
     TokenBucketRateLimiter,
     UsageMeter,
     WebhookDispatcher,
@@ -101,6 +103,13 @@ export interface CloudServerHandle {
 const PKG_DIST_DIR = resolve(fileURLToPath(new URL("../../../packages/doc-sync/dist", import.meta.url)));
 const WIDGET_DIST_DIR = resolve(fileURLToPath(new URL("../../../packages/doc-sync-widget/dist", import.meta.url)));
 const VALID_ROLES = new Set<DocumentRole>(["read", "write", "admin"]);
+const VALID_WEBHOOK_EVENTS = new Set<WebhookEventType>([
+    "room.created",
+    "room.checkpointed",
+    "thread.created",
+    "comment.created",
+    "thread.resolved",
+]);
 
 const MIME_TYPES: Record<string, string> = {
     ".js": "application/javascript; charset=utf-8",
@@ -254,8 +263,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const jwtIssuer = options.jwtIssuer ?? "doc-sync-cloud";
     const apiKeys = options.apiKeys ?? [];
     const meter = options.meter ?? new UsageMeter();
-    const threads = options.threads ?? new MemoryThreadStore();
+    let threads: ThreadStore = options.threads ?? new MemoryThreadStore();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
+    let webhookOutbox: PostgresWebhookOutbox | undefined;
     let storage: StorageAdapter;
     let storageKind: "postgres" | "memory" | "custom";
     let closePool: (() => Promise<void>) | null = null;
@@ -270,6 +280,16 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         await pgAdapter.ensureSchema();
         storage = pgAdapter;
         storageKind = "postgres";
+        if (!options.threads) {
+            const pgThreads = new PostgresThreadStore({sql: pg.sql});
+            await pgThreads.ensureSchema();
+            threads = pgThreads;
+        }
+        webhookOutbox = new PostgresWebhookOutbox({sql: pg.sql});
+        await webhookOutbox.ensureSchema();
+        for (const persisted of await webhookOutbox.listSubscriptions()) {
+            webhooks.addSubscription(persisted);
+        }
     } else {
         storage = new MemoryStorageAdapter();
         storageKind = "memory";
@@ -309,6 +329,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             quota: options.quota,
             threads,
             webhooks,
+            webhookOutbox,
             authenticator,
             storageKind,
             startedAt,
@@ -374,6 +395,7 @@ interface HttpContext {
     quota?: QuotaEnforcer;
     threads: ThreadStore;
     webhooks: WebhookDispatcher;
+    webhookOutbox?: PostgresWebhookOutbox;
     authenticator?: Authenticator;
     storageKind: string;
     startedAt: number;
@@ -573,6 +595,131 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     emitWebhook("thread.resolved", {threadId: thread.id, actor, status: thread.status});
                 }
                 sendJson(res, 200, {thread});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+            return;
+        }
+    }
+
+    const webhookIdMatch = /^\/v1\/webhooks\/([^/]+)$/.exec(url.pathname);
+    const webhookTestMatch = /^\/v1\/webhooks\/([^/]+)\/test$/.exec(url.pathname);
+    if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch) {
+        try {
+            let matchedKey: TenantApiKeyConfig | null = null;
+            if (ctx.apiKeys.length > 0) {
+                matchedKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+                if (!matchedKey) {
+                    throw new HttpError(401, "unauthorized", "Valid tenant API key required");
+                }
+            }
+            const tenantId = matchedKey ? matchedKey.tenantId : "default";
+            const projectId = matchedKey ? matchedKey.projectId : "default";
+            const isAdmin = Boolean(matchedKey?.admin);
+
+            if (url.pathname === "/v1/webhooks" && req.method === "GET") {
+                const list = ctx.webhooks.listSubscriptions(isAdmin ? undefined : tenantId).map(s => ({
+                    id: s.id,
+                    tenantId: s.tenantId,
+                    projectId: s.projectId ?? null,
+                    url: s.url,
+                    events: s.events,
+                    enabled: s.enabled !== false,
+                    secretConfigured: Boolean(s.secret),
+                }));
+                sendJson(res, 200, {subscriptions: list});
+                return;
+            }
+
+            if (url.pathname === "/v1/webhooks" && req.method === "POST") {
+                const raw = await readJsonBody(req);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Webhook payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                if (typeof body.url !== "string" || !body.url.trim()) {
+                    throw new HttpError(400, "invalid_url", "url must be a non-empty string");
+                }
+                if (typeof body.secret !== "string" || !body.secret.trim()) {
+                    throw new HttpError(400, "invalid_secret", "secret must be a non-empty string");
+                }
+                const events = Array.isArray(body.events) && body.events.length > 0
+                    ? body.events
+                    : ["thread.created", "comment.created", "thread.resolved"];
+                if (events.some(e => typeof e !== "string" || !VALID_WEBHOOK_EVENTS.has(e as WebhookEventType))) {
+                    throw new HttpError(400, "invalid_events", "events contains an unsupported webhook event type");
+                }
+                const existing = ctx.webhooks.listSubscriptions(tenantId);
+                if (ctx.quota) {
+                    ctx.quota.assertWebhookAllowed(tenantId, existing.length);
+                }
+                const id = typeof body.id === "string" && body.id.trim()
+                    ? body.id.trim()
+                    : `whs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                const sub: WebhookSubscription = {
+                    id,
+                    tenantId,
+                    projectId,
+                    url: body.url.trim(),
+                    secret: body.secret.trim(),
+                    events: events as WebhookEventType[],
+                    enabled: body.enabled !== false,
+                };
+                ctx.webhooks.addSubscription(sub);
+                if (ctx.webhookOutbox) {
+                    await ctx.webhookOutbox.saveSubscription(sub);
+                }
+                sendJson(res, 201, {
+                    subscription: {
+                        id: sub.id,
+                        tenantId: sub.tenantId,
+                        projectId: sub.projectId ?? null,
+                        url: sub.url,
+                        events: sub.events,
+                        enabled: sub.enabled !== false,
+                        secretConfigured: true,
+                    },
+                });
+                return;
+            }
+
+            if (webhookIdMatch && req.method === "DELETE") {
+                const id = decodeURIComponent(webhookIdMatch[1]);
+                const existing = ctx.webhooks.listSubscriptions(isAdmin ? undefined : tenantId).find(s => s.id === id);
+                if (!existing) {
+                    throw new HttpError(404, "webhook_not_found", `Webhook "${id}" not found`);
+                }
+                ctx.webhooks.removeSubscription(id);
+                sendJson(res, 200, {deleted: true, id});
+                return;
+            }
+
+            if (webhookTestMatch && req.method === "POST") {
+                const id = decodeURIComponent(webhookTestMatch[1]);
+                const existing = ctx.webhooks.listSubscriptions(isAdmin ? undefined : tenantId).find(s => s.id === id);
+                if (!existing) {
+                    throw new HttpError(404, "webhook_not_found", `Webhook "${id}" not found`);
+                }
+                const eventType = existing.events[0] ?? "room.checkpointed";
+                ctx.webhooks.enqueue({
+                    id: `evt_test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    type: eventType,
+                    tenantId: existing.tenantId,
+                    projectId: existing.projectId ?? projectId,
+                    roomId: "webhook-test",
+                    occurredAt: Date.now(),
+                    data: {test: true, subscriptionId: existing.id},
+                });
+                const deliveries = await ctx.webhooks.deliverDue();
+                const matched = deliveries.filter(d => d.subscriptionId === existing.id);
+                sendJson(res, 200, {deliveries: matched});
                 return;
             }
         } catch (error) {
