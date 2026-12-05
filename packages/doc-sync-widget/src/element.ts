@@ -1,0 +1,342 @@
+import {DocSyncWidgetController} from "./controller.ts";
+import type {WidgetFeature, WidgetState, WidgetTheme} from "./controller.ts";
+
+export interface EmbedSnippetOptions {
+    scriptUrl: string;
+    serverUrl: string;
+    roomId: string;
+    authEndpoint?: string;
+    theme?: WidgetTheme;
+    features?: readonly WidgetFeature[];
+}
+
+function escapeAttr(value: string): string {
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+}
+
+/** Generate a copy-pasteable one-line HTML embed snippet for `<doc-sync-editor>`. */
+export function renderEmbedSnippet(options: EmbedSnippetOptions): string {
+    const attrs: string[] = [
+        `server-url="${escapeAttr(options.serverUrl)}"`,
+        `room-id="${escapeAttr(options.roomId)}"`,
+    ];
+    if (options.authEndpoint) attrs.push(`auth-endpoint="${escapeAttr(options.authEndpoint)}"`);
+    if (options.theme) attrs.push(`theme="${escapeAttr(options.theme)}"`);
+    if (options.features && options.features.length > 0) {
+        attrs.push(`features="${escapeAttr(options.features.join(","))}"`);
+    }
+    return `<script type="module" src="${escapeAttr(options.scriptUrl)}"></script>\n<doc-sync-editor ${attrs.join(" ")}></doc-sync-editor>`;
+}
+
+const WIDGET_STYLES = `
+:host {
+  display: block;
+  font-family: var(--ds-font, system-ui, -apple-system, sans-serif);
+  color: var(--ds-text, #111827);
+  --ds-accent: #2563eb;
+  --ds-bg: #ffffff;
+  --ds-surface: #f9fafb;
+  --ds-border: #e5e7eb;
+  --ds-muted: #6b7280;
+  --ds-radius: 12px;
+}
+:host([theme="dark"]) {
+  color: var(--ds-text, #f3f4f6);
+  --ds-bg: #111827;
+  --ds-surface: #1f2937;
+  --ds-border: #374151;
+  --ds-muted: #9ca3af;
+}
+.shell {
+  border: 1px solid var(--ds-border);
+  border-radius: var(--ds-radius);
+  background: var(--ds-bg);
+  overflow: hidden;
+}
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--ds-surface);
+  border-bottom: 1px solid var(--ds-border);
+  font-size: 13px;
+}
+.bar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ds-border);
+  font-size: 12px;
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.body { display: grid; grid-template-columns: 1fr 280px; min-height: 280px; }
+.body.no-threads { grid-template-columns: 1fr; }
+.editor {
+  width: 100%;
+  min-height: 280px;
+  padding: 14px;
+  border: none;
+  outline: none;
+  resize: vertical;
+  background: transparent;
+  color: inherit;
+  font: 14px/1.6 ui-monospace, SFMono-Regular, monospace;
+  box-sizing: border-box;
+}
+.sidebar {
+  border-left: 1px solid var(--ds-border);
+  background: var(--ds-surface);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.thread-card {
+  border: 1px solid var(--ds-border);
+  border-radius: 8px;
+  background: var(--ds-bg);
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.thread-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; color: var(--ds-muted); }
+.comment-item { margin: 4px 0; }
+.form { display: flex; gap: 6px; margin-top: auto; }
+.input {
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid var(--ds-border);
+  border-radius: 6px;
+  background: var(--ds-bg);
+  color: inherit;
+  font-size: 12px;
+}
+.btn {
+  padding: 5px 10px;
+  border: none;
+  border-radius: 6px;
+  background: var(--ds-accent);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.btn-ghost {
+  background: transparent;
+  color: var(--ds-muted);
+  border: 1px solid var(--ds-border);
+}
+.error { padding: 8px 14px; font-size: 12px; color: #b91c1c; background: #fef2f2; border-bottom: 1px solid #fecaca; }
+`;
+
+function parseFeatures(raw: string | null): WidgetFeature[] {
+    if (!raw) return ["presence", "threads"];
+    return raw
+        .split(",")
+        .map(s => s.trim())
+        .filter((s): s is WidgetFeature => s === "presence" || s === "threads" || s === "offline-p2p");
+}
+
+/**
+ * Create the `<doc-sync-editor>` Shadow DOM Web Component class on demand
+ * so importing this package in Node.js / SSR environments never throws.
+ */
+export function createDocSyncEditorClass(): typeof HTMLElement {
+    const Base = typeof HTMLElement !== "undefined" ? HTMLElement : (class {} as unknown as typeof HTMLElement);
+
+    return class DocSyncEditorElement extends Base {
+        static get observedAttributes(): string[] {
+            return ["server-url", "room-id", "actor", "token", "auth-endpoint", "theme", "features"];
+        }
+
+        private controller: DocSyncWidgetController | null = null;
+        private unsubscribe: (() => void) | null = null;
+        private sidebarOpen = true;
+        private applyingRemote = false;
+
+        connectedCallback(): void {
+            if (!this.shadowRoot) {
+                this.attachShadow({mode: "open"});
+            }
+            this.mountController();
+        }
+
+        disconnectedCallback(): void {
+            this.teardownController();
+        }
+
+        attributeChangedCallback(): void {
+            if (this.isConnected) {
+                this.mountController();
+            }
+        }
+
+        private teardownController(): void {
+            this.unsubscribe?.();
+            this.unsubscribe = null;
+            this.controller?.disconnect();
+            this.controller = null;
+        }
+
+        private mountController(): void {
+            this.teardownController();
+            const serverUrl = this.getAttribute("server-url") ?? "";
+            const roomId = this.getAttribute("room-id") ?? "";
+            if (!serverUrl || !roomId) return;
+
+            const themeAttr = this.getAttribute("theme");
+            const theme: WidgetTheme = themeAttr === "light" || themeAttr === "dark" ? themeAttr : "auto";
+            const features = parseFeatures(this.getAttribute("features"));
+            this.sidebarOpen = features.includes("threads");
+
+            this.controller = new DocSyncWidgetController({
+                serverUrl,
+                roomId,
+                actor: this.getAttribute("actor") ?? undefined,
+                token: this.getAttribute("token") ?? undefined,
+                authEndpoint: this.getAttribute("auth-endpoint") ?? undefined,
+                theme,
+                features,
+            });
+            this.renderShell();
+            this.unsubscribe = this.controller.subscribe(state => this.renderState(state));
+            this.controller.connect();
+        }
+
+        private renderShell(): void {
+            const root = this.shadowRoot;
+            if (!root) return;
+            const showThreads = this.controller?.features.has("threads") ?? false;
+            root.innerHTML = `
+                <style>${WIDGET_STYLES}</style>
+                <div class="shell">
+                    <div class="bar">
+                        <div class="bar-group">
+                            <strong>${escapeAttr(this.controller?.roomId ?? "")}</strong>
+                            <span id="status" class="pill">connecting</span>
+                        </div>
+                        <div class="bar-group">
+                            <div id="peers" class="bar-group"></div>
+                            ${showThreads ? '<button id="toggleThreads" class="btn btn-ghost" type="button">Threads</button>' : ""}
+                        </div>
+                    </div>
+                    <div id="error" class="error" hidden></div>
+                    <div id="body" class="body ${showThreads && this.sidebarOpen ? "" : "no-threads"}">
+                        <textarea id="editor" class="editor" placeholder="Start typing collaboratively..."></textarea>
+                        ${showThreads ? `
+                            <aside id="sidebar" class="sidebar" ${this.sidebarOpen ? "" : "hidden"}>
+                                <div id="threadList"></div>
+                                <form id="newThreadForm" class="form">
+                                    <input id="newThreadInput" class="input" placeholder="Add comment..." />
+                                    <button class="btn" type="submit">Post</button>
+                                </form>
+                            </aside>
+                        ` : ""}
+                    </div>
+                </div>
+            `;
+
+            const editor = root.getElementById("editor") as HTMLTextAreaElement | null;
+            editor?.addEventListener("input", () => {
+                if (!this.applyingRemote) {
+                    this.controller?.applyTextDiff(editor.value);
+                }
+            });
+
+            const toggleBtn = root.getElementById("toggleThreads");
+            toggleBtn?.addEventListener("click", () => {
+                this.sidebarOpen = !this.sidebarOpen;
+                const sidebar = root.getElementById("sidebar");
+                const body = root.getElementById("body");
+                if (sidebar) sidebar.hidden = !this.sidebarOpen;
+                body?.classList.toggle("no-threads", !this.sidebarOpen);
+            });
+
+            const form = root.getElementById("newThreadForm") as HTMLFormElement | null;
+            const input = root.getElementById("newThreadInput") as HTMLInputElement | null;
+            form?.addEventListener("submit", event => {
+                event.preventDefault();
+                const text = input?.value.trim();
+                if (!text || !this.controller) return;
+                const start = editor?.selectionStart ?? 0;
+                const end = editor?.selectionEnd ?? start;
+                const anchor = end > start ? {anchor: `sel:${start}`, focus: `sel:${end}`} : null;
+                void this.controller.createThread(text, anchor).then(() => {
+                    if (input) input.value = "";
+                });
+            });
+        }
+
+        private renderState(state: WidgetState): void {
+            const root = this.shadowRoot;
+            if (!root) return;
+
+            const statusEl = root.getElementById("status");
+            if (statusEl) statusEl.textContent = state.status;
+
+            const errorEl = root.getElementById("error");
+            if (errorEl) {
+                errorEl.hidden = !state.error;
+                errorEl.textContent = state.error ?? "";
+            }
+
+            const editor = root.getElementById("editor") as HTMLTextAreaElement | null;
+            if (editor && editor.value !== state.text) {
+                this.applyingRemote = true;
+                const pos = editor.selectionStart;
+                editor.value = state.text;
+                editor.setSelectionRange(pos, pos);
+                this.applyingRemote = false;
+            }
+
+            const peersEl = root.getElementById("peers");
+            if (peersEl) {
+                peersEl.innerHTML = state.peers
+                    .map(p => `<span class="pill"><span class="dot" style="background:${escapeAttr(p.color)}"></span>${escapeAttr(p.name)}</span>`)
+                    .join("");
+            }
+
+            const threadList = root.getElementById("threadList");
+            if (threadList) {
+                threadList.innerHTML = state.threads
+                    .map(t => `
+                        <div class="thread-card">
+                            <div class="thread-head">
+                                <span>${escapeAttr(t.status)}</span>
+                                <button class="btn btn-ghost" data-resolve="${escapeAttr(t.id)}" data-next="${t.status === "open" ? "resolved" : "open"}" type="button">
+                                    ${t.status === "open" ? "Resolve" : "Reopen"}
+                                </button>
+                            </div>
+                            ${t.comments.map(c => `<div class="comment-item"><strong>${escapeAttr(c.actor)}</strong>: ${escapeAttr(c.body)}</div>`).join("")}
+                        </div>
+                    `)
+                    .join("");
+                for (const btn of threadList.querySelectorAll<HTMLButtonElement>("button[data-resolve]")) {
+                    btn.addEventListener("click", () => {
+                        const threadId = btn.dataset.resolve;
+                        const next = btn.dataset.next as "open" | "resolved" | undefined;
+                        if (threadId && next) {
+                            void this.controller?.setThreadStatus(threadId, next);
+                        }
+                    });
+                }
+            }
+        }
+    };
+}
+
+/** Register `<doc-sync-editor>` in the browser CustomElementRegistry (idempotent). */
+export function registerDocSyncWidget(tagName = "doc-sync-editor"): void {
+    if (typeof customElements === "undefined") return;
+    if (!customElements.get(tagName)) {
+        customElements.define(tagName, createDocSyncEditorClass());
+    }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@barocss/doc-sync-widget",
+  "description": "One-line Shadow DOM collaborative editor, Presence, and anchor threads Web Component for DocSync",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@barocss/doc-sync": "^0.1.1"
+  }
+}
