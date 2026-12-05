@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {Client} from "../../../packages/doc-sync/src/client/index.ts";
-import {WebhookDispatcher, verifyWebhookSignature} from "../../../packages/doc-sync/src/server/index.ts";
+import {QuotaEnforcer, WebhookDispatcher, verifyWebhookSignature} from "../../../packages/doc-sync/src/server/index.ts";
 import {WebSocketTransport} from "../../../packages/doc-sync/src/sync/index.ts";
 import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../src/server.ts";
 
@@ -348,6 +348,94 @@ test("cloud server serves Channel Desk HTML at /desk and tenant-scoped /v1/desk/
         })).json()) as {tenant: {admin: boolean}; webhooks: {delivered: number}};
         assert.equal(adminDesk.tenant.admin, true);
         assert.equal(adminDesk.webhooks.delivered, 1);
+    } finally {
+        await app.close();
+    }
+});
+
+test("cloud server exposes tenant-scoped /v1/webhooks CRUD, quota enforcement, and signed test dispatch", async () => {
+    const received: Array<{event: string; signature: string; body: string}> = [];
+    const webhooks = new WebhookDispatcher({
+        fetchImpl: async (_url, init) => {
+            received.push({
+                event: init.headers["x-doc-sync-event"],
+                signature: init.headers["x-doc-sync-signature"],
+                body: init.body,
+            });
+            return {ok: true, status: 200};
+        },
+    });
+    const quota = new QuotaEnforcer({
+        defaultPlan: "free",
+        plans: {acme: {plan: "free", maxWebhooks: 1}},
+    });
+
+    const app = await createCloudServer({
+        jwtSecret: "cloud-webhooks-crud-secret",
+        apiKeys: [
+            {key: "sk_live_acme", tenantId: "acme", projectId: "docs"},
+            {key: "sk_live_globex", tenantId: "globex", projectId: "docs"},
+        ],
+        webhooks,
+        quota,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        const createRes = await fetch(`${bound.url}/v1/webhooks`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({
+                url: "https://acme.example/hook",
+                secret: "whsec_acme_crud",
+                events: ["thread.created", "thread.resolved"],
+            }),
+        });
+        assert.equal(createRes.status, 201);
+        const {subscription} = (await createRes.json()) as {
+            subscription: {id: string; secretConfigured: boolean; secret?: string};
+        };
+        assert.equal(subscription.secretConfigured, true);
+        assert.equal(subscription.secret, undefined);
+
+        // Quota prevents registering a 2nd webhook on the free plan (maxWebhooks: 1).
+        const secondRes = await fetch(`${bound.url}/v1/webhooks`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({
+                url: "https://acme.example/hook2",
+                secret: "whsec_acme_2",
+                events: ["thread.created"],
+            }),
+        });
+        assert.equal(secondRes.status, 429);
+
+        // Globex cannot see Acme's webhook.
+        const globexList = (await (await fetch(`${bound.url}/v1/webhooks`, {
+            headers: {authorization: "Bearer sk_live_globex"},
+        })).json()) as {subscriptions: unknown[]};
+        assert.equal(globexList.subscriptions.length, 0);
+
+        // Test dispatch delivers a signed event.
+        const testRes = await fetch(`${bound.url}/v1/webhooks/${encodeURIComponent(subscription.id)}/test`, {
+            method: "POST",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(testRes.status, 200);
+        assert.equal(received.length, 1);
+        assert.equal(received[0].event, "thread.created");
+        assert.equal(await verifyWebhookSignature(received[0].body, received[0].signature, "whsec_acme_crud"), true);
+
+        // Delete webhook and verify list is empty.
+        const delRes = await fetch(`${bound.url}/v1/webhooks/${encodeURIComponent(subscription.id)}`, {
+            method: "DELETE",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(delRes.status, 200);
+        const acmeList = (await (await fetch(`${bound.url}/v1/webhooks`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        })).json()) as {subscriptions: unknown[]};
+        assert.equal(acmeList.subscriptions.length, 0);
     } finally {
         await app.close();
     }

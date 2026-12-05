@@ -191,6 +191,7 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       <div class="kpi"><div class="kpi-label">Active Rooms</div><div id="kpiRooms" class="kpi-value">0</div></div>
       <div class="kpi"><div class="kpi-label">Synced Operations</div><div id="kpiOps" class="kpi-value">0</div></div>
       <div class="kpi"><div class="kpi-label">Webhook Deliveries (OK / Pending / DLQ)</div><div id="kpiWebhooks" class="kpi-value">0 / 0 / 0</div></div>
+      <div class="kpi"><div class="kpi-label">Plan &amp; Quota Remaining</div><div id="kpiQuota" class="kpi-value">-</div></div>
     </div>
 
     <div class="cols">
@@ -233,6 +234,22 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
           <tr><th>Tenant</th><th>Project</th><th>Active Rooms</th><th>Peak Conns</th><th>Changes</th><th>Ops</th></tr>
         </thead>
         <tbody id="usageBody"><tr><td colspan="6" class="muted">No usage buckets recorded yet.</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Webhook Subscriptions</h2>
+      <div class="row">
+        <input id="whUrl" placeholder="https://your-app.example/webhooks/docsync" style="flex:2;min-width:220px;" />
+        <input id="whSecret" type="password" placeholder="Signing secret (whsec_...)" style="flex:1;min-width:160px;" />
+        <button id="addWebhookBtn" type="button">Add Webhook</button>
+      </div>
+      <div id="whMsg" class="muted" style="margin-bottom:8px;">Register a webhook endpoint and click Test to verify HMAC-SHA256 delivery.</div>
+      <table>
+        <thead>
+          <tr><th>ID</th><th>URL</th><th>Events</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="subsBody"><tr><td colspan="4" class="muted">No webhook subscriptions configured.</td></tr></tbody>
       </table>
     </section>
 
@@ -295,9 +312,13 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         document.getElementById("kpiOps").textContent = String(data.usage.totals.opsSubmitted);
         document.getElementById("kpiWebhooks").textContent =
           data.webhooks.delivered + " / " + data.webhooks.pending + " / " + data.webhooks.deadLetters;
+        document.getElementById("kpiQuota").textContent = data.quota
+          ? (data.quota.plan + " (" + (data.quota.remaining.connections ?? "∞") + " conns left)")
+          : "unlimited";
         tenantBadgeEl.textContent = data.tenant
           ? ("scope: " + data.tenant.tenantId + "/" + data.tenant.projectId + (data.tenant.admin ? " (admin)" : ""))
           : "scope: open";
+        void loadWebhooks();
 
         const usageBody = document.getElementById("usageBody");
         if (!data.usage.buckets.length) {
@@ -365,6 +386,64 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     document.getElementById("copySnippetBtn").addEventListener("click", () => {
       void navigator.clipboard?.writeText(document.getElementById("snippetOut").textContent || "");
     });
+    async function loadWebhooks() {
+      const subsBody = document.getElementById("subsBody");
+      try {
+        const res = await fetch("/v1/webhooks", {headers: authHeaders()});
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.subscriptions.length) {
+          subsBody.innerHTML = '<tr><td colspan="4" class="muted">No webhook subscriptions configured.</td></tr>';
+          return;
+        }
+        subsBody.innerHTML = data.subscriptions.map(s =>
+          "<tr><td>" + esc(s.id) + "</td><td>" + esc(s.url) + "</td><td>" + esc(s.events.join(", ")) +
+          '</td><td><button class="ghost" data-test="' + esc(s.id) + '" type="button">Test</button> ' +
+          '<button class="ghost" data-del="' + esc(s.id) + '" type="button">Delete</button></td></tr>'
+        ).join("");
+        for (const btn of subsBody.querySelectorAll("button[data-test]")) {
+          btn.addEventListener("click", async () => {
+            const id = btn.dataset.test;
+            const r = await fetch("/v1/webhooks/" + encodeURIComponent(id) + "/test", {method: "POST", headers: authHeaders()});
+            document.getElementById("whMsg").textContent = r.ok ? ("Dispatched test event for " + id) : ("Test failed (" + r.status + ")");
+            void refreshDesk();
+          });
+        }
+        for (const btn of subsBody.querySelectorAll("button[data-del]")) {
+          btn.addEventListener("click", async () => {
+            const id = btn.dataset.del;
+            await fetch("/v1/webhooks/" + encodeURIComponent(id), {method: "DELETE", headers: authHeaders()});
+            void loadWebhooks();
+          });
+        }
+      } catch { /* ignore */ }
+    }
+
+    async function addWebhook() {
+      const url = document.getElementById("whUrl").value.trim();
+      const secret = document.getElementById("whSecret").value.trim();
+      const msgEl = document.getElementById("whMsg");
+      if (!url || !secret) {
+        msgEl.textContent = "Enter both webhook URL and signing secret.";
+        return;
+      }
+      const res = await fetch("/v1/webhooks", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({url, secret, events: ["thread.created", "comment.created", "thread.resolved"]}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        msgEl.textContent = "Error: " + (data.message || ("HTTP " + res.status));
+        return;
+      }
+      document.getElementById("whUrl").value = "";
+      document.getElementById("whSecret").value = "";
+      msgEl.textContent = "Registered webhook " + data.subscription.id;
+      void loadWebhooks();
+    }
+
+    document.getElementById("addWebhookBtn").addEventListener("click", () => { void addWebhook(); });
     document.getElementById("refreshBtn").addEventListener("click", refreshDesk);
     document.getElementById("mintBtn").addEventListener("click", mintAndInspect);
 
