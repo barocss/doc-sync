@@ -14,7 +14,17 @@ services:
         value: "8080"
       - key: COMPACT_EVERY
         value: "64"
+      - key: DOC_SYNC_DEFAULT_PLAN
+        value: free
       - key: DATABASE_URL
         sync: false
-      - key: DOC_SYNC_TOKENS
+      - key: DOC_SYNC_JWT_SECRET
+        sync: false
+      - key: DOC_SYNC_SESSION_SECRET
+        sync: false
+      - key: DOC_SYNC_API_KEYS
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_MAP
         sync: false

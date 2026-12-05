@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-docsync}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-docsync_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-docsync}
+    ports:
+      - "5432:5432"
+    volumes:
+      - docsync_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docsync} -d ${POSTGRES_DB:-docsync}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  cloud-server:
+    build:
+      context: ../..
+      dockerfile: apps/cloud-server/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      COMPACT_EVERY: "${COMPACT_EVERY:-64}"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-docsync}:${POSTGRES_PASSWORD:-docsync_local_dev}@postgres:5432/${POSTGRES_DB:-docsync}"
+      DOC_SYNC_JWT_SECRET: "${DOC_SYNC_JWT_SECRET:-change-me-jwt-secret}"
+      DOC_SYNC_SESSION_SECRET: "${DOC_SYNC_SESSION_SECRET:-change-me-session-secret}"
+      DOC_SYNC_DEFAULT_PLAN: "${DOC_SYNC_DEFAULT_PLAN:-free}"
+      DOC_SYNC_API_KEYS: '${DOC_SYNC_API_KEYS:-[{"key":"sk_admin_local_dev","tenantId":"default","projectId":"main","admin":true}]}'
+      STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+      STRIPE_PRICE_MAP: "${STRIPE_PRICE_MAP:-}"
+
+volumes:
+  docsync_pgdata:
