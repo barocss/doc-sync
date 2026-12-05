@@ -1,106 +1,87 @@
-# DocSync SaaS Quickstart & Production Checklist
+# DocSync Cloud SaaS Quickstart & Production Checklist
 
-This guide covers running the full multi-tenant DocSync stack locally and deploying it to production (Node.js + PostgreSQL or Cloudflare Workers Durable Objects).
+This guide walks you through running DocSync Cloud locally, embedding the 1-line `<doc-sync-editor>` widget, operating Channel Desk (`/desk`), and deploying to production with PostgreSQL, HttpOnly session auth, and Stripe billing webhooks.
 
-## 1. Run Locally in 60 Seconds
+---
+
+## 1. Local Quickstart (30 seconds)
 
 ```bash
+npm install
 npm run build --workspace @barocss/doc-sync
 npm run build --workspace @barocss/doc-sync-widget
 node apps/cloud-server/src/index.ts
 ```
 
-Open in your browser:
-- `http://127.0.0.1:8080/demo` — Side-by-side `<doc-sync-editor>` widgets (Light + Dark) with live Rich-Text marks, CRDT anchor threads, and one-click AI Agent Copilot streaming / `@agent-copilot` mention replies.
-- `http://127.0.0.1:8080/desk` — Channel Desk admin console (live connections, tenant usage buckets, plan quota remaining, 1-line embed snippet generator, Room JWT minting, and webhook subscription manager).
-- `http://127.0.0.1:8080/healthz` — Health & storage readiness endpoint.
+Open these URLs in your browser:
+- **Live SaaS Demo**: `http://localhost:8080/demo` (side-by-side Shadow DOM widgets + AI Agent streaming & `@mention` replies)
+- **Channel Desk Console**: `http://localhost:8080/desk` (active rooms, interactive thread inbox, widget preview, API keys, audit logs, webhook DLQ retry)
+- **Raw WebSocket Playground**: `http://localhost:8080/`
+- **Health Check**: `http://localhost:8080/healthz`
 
-## 2. One-Line Widget Embed (`@barocss/doc-sync-widget`)
+---
 
-Embed a Shadow DOM collaborative editor anywhere with two lines of HTML:
+## 2. 1-Line Widget Embed
+
+Drop the Shadow DOM Web Component into any web app:
 
 ```html
-<script type="module" src="https://your-docsync-host.example/widget/index.js"></script>
+<script type="module" src="https://your-docsync-host/widget/index.js"></script>
 <doc-sync-editor
-  server-url="https://your-docsync-host.example"
-  room-id="contract-1"
+  server-url="https://your-docsync-host"
+  room-id="team-roadmap"
   auth-endpoint="/api/docsync-token"
   theme="auto"
   features="presence,threads"
 ></doc-sync-editor>
 ```
 
-Your backend `/api/docsync-token` endpoint calls `POST /v1/rooms/:roomId/authorize` with your server-side tenant API key (`Authorization: Bearer sk_live_...`) and returns `{ token }` to the browser.
-
-For local-only or WebRTC P2P mode without a cloud server:
-
-```html
-<doc-sync-editor room-id="offline-note" features="offline-p2p"></doc-sync-editor>
-```
-
-## 3. Control Plane APIs (`apps/cloud-server`)
-
-| Endpoint | Auth | Purpose |
-| --- | --- | --- |
-| `POST /v1/rooms/:roomId/authorize` | Tenant API Key | Mint short-lived HS256 Room JWT (`tenantId:projectId:roomId`) |
-| `GET /v1/usage` | Tenant API Key | Tenant-scoped usage rollup buckets & live connections |
-| `GET /v1/desk/overview` | Tenant API Key | Channel Desk KPIs, quota status, and recent webhook deliveries |
-| `GET/POST /v1/rooms/:roomId/threads` | Room JWT | List or create CRDT anchor-bound comment threads (`429` on quota) |
-| `POST /v1/rooms/:roomId/threads/:id/comments` | Room JWT | Reply to a thread with `@mention` extraction |
-| `PATCH /v1/rooms/:roomId/threads/:id` | Room JWT | Resolve or reopen a thread |
-| `GET/POST/DELETE /v1/webhooks` | Tenant API Key | Manage tenant webhook subscriptions (secrets masked on read) |
-| `POST /v1/webhooks/:id/test` | Tenant API Key | Dispatch an HMAC-SHA256 signed test event |
-
-## 4. Production Environment Variables
-
-### Track 1: Node.js + PostgreSQL (`apps/cloud-server`)
-
-```bash
-PORT=8080
-DATABASE_URL=postgres://<user>:<password>@<host>:5432/docsync
-DOC_SYNC_JWT_SECRET=<32+ byte random secret>
-DOC_SYNC_JWT_ISSUER=doc-sync-cloud
-DOC_SYNC_API_KEYS='[{"key":"sk_live_acme","tenantId":"acme","projectId":"docs"}]'
-```
-
-When `DATABASE_URL` is configured, `apps/cloud-server` automatically initializes:
-- `PostgresStorageAdapter` (WAL + checkpoint compaction)
-- `PostgresThreadStore` (`doc_sync_threads`, `doc_sync_thread_comments`)
-- `PostgresWebhookOutbox` (`doc_sync_webhook_subscriptions`, `doc_sync_webhook_deliveries`)
-
-### Track 2: Cloudflare Workers + Durable Objects (`apps/cloudflare-worker`)
-
-Set the following Worker secrets/vars in `wrangler.toml` or via `wrangler secret put`:
-- `DOC_SYNC_JWT_SECRET`
-- `DOC_SYNC_API_KEYS`
-- `DOC_SYNC_PLANS` (optional per-tenant `QuotaEnforcer` plan JSON)
-
-## 5. AI Agent Participant SDK
-
-Connect an LLM worker as a first-class collaborative actor:
+Your host backend exchanges its server-side Tenant API Key for a short-lived HS256 Room JWT via `POST /v1/rooms/:roomId/authorize`:
 
 ```ts
-import {createAgentParticipant} from "@barocss/doc-sync/server";
-
-const agent = createAgentParticipant({
-  serverUrl: "https://your-docsync-host.example",
-  roomId: "contract-1",
-  agentId: "agent-copilot",
-  name: "DocSync AI",
-  token: roomJwt,
+const res = await fetch("https://your-docsync-host/v1/rooms/team-roadmap/authorize", {
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    authorization: `Bearer ${process.env.DOC_SYNC_API_KEY}`,
+  },
+  body: JSON.stringify({actor: currentUser.id, roles: ["read", "write"], ttlSec: 900}),
 });
-
-agent.connect();
-await agent.streamInsert(llmTokenStream, {delayMs: 20});
-await agent.respondToMentions(({comment}) => `Reviewed: ${comment.body}`);
+const {token} = await res.json();
 ```
 
-## 6. Pre-Deploy Verification Checklist
+---
 
-- [ ] `npm run build --workspace @barocss/doc-sync`
-- [ ] `npm run build --workspace @barocss/doc-sync-widget`
-- [ ] `npm run typecheck --workspace @barocss/doc-sync`
-- [ ] `npm run typecheck --workspace @barocss/doc-sync-widget`
-- [ ] `npm run check:readmes`
-- [ ] `npm run docs:build && npm run docs:check`
-- [ ] `node --test apps/cloud-server/test/cloud-server.test.ts apps/cloudflare-worker/test/cloudflare-worker.test.ts packages/doc-sync/test/saas-extensions.test.ts packages/doc-sync-widget/test/widget.test.ts`
+## 3. Production Environment Variables (`apps/cloud-server`)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `PORT` / `HOST` | No | HTTP & WebSocket bind address (defaults: `8080`, `0.0.0.0`). |
+| `DATABASE_URL` | Recommended | PostgreSQL connection string (`npm install pg`). Automatically initializes and wires `PostgresStorageAdapter`, `PostgresThreadStore`, `PostgresWebhookOutbox`, `PostgresApiKeyStore`, and `PostgresAuditLogStore`. |
+| `DOC_SYNC_JWT_SECRET` | Recommended | HS256 signing secret for multi-tenant Room JWTs (`/v1/rooms/:roomId/authorize`). |
+| `DOC_SYNC_JWT_ISSUER` | No | JWT `iss` claim (default: `"doc-sync-cloud"`). |
+| `DOC_SYNC_SESSION_SECRET` | Recommended | HMAC-SHA256 secret signing Channel Desk `HttpOnly; SameSite=Lax` session cookies (`SESSION_SECRET` alias also supported; defaults to `DOC_SYNC_JWT_SECRET` or random per-boot secret). |
+| `DOC_SYNC_API_KEYS` | Recommended | JSON array of initial tenant API keys seeded idempotently on boot (e.g. `[{"key":"sk_live_...","tenantId":"acme","projectId":"docs","admin":true}]`). |
+| `DOC_SYNC_DEFAULT_PLAN` | No | Default `QuotaEnforcer` plan tier (`free` \| `starter` \| `pro` \| `enterprise`). |
+| `STRIPE_WEBHOOK_SECRET` | Optional | Stripe webhook signing secret (`whsec_...`) enabling `POST /v1/billing/stripe/webhook`. |
+| `STRIPE_PRICE_MAP` | Optional | JSON object mapping Stripe Price IDs to plan tiers (e.g. `{"price_starter_monthly":"starter","price_pro_monthly":"pro"}`). |
+| `COMPACT_EVERY` | No | Checkpoint compaction interval in changes (default: `64`). |
+
+---
+
+## 4. Control Plane Security & Operations
+
+- **Channel Desk Session Auth**: Sign in at `/desk` using any active Tenant API Key (`POST /v1/desk/login`). The server issues an `HttpOnly; SameSite=Lax` cookie (`Secure` automatically enabled behind HTTPS reverse proxies via `x-forwarded-proto: https`) and never persists raw keys in `localStorage`. Revoking the backing API key immediately invalidates its Desk sessions.
+- **API Key Lifecycle**: Manage keys via `/desk` or `/v1/keys` (`GET`, `POST`, `POST /v1/keys/:id/rotate`, `DELETE /v1/keys/:id`). Keys are stored strictly as SHA-256 hashes and verified in constant time.
+- **Audit Logs**: Query tenant-scoped Control Plane mutations (`api_key.*`, `webhook.*`, `room.authorized`, `desk.login/logout`, `billing.plan_updated`, `billing.payment_failed`) via `GET /v1/audit-logs?action=...&limit=50`.
+- **Stripe Billing Webhooks**: Point your Stripe webhook endpoint to `POST https://your-docsync-host/v1/billing/stripe/webhook` and subscribe to `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, and `invoice.payment_failed`. Include `metadata.tenantId` on Checkout Sessions / Subscriptions so `QuotaEnforcer` upgrades or downgrades the tenant immediately.
+
+---
+
+## 5. Production Deployment Checklist
+
+- [ ] Set `DATABASE_URL` and install `pg` so rooms, anchor threads, webhook subscriptions, API keys, and audit logs persist in PostgreSQL.
+- [ ] Configure strong random secrets for `DOC_SYNC_JWT_SECRET` and `DOC_SYNC_SESSION_SECRET`.
+- [ ] Terminate TLS at your reverse proxy / load balancer and forward `x-forwarded-proto: https` + WebSocket `Upgrade` headers to `/ws`.
+- [ ] Configure `STRIPE_WEBHOOK_SECRET` and `STRIPE_PRICE_MAP` if enforcing automated subscription tiers.
+- [ ] Monitor `GET /healthz` for liveness/readiness probes and inspect dead-letter webhooks in `/desk`.
