@@ -181,6 +181,16 @@ export class WebhookDispatcher {
         return this.subscriptions.delete(id);
     }
 
+    /** List registered webhook subscriptions, optionally filtered by tenant. */
+    listSubscriptions(tenantId?: string): WebhookSubscription[] {
+        const out: WebhookSubscription[] = [];
+        for (const sub of this.subscriptions.values()) {
+            if (tenantId && sub.tenantId !== tenantId) continue;
+            out.push({...sub, events: [...sub.events]});
+        }
+        return out;
+    }
+
     /** Enqueue delivery records for all enabled subscriptions matching the event. */
     enqueue(event: WebhookEvent): WebhookDeliveryRecord[] {
         const queued: WebhookDeliveryRecord[] = [];
