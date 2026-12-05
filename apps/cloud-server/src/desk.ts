@@ -206,8 +206,11 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     </header>
 
     <div class="bar">
-      <input id="apiKey" type="password" placeholder="Tenant API Key (sk_live_...)" style="flex:1;min-width:220px;" />
-      <button id="refreshBtn" type="button">Refresh Desk</button>
+      <input id="apiKey" type="password" placeholder="Sign in with Tenant API Key (sk_live_...)" style="flex:1;min-width:220px;" />
+      <button id="signInBtn" type="button">Sign In</button>
+      <span id="sessionInfo" class="pill" hidden></span>
+      <button id="signOutBtn" class="ghost" type="button" hidden>Sign Out</button>
+      <button id="refreshBtn" class="ghost" type="button">Refresh Desk</button>
       <label class="muted"><input id="autoRefresh" type="checkbox" checked /> Auto-refresh (3s)</label>
       <div style="margin-left:auto;display:flex;gap:12px;">
         <a class="nav-link" href="/demo">Live Demo &rarr;</a>
@@ -713,6 +716,74 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       } catch { /* ignore */ }
     }
 
+    async function syncSession() {
+      try {
+        const res = await fetch("/v1/desk/session", {credentials: "same-origin"});
+        if (!res.ok) return false;
+        const data = await res.json();
+        const signInBtn = document.getElementById("signInBtn");
+        const signOutBtn = document.getElementById("signOutBtn");
+        const sessionInfo = document.getElementById("sessionInfo");
+        if (data.authenticated && data.mode === "session" && data.session) {
+          apiKeyEl.hidden = true;
+          signInBtn.hidden = true;
+          sessionInfo.hidden = false;
+          sessionInfo.textContent = "session: " + data.session.tenantId + "/" + data.session.projectId + " (" + data.session.name + ")";
+          signOutBtn.hidden = false;
+          return true;
+        }
+        if (data.authenticated && data.mode === "open") {
+          apiKeyEl.hidden = true;
+          signInBtn.hidden = true;
+          sessionInfo.hidden = false;
+          sessionInfo.textContent = "session: open mode";
+          signOutBtn.hidden = true;
+          return true;
+        }
+        apiKeyEl.hidden = false;
+        signInBtn.hidden = false;
+        sessionInfo.hidden = true;
+        signOutBtn.hidden = true;
+        return false;
+      } catch {
+        return false;
+      }
+    }
+
+    async function signIn() {
+      const apiKey = apiKeyEl.value.trim();
+      if (!apiKey) {
+        deskErrorEl.hidden = false;
+        deskErrorEl.textContent = "Enter a valid Tenant API Key to sign in.";
+        return;
+      }
+      deskErrorEl.hidden = true;
+      const res = await fetch("/v1/desk/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"content-type": "application/json"},
+        body: JSON.stringify({apiKey}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        deskErrorEl.hidden = false;
+        deskErrorEl.textContent = "Sign in failed: " + (data.message || ("HTTP " + res.status));
+        return;
+      }
+      apiKeyEl.value = "";
+      await syncSession();
+      void refreshDesk();
+    }
+
+    async function signOut() {
+      await fetch("/v1/desk/logout", {method: "POST", credentials: "same-origin"});
+      await syncSession();
+      deskErrorEl.hidden = false;
+      deskErrorEl.textContent = "Signed out. Enter an API key to sign in again.";
+    }
+
+    document.getElementById("signInBtn").addEventListener("click", () => { void signIn(); });
+    document.getElementById("signOutBtn").addEventListener("click", () => { void signOut(); });
     document.getElementById("createKeyBtn").addEventListener("click", () => { void createKey(); });
     document.getElementById("addWebhookBtn").addEventListener("click", () => { void addWebhook(); });
     document.getElementById("refreshBtn").addEventListener("click", refreshDesk);
@@ -726,7 +797,7 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     }, 3000);
 
     updateSnippet();
-    refreshDesk();
+    void syncSession().then(() => refreshDesk());
   </script>
 </body>
 </html>`;

@@ -129,8 +129,12 @@ export type {
     StreamInsertOptions,
 } from "./agent-participant.ts";
 export {
+    DESK_SESSION_COOKIE,
     MemoryApiKeyStore,
     MemoryAuditLogStore,
+    parseCookieHeader,
+    signDeskSessionToken,
+    verifyDeskSessionToken,
 } from "./control-plane.ts";
 export type {
     ApiKeyRecord,
@@ -139,6 +143,7 @@ export type {
     AuditLogFilter,
     AuditLogStore,
     CreateApiKeyInput,
+    DeskSessionClaims,
     IssuedApiKey,
     RecordAuditInput,
     SeedApiKeyInput,
