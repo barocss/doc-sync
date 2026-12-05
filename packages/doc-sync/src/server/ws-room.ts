@@ -56,8 +56,18 @@ export interface WsRoomHandlerOptions {
     quota?: QuotaEnforcer;
 }
 
+export interface ActiveRoomSummary {
+    roomId: string;
+    scopedRoomId: string;
+    tenantId: string;
+    projectId: string;
+    connections: number;
+    actors: string[];
+}
+
 type SessionState = {
     docId: string;
+    logicalRoomId: string;
     actor: string;
     auth: AuthContext;
     unsubscribe: () => void;
@@ -79,7 +89,7 @@ export class WsRoomHandler {
     private readonly maxFrameBytes: number;
     private readonly meter?: UsageMeter;
     private readonly quota?: QuotaEnforcer;
-    private readonly activeSessions = new Set<MessageSocket>();
+    private readonly activeSessions = new Map<MessageSocket, SessionState | null>();
 
     constructor(options: WsRoomHandlerOptions) {
         this.store = options.store;
@@ -98,9 +108,42 @@ export class WsRoomHandler {
         return this.activeSessions.size;
     }
 
+    /** List currently active rooms and their connected actors, optionally scoped by tenant/project. */
+    listActiveRooms(filter?: {tenantId?: string; projectId?: string}): ActiveRoomSummary[] {
+        const grouped = new Map<string, {summary: ActiveRoomSummary; actors: Set<string>}>();
+        for (const session of this.activeSessions.values()) {
+            if (!session) continue;
+            const tenantId = session.auth.tenantId ?? "default";
+            const projectId = session.auth.projectId ?? "default";
+            if (filter?.tenantId && tenantId !== filter.tenantId) continue;
+            if (filter?.projectId && projectId !== filter.projectId) continue;
+            let entry = grouped.get(session.docId);
+            if (!entry) {
+                entry = {
+                    summary: {
+                        roomId: session.logicalRoomId,
+                        scopedRoomId: session.docId,
+                        tenantId,
+                        projectId,
+                        connections: 0,
+                        actors: [],
+                    },
+                    actors: new Set<string>(),
+                };
+                grouped.set(session.docId, entry);
+            }
+            entry.summary.connections += 1;
+            entry.actors.add(session.actor);
+        }
+        return [...grouped.values()].map(({summary, actors}) => ({
+            ...summary,
+            actors: [...actors].sort(),
+        }));
+    }
+
     /** Attach a newly connected `MessageSocket` to the room handler. */
     attach(socket: MessageSocket): () => void {
-        this.activeSessions.add(socket);
+        this.activeSessions.set(socket, null);
         let session: SessionState | null = null;
         let closed = false;
         let queue: Promise<void> = Promise.resolve();
@@ -225,11 +268,13 @@ export class WsRoomHandler {
 
                 session = {
                     docId: effectiveDocId,
+                    logicalRoomId: frame.docId,
                     actor: frame.actor,
                     auth,
                     unsubscribe,
                     left: false,
                 };
+                this.activeSessions.set(socket, session);
                 this.meter?.recordConnectionOpen(auth.tenantId ?? "default", auth.projectId ?? "default", effectiveDocId);
 
                 sendFrame({type: "event", event: hello});

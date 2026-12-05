@@ -41,7 +41,7 @@ export type {
     StaticTokenGrant,
 } from "./guard.ts";
 export {WsRoomHandler} from "./ws-room.ts";
-export type {WsRoomHandlerOptions} from "./ws-room.ts";
+export type {ActiveRoomSummary, WsRoomHandlerOptions} from "./ws-room.ts";
 export {
     POSTGRES_STORAGE_SCHEMA_SQL,
     PostgresStorageAdapter,

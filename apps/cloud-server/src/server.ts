@@ -613,7 +613,8 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     const webhookIdMatch = /^\/v1\/webhooks\/([^/]+)$/.exec(url.pathname);
     const webhookTestMatch = /^\/v1\/webhooks\/([^/]+)\/test$/.exec(url.pathname);
-    if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch) {
+    const webhookRetryMatch = /^\/v1\/webhooks\/deliveries\/([^/]+)\/retry$/.exec(url.pathname);
+    if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch || webhookRetryMatch) {
         try {
             let matchedKey: TenantApiKeyConfig | null = null;
             if (ctx.apiKeys.length > 0) {
@@ -724,6 +725,19 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 sendJson(res, 200, {deliveries: matched});
                 return;
             }
+
+            if (webhookRetryMatch && req.method === "POST") {
+                const deliveryId = decodeURIComponent(webhookRetryMatch[1]);
+                const existing = ctx.webhooks
+                    .listDeliveries(isAdmin ? undefined : {tenantId})
+                    .find(d => d.id === deliveryId);
+                if (!existing) {
+                    throw new HttpError(404, "delivery_not_found", `Webhook delivery "${deliveryId}" not found`);
+                }
+                const updated = await ctx.webhooks.retryDelivery(deliveryId);
+                sendJson(res, 200, {delivery: updated});
+                return;
+            }
         } catch (error) {
             if (error instanceof HttpError) {
                 sendJson(res, error.status, {error: error.code, message: error.message});
@@ -756,6 +770,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             ? ctx.meter.currentConnections(filterTenant.tenantId, filterTenant.projectId)
             : ctx.handler.connectionCount;
         const deliveries = ctx.webhooks.listDeliveries(filterTenant ? {tenantId: filterTenant.tenantId} : undefined);
+        const activeRooms = ctx.handler.listActiveRooms(filterTenant ?? undefined);
 
         sendJson(res, 200, buildDeskOverview({
             storage: ctx.storageKind,
@@ -764,6 +779,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             liveConnections,
             tenant: matchedKey ? {tenantId: matchedKey.tenantId, projectId: matchedKey.projectId, admin: Boolean(matchedKey.admin)} : null,
             quota: ctx.quota && matchedKey ? ctx.quota.status(matchedKey.tenantId, matchedKey.projectId) : null,
+            activeRooms,
             buckets,
             deliveries,
         }));
