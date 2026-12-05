@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {Client} from "../../../packages/doc-sync/src/client/index.ts";
+import {WebhookDispatcher, verifyWebhookSignature} from "../../../packages/doc-sync/src/server/index.ts";
 import {WebSocketTransport} from "../../../packages/doc-sync/src/sync/index.ts";
 import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../src/server.ts";
 
@@ -98,7 +99,6 @@ test("cloud server mints multi-tenant Room JWTs via /v1/rooms/:id/authorize and 
     });
     const bound = await app.listen(0, "127.0.0.1");
 
-    // Unauthorized API key is rejected.
     const badAuth = await fetch(`${bound.url}/v1/rooms/shared-doc/authorize`, {
         method: "POST",
         headers: {"content-type": "application/json", authorization: "Bearer sk_invalid"},
@@ -106,7 +106,6 @@ test("cloud server mints multi-tenant Room JWTs via /v1/rooms/:id/authorize and 
     });
     assert.equal(badAuth.status, 401);
 
-    // Mint Room JWTs for two different tenants targeting the same logical roomId ("shared-doc").
     const acmeRes = await fetch(`${bound.url}/v1/rooms/shared-doc/authorize`, {
         method: "POST",
         headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
@@ -158,11 +157,9 @@ test("cloud server mints multi-tenant Room JWTs via /v1/rooms/:id/authorize and 
         bob.edit([{op: "insert", at: [0, 0], content: "Globex private"}]);
         await new Promise(resolve => setTimeout(resolve, 60));
 
-        // Strict cross-tenant isolation over live WebSockets.
         assert.equal(readFirstText(alice), "Acme private");
         assert.equal(readFirstText(bob), "Globex private");
 
-        // /v1/usage scoped strictly to the requesting tenant's API key.
         const usageRes = await fetch(`${bound.url}/v1/usage`, {
             headers: {authorization: "Bearer sk_live_acme"},
         });
@@ -181,6 +178,94 @@ test("cloud server mints multi-tenant Room JWTs via /v1/rooms/:id/authorize and 
     } finally {
         alice.disconnect();
         bob.disconnect();
+        await app.close();
+    }
+});
+
+test("cloud server exposes anchor-bound /v1/rooms/:id/threads REST API and dispatches signed webhooks", async () => {
+    const delivered: Array<{event: string; signature: string; body: string}> = [];
+    const webhooks = new WebhookDispatcher({
+        subscriptions: [
+            {
+                id: "sub-acme",
+                tenantId: "acme",
+                projectId: "docs",
+                url: "https://acme.example/hook",
+                secret: "whsec_acme_live",
+                events: ["thread.created", "comment.created", "thread.resolved"],
+            },
+        ],
+        fetchImpl: async (_url, init) => {
+            delivered.push({
+                event: init.headers["x-doc-sync-event"],
+                signature: init.headers["x-doc-sync-signature"],
+                body: init.body,
+            });
+            return {ok: true, status: 200};
+        },
+    });
+
+    const app = await createCloudServer({
+        jwtSecret: "cloud-threads-jwt-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+        webhooks,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        // Alice has read-only document role, yet can create anchor-bound comment threads.
+        const aliceAuth = (await (await fetch(`${bound.url}/v1/rooms/spec-1/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({actor: "alice", roles: ["read"]}),
+        })).json()) as {token: string};
+        const bobAuth = (await (await fetch(`${bound.url}/v1/rooms/spec-1/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({actor: "bob", roles: ["read", "write"]}),
+        })).json()) as {token: string};
+
+        const createRes = await fetch(`${bound.url}/v1/rooms/spec-1/threads`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${aliceAuth.token}`},
+            body: JSON.stringify({
+                body: "Review intro @bob",
+                anchor: {anchor: "A@1", focus: "A@5"},
+            }),
+        });
+        assert.equal(createRes.status, 201);
+        const {thread} = (await createRes.json()) as {thread: {id: string; anchor: {anchor: string; focus: string}}};
+        assert.deepEqual(thread.anchor, {anchor: "A@1", focus: "A@5"});
+
+        const replyRes = await fetch(`${bound.url}/v1/rooms/spec-1/threads/${thread.id}/comments`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${bobAuth.token}`},
+            body: JSON.stringify({body: "Done @alice"}),
+        });
+        assert.equal(replyRes.status, 201);
+
+        const resolveRes = await fetch(`${bound.url}/v1/rooms/spec-1/threads/${thread.id}`, {
+            method: "PATCH",
+            headers: {"content-type": "application/json", authorization: `Bearer ${bobAuth.token}`},
+            body: JSON.stringify({status: "resolved"}),
+        });
+        assert.equal(resolveRes.status, 200);
+
+        const listRes = await fetch(`${bound.url}/v1/rooms/spec-1/threads?status=resolved`, {
+            headers: {authorization: `Bearer ${aliceAuth.token}`},
+        });
+        assert.equal(listRes.status, 200);
+        const listed = (await listRes.json()) as {threads: Array<{id: string; status: string; comments: unknown[]}>};
+        assert.equal(listed.threads.length, 1);
+        assert.equal(listed.threads[0].comments.length, 2);
+
+        await waitFor(() => delivered.length === 3);
+        assert.deepEqual(delivered.map(d => d.event), ["thread.created", "comment.created", "thread.resolved"]);
+        for (const item of delivered) {
+            const valid = await verifyWebhookSignature(item.body, item.signature, "whsec_acme_live");
+            assert.equal(valid, true);
+        }
+    } finally {
         await app.close();
     }
 });
