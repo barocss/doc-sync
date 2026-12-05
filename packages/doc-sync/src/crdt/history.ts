@@ -25,14 +25,22 @@ type Step = {
     pinned(): Ticket | null;
 };
 
+/** Provenance record preserved across undo/redo transitions in History v2 snapshots. */
+export type ExistenceOrigin =
+    | {kind: "insert"; ticket: Ticket}
+    | {kind: "delete"; ticket: Ticket}
+    | {kind: "legacy-unverified"};
+
 /** 토큰 묶음을 살리고 죽이는 걸음. 마지막으로 내가 한 지우기를 기억해 두었다가 그것만 취소한다 */
 class ExistenceStep implements Step {
     private delAt: Ticket | null;
     private readonly ids: Ticket[];
+    private readonly origin: ExistenceOrigin;
 
-    constructor(ids: Ticket[], delAt: Ticket | null) {
+    constructor(ids: Ticket[], delAt: Ticket | null, origin: ExistenceOrigin = {kind: "legacy-unverified"}) {
         this.ids = ids;
         this.delAt = delAt;
+        this.origin = origin;
     }
 
     /** 넣은 걸음이면 지우고, 지운 걸음이면 되살린다 (다시하기도 같은 뒤집기다) */
@@ -265,9 +273,14 @@ export type RecordOptions = {
     typing?: boolean;
 };
 
+export type HistorySnapshotOptions = {
+    /** Snapshot format version (default: 1 for legacy compatibility; 2 includes verified ExistenceOrigin provenance). */
+    version?: 1 | 2;
+};
+
 /** A JSON checkpoint. Restore it only with the matching document and GC protection. */
 export type HistorySnapshot = {
-    version: 1;
+    version: 1 | 2;
     undo: unknown[];
     redo: unknown[];
     sets: unknown[];
@@ -308,7 +321,7 @@ function jsonCopy(value: unknown): unknown {
     return JSON.parse(JSON.stringify(value));
 }
 
-function historySnapshot(history: HistoryInternals): HistorySnapshot {
+function historySnapshot(history: HistoryInternals, version: 1 | 2 = 1): HistorySnapshot {
     const sets: SetState[] = [], moves: MoveState[] = [];
     const setIds = new Map<SetState, number>(), moveIds = new Map<MoveState, number>();
     const setId = (state: SetState): number => {
@@ -319,8 +332,10 @@ function historySnapshot(history: HistoryInternals): HistorySnapshot {
     };
     const step = (value: Step): unknown => {
         if (value instanceof ExistenceStep) {
-            const x = fields<{ids: Ticket[]; delAt: Ticket | null}>(value);
-            return {type: "existence", ids: x.ids, delAt: x.delAt};
+            const x = fields<{ids: Ticket[]; delAt: Ticket | null; origin: ExistenceOrigin}>(value);
+            return version === 2
+                ? {type: "existence", ids: x.ids, delAt: x.delAt, origin: x.origin}
+                : {type: "existence", ids: x.ids, delAt: x.delAt};
         }
         if (value instanceof SplitStep) {
             const x = fields<{id: Ticket; slot: string; before: SetState; after: SetState; placement: MoveState; undone: boolean}>(value);
@@ -341,7 +356,7 @@ function historySnapshot(history: HistoryInternals): HistorySnapshot {
     const currentSets = [...fields<{current: Map<string, SetState>}>(history.setStates).current].map(([key, state]) => [key, setId(state)]);
     const currentMoves = [...history.moveStates].map(([key, state]) => [key, moveId(state)]);
     // Omit optional tickets instead of writing undefined, which JSON would drop.
-    const snapshot = {version: 1, undo, redo, sets: sets.map(s => s.at ? {value: s.value, at: s.at, users: s.users} : {value: s.value, users: s.users}), moves, currentSets, currentMoves};
+    const snapshot = {version, undo, redo, sets: sets.map(s => s.at ? {value: s.value, at: s.at, users: s.users} : {value: s.value, users: s.users}), moves, currentSets, currentMoves};
     return jsonCopy(snapshot) as HistorySnapshot;
 }
 
@@ -377,18 +392,46 @@ function historyReference<T>(table: T[], id: unknown): T {
     return Number.isSafeInteger(id) && (id as number) >= 0 && (id as number) < table.length ? table[id as number] : invalidHistorySnapshot();
 }
 
+function parseExistenceOrigin(rawOrigin: unknown, ids: Ticket[], delAt: Ticket | null, stack: "undo" | "redo"): ExistenceOrigin {
+    const origin = historyObject(rawOrigin);
+    if (origin.kind === "legacy-unverified") {
+        if (Object.keys(origin).length !== 1) invalidHistorySnapshot();
+        return {kind: "legacy-unverified"};
+    }
+    if ((origin.kind !== "insert" && origin.kind !== "delete") ||
+        Object.keys(origin).some(key => key !== "kind" && key !== "ticket")) invalidHistorySnapshot();
+    const at = historyTicket(origin.ticket);
+    const deleted = origin.kind === "insert" ? stack === "redo" : stack === "undo";
+    if ((delAt !== null) !== deleted || (delAt && delAt.actor !== at.actor)) invalidHistorySnapshot();
+    if (origin.kind === "insert") {
+        if (!ids.length || ids.some((id, i) => id.actor !== at.actor ||
+            !Number.isSafeInteger(at.lamport + i) || id.lamport !== at.lamport + i)) invalidHistorySnapshot();
+    }
+    if (origin.kind === "delete" && ids.some(id => id.lamport >= at.lamport)) invalidHistorySnapshot();
+    if (delAt && (delAt.lamport < at.lamport || ids.some(id => id.lamport >= delAt.lamport))) invalidHistorySnapshot();
+    return origin.kind === "insert" ? {kind: "insert", ticket: at} : {kind: "delete", ticket: at};
+}
+
 function restoreHistory(input: unknown): History {
     const x = jsonCopy(input) as Record<string, unknown>;
-    if (!x || x.version !== 1) invalidHistorySnapshot();
+    if (!x || (x.version !== 1 && x.version !== 2)) invalidHistorySnapshot();
+    const version = x.version;
     const sets: SetState[] = historyArray(x.sets).map(v => { const s = historyObject(v); if (!("value" in s) || !Number.isSafeInteger(s.users) || (s.users as number) < 1) invalidHistorySnapshot(); return {value: s.value, users: s.users as number, ...(s.at === undefined ? {} : {at: historyTicket(s.at)})}; });
     const moves: MoveState[] = historyArray(x.moves).map(v => { const m = historyObject(v); return {parent: historyTicket(m.parent), after: historyMaybeTicket(m.after), at: historyTicket(m.at)}; });
     const result = new History(), h = fields<HistoryInternals>(result);
     const currentSets = fields<{current: Map<string, SetState>}>(h.setStates).current;
     for (const entry of historyArray(x.currentSets)) { const pair = historyArray(entry); if (pair.length !== 2 || currentSets.has(historyString(pair[0]))) invalidHistorySnapshot(); currentSets.set(historyString(pair[0]), historyReference(sets, pair[1])); }
     for (const entry of historyArray(x.currentMoves)) { const pair = historyArray(entry); if (pair.length !== 2 || h.moveStates.has(historyString(pair[0]))) invalidHistorySnapshot(); h.moveStates.set(historyString(pair[0]), historyReference(moves, pair[1])); }
-    const step = (v: unknown): Step => {
+    const step = (stack: "undo" | "redo") => (v: unknown): Step => {
         const s = historyObject(v);
-        if (s.type === "existence") return new ExistenceStep(historyArray(s.ids).map(historyTicket), historyMaybeTicket(s.delAt));
+        if (s.type === "existence") {
+            const ids = historyArray(s.ids).map(historyTicket);
+            const delAt = historyMaybeTicket(s.delAt);
+            const origin: ExistenceOrigin = version === 2
+                ? parseExistenceOrigin(s.origin, ids, delAt, stack)
+                : {kind: "legacy-unverified"};
+            return new ExistenceStep(ids, delAt, origin);
+        }
         if (s.type === "split") { const id = historyTicket(s.id), slot = historyString(s.slot); if (slot !== JSON.stringify([keyOf(id), "$join"])) invalidHistorySnapshot(); return restoreHistoryStep<SplitStep>(SplitStep.prototype, {id, slot, before: historyReference(sets, s.before), after: historyReference(sets, s.after), placement: historyReference(moves, s.placement), undone: historyBoolean(s.undone), states: h.setStates}); }
         if (s.type === "move") return restoreHistoryStep<MoveStep>(MoveStep.prototype, {target: historyTicket(s.target), before: historyReference(moves, s.before), after: historyReference(moves, s.after), undone: historyBoolean(s.undone)});
         if (s.type === "set") {
@@ -397,9 +440,9 @@ function restoreHistory(input: unknown): History {
         }
         return invalidHistorySnapshot();
     };
-    const group = (v: unknown): Group => { const g = historyObject(v); if (typeof g.at !== "number" || !Number.isFinite(g.at)) invalidHistorySnapshot(); const steps = historyArray(g.steps).map(step); if (!steps.length) invalidHistorySnapshot(); return {steps, caretBefore: historyString(g.caretBefore), caretAfter: historyString(g.caretAfter), typing: historyBoolean(g.typing), at: g.at as number}; };
+    const group = (stack: "undo" | "redo") => (v: unknown): Group => { const g = historyObject(v); if (typeof g.at !== "number" || !Number.isFinite(g.at)) invalidHistorySnapshot(); const steps = historyArray(g.steps).map(step(stack)); if (!steps.length) invalidHistorySnapshot(); return {steps, caretBefore: historyString(g.caretBefore), caretAfter: historyString(g.caretAfter), typing: historyBoolean(g.typing), at: g.at as number}; };
     const undo = historyArray(x.undo), redo = historyArray(x.redo); if (undo.length + redo.length > DEPTH) invalidHistorySnapshot();
-    h.undoStack.push(...undo.map(group)); h.redoStack.push(...redo.map(group));
+    h.undoStack.push(...undo.map(group("undo"))); h.redoStack.push(...redo.map(group("redo")));
     return result;
 }
 
@@ -467,8 +510,8 @@ export class History {
     private readonly setStates = new SetStates();
     private readonly moveStates = new Map<string, MoveState>();
 
-    /** Export this history with its shared ownership state. */
-    snapshot(): HistorySnapshot { return historySnapshot(fields<HistoryInternals>(this)); }
+    /** Export this history with its shared ownership state (defaults to v1; pass `{version: 2}` for verified origin provenance). */
+    snapshot(options?: HistorySnapshotOptions): HistorySnapshot { return historySnapshot(fields<HistoryInternals>(this), options?.version ?? 1); }
 
     /** Validate and restore a detached history. The caller must verify its checkpoint and GC pin. */
     static fromSnapshot(snapshot: unknown): History { return restoreHistory(snapshot); }
@@ -491,9 +534,10 @@ export class History {
                     this.moveStates.set(keyOf(op.id), placement);
                     steps.push(new SplitStep(op.id, split.into, split.after, this.setStates, placement)); continue;
                 }
-                steps.push(new ExistenceStep(idsOf(op), null));
+                const ids = idsOf(op);
+                steps.push(new ExistenceStep(ids, null, ids.length > 0 ? {kind: "insert", ticket: ids[0]} : {kind: "legacy-unverified"}));
             } else if (op.t === "del") {
-                steps.push(new ExistenceStep(op.ids, op.at));
+                steps.push(new ExistenceStep(op.ids, op.at, {kind: "delete", ticket: op.at}));
             } else if (op.t === "move") {
                 const prior = doc.priorPlacementOf(op);
                 const birth = ops.find((candidate): candidate is Extract<Op, {t: "node"}> => candidate.t === "node" && keyOf(candidate.id) === keyOf(op.target));

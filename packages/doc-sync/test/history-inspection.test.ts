@@ -19,14 +19,15 @@ test('v1 metadata never promotes legacy steps, input unchanged',()=>{
  }
  assert.deepEqual(input,before);
 });
-test('v2 local insert and foreign delete phases are inspected, not installed',()=>{
+test('v2 local insert and foreign delete phases are inspected and restored with provenance intact',()=>{
  for(const kind of ['insert','delete'])for(const stack of ['undo','redo']){
   const input=fixture(2,kind,stack),step=input[stack][0].steps[0];
   if(kind==='delete')step.ids=[ticket('B')];
   step.delAt=(kind==='insert'?stack==='redo':stack==='undo')?ticket('A',9):null;
   const before=structuredClone(input);
   assert.equal(inspectHistorySnapshot(input,{legacyPolicy:'strict'}).originExistenceSteps,1);
-  assert.deepEqual(input,before);assert.throws(()=>History.fromSnapshot(input),/history snapshot/);
+  assert.deepEqual(input,before);
+  assert.deepEqual(History.fromSnapshot(input).snapshot({version:2}),input);
  }
 });
 test('v2 legacy marker remains unverified; mixed groups do not upgrade it',()=>{
