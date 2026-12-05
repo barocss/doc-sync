@@ -440,3 +440,60 @@ test("cloud server exposes tenant-scoped /v1/webhooks CRUD, quota enforcement, a
         await app.close();
     }
 });
+
+test("cloud server serves interactive /demo HTML and executes live AI agent stream & mention reply", async () => {
+    const app = await createCloudServer();
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const viewer = new Client({
+        schema: DEFAULT_CLOUD_SCHEMA,
+        actor: "alice",
+        transport: new WebSocketTransport({
+            url: bound.wsUrl,
+            docId: "demo-room-live",
+            actor: "alice",
+            reconnect: false,
+        }),
+    });
+
+    try {
+        const demoRes = await fetch(`${bound.url}/demo`);
+        assert.equal(demoRes.status, 200);
+        const demoHtml = await demoRes.text();
+        assert.equal(demoHtml.includes("DocSync Live SaaS Demo"), true);
+        assert.equal(demoHtml.includes("registerDocSyncWidget"), true);
+
+        viewer.connect();
+        await waitFor(() => app.handler.connectionCount === 1);
+        await new Promise(resolve => setTimeout(resolve, 30));
+
+        const streamRes = await fetch(`${bound.url}/v1/demo/agent-stream`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({roomId: "demo-room-live", chunks: ["Hello ", "AI Demo!"]}),
+        });
+        assert.equal(streamRes.status, 200);
+        await waitFor(() => readFirstText(viewer) === "Hello AI Demo!");
+
+        // Create a thread mentioning @agent-copilot and trigger /v1/demo/agent-reply.
+        const threadRes = await fetch(`${bound.url}/v1/rooms/demo-room-live/threads`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({actor: "alice", body: "Please check @agent-copilot"}),
+        });
+        assert.equal(threadRes.status, 201);
+
+        const replyRes = await fetch(`${bound.url}/v1/demo/agent-reply`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({roomId: "demo-room-live"}),
+        });
+        assert.equal(replyRes.status, 200);
+        const replyData = (await replyRes.json()) as {replies: Array<{actor: string}>};
+        assert.equal(replyData.replies.length, 1);
+        assert.equal(replyData.replies[0].actor, "agent-copilot");
+    } finally {
+        viewer.disconnect();
+        await app.close();
+    }
+});

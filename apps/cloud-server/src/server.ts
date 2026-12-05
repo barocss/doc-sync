@@ -17,6 +17,7 @@ import {
     WebhookDispatcher,
     WsRoomHandler,
     assertRole,
+    createAgentParticipant,
     createJwtAuthenticator,
     createStaticTokenAuthenticator,
     extractBearerToken,
@@ -35,6 +36,7 @@ import type {
     WebhookEventType,
     WebhookSubscription,
 } from "../../../packages/doc-sync/src/server/index.ts";
+import {renderDemoHtml} from "./demo.ts";
 import {buildDeskOverview, renderDeskHtml} from "./desk.ts";
 import {upgradeToMessageSocket} from "./ws-upgrade.ts";
 
@@ -771,6 +773,63 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     if (req.method === "GET" && (url.pathname === "/desk" || url.pathname === "/desk/")) {
         res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
         res.end(renderDeskHtml({storageKind: ctx.storageKind, authMode: ctx.authMode}));
+        return;
+    }
+
+    if (req.method === "GET" && (url.pathname === "/demo" || url.pathname === "/demo/")) {
+        res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
+        res.end(renderDemoHtml({authMode: ctx.authMode}));
+        return;
+    }
+
+    if (req.method === "POST" && (url.pathname === "/v1/demo/agent-stream" || url.pathname === "/v1/demo/agent-reply")) {
+        try {
+            const token = extractBearerToken(req.headers.authorization);
+            if (ctx.authEnabled && !token) {
+                throw new HttpError(401, "unauthorized", "Bearer room token required when auth is enabled");
+            }
+            const raw = await readJsonBody(req);
+            const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+            const roomId = typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : "demo-collab-room";
+            const baseUrl = `http://${req.headers.host ?? "127.0.0.1:8080"}`;
+            const agent = createAgentParticipant({
+                serverUrl: baseUrl,
+                roomId,
+                agentId: "agent-copilot",
+                name: "DocSync AI",
+                token: token ?? undefined,
+            });
+
+            if (url.pathname === "/v1/demo/agent-stream") {
+                const chunks = Array.isArray(body.chunks) && body.chunks.every(c => typeof c === "string")
+                    ? (body.chunks as string[])
+                    : ["\n[AI Copilot] ", "Real-time CRDT ", "streaming draft ", "ready for review."];
+                agent.connect();
+                try {
+                    const start = Date.now();
+                    while (!agent.connected && Date.now() - start < 1500) {
+                        await new Promise(resolve => setTimeout(resolve, 15));
+                    }
+                    const inserted = await agent.streamInsert(chunks, {delayMs: 10});
+                    await new Promise(resolve => setTimeout(resolve, 40));
+                    sendJson(res, 200, {roomId, inserted});
+                } finally {
+                    agent.disconnect();
+                }
+                return;
+            }
+
+            const replies = await agent.respondToMentions(({comment}) =>
+                `[AI Copilot] Acknowledged your note: "${comment.body.slice(0, 80)}"`,
+            );
+            sendJson(res, 200, {roomId, replies});
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
         return;
     }
 
