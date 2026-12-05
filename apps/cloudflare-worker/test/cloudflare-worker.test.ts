@@ -13,7 +13,7 @@ import type {
     CfWebSocket,
 } from "../src/cf-types.ts";
 import {DurableObjectStorageAdapter} from "../src/do-storage.ts";
-import {DEFAULT_WORKER_SCHEMA, DocSyncRoomDurableObject, resolveRoomIdFromUrl} from "../src/index.ts";
+import worker, {DEFAULT_WORKER_SCHEMA, DocSyncRoomDurableObject, resolveRoomIdFromUrl} from "../src/index.ts";
 
 class InMemoryCfStorage implements CfDurableObjectStorage {
     private readonly kv = new Map<string, unknown>();
@@ -231,4 +231,88 @@ test("DocSyncRoomDurableObject routes rooms and synchronizes two clients via CfW
         alice.disconnect();
         bob.disconnect();
     }
+});
+
+test("Cloudflare Worker edge parity mints Room JWTs and enforces thread quotas inside Durable Objects", async () => {
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/spec-9/threads")), "spec-9");
+
+    const roomMap = new Map<string, DocSyncRoomDurableObject>();
+    const env = {
+        DOC_SYNC_JWT_SECRET: "edge-hs256-test-secret",
+        DOC_SYNC_API_KEYS: JSON.stringify([{key: "sk_edge_acme", tenantId: "acme", projectId: "docs"}]),
+        DOC_SYNC_PLANS: JSON.stringify({acme: {plan: "free", maxThreadsPerRoom: 1}}),
+        DOC_SYNC_ROOMS: {
+            idFromName: (name: string) => ({toString: () => `do-${name}`, name}),
+            get: (id: {toString: () => string; name?: string}) => {
+                let instance = roomMap.get(id.toString());
+                if (!instance) {
+                    instance = new DocSyncRoomDurableObject(
+                        {id, storage: new InMemoryCfStorage()},
+                        env,
+                    );
+                    roomMap.set(id.toString(), instance);
+                }
+                return instance;
+            },
+        },
+    };
+
+    // Mint a Room JWT at the edge Worker.
+    const authRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/spec-9/authorize", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_edge_acme"},
+            body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+        }),
+        env,
+    );
+    assert.equal(authRes.status, 200);
+    const auth = (await authRes.json()) as {token: string; scopedRoomId: string};
+    assert.equal(auth.scopedRoomId, "acme:docs:spec-9");
+
+    // Create 1st thread routed through edge Worker -> Durable Object.
+    const createRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/spec-9/threads", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${auth.token}`},
+            body: JSON.stringify({body: "Edge thread @bob", anchor: {anchor: "A@1", focus: "A@4"}}),
+        }),
+        env,
+    );
+    assert.equal(createRes.status, 201);
+    const {thread} = (await createRes.json()) as {thread: {id: string}};
+
+    // 2nd thread hits QuotaEnforcer (429 quota_threads_exceeded).
+    const quotaRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/spec-9/threads", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${auth.token}`},
+            body: JSON.stringify({body: "Blocked thread"}),
+        }),
+        env,
+    );
+    assert.equal(quotaRes.status, 429);
+    const quotaErr = (await quotaRes.json()) as {error: string};
+    assert.equal(quotaErr.error, "quota_threads_exceeded");
+
+    // Reply and resolve thread via edge Worker.
+    const replyRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/spec-9/threads/${thread.id}/comments`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${auth.token}`},
+            body: JSON.stringify({body: "Handled on edge"}),
+        }),
+        env,
+    );
+    assert.equal(replyRes.status, 201);
+
+    const resolveRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/spec-9/threads/${thread.id}`, {
+            method: "PATCH",
+            headers: {"content-type": "application/json", authorization: `Bearer ${auth.token}`},
+            body: JSON.stringify({status: "resolved"}),
+        }),
+        env,
+    );
+    assert.equal(resolveRes.status, 200);
 });
