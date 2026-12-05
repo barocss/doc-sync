@@ -3,6 +3,40 @@
 export {DocHub, PostPersistUncertainError, RecoveryCompactionDeferredError} from "./hub.ts";
 export {prepareDurableMutation} from "./staged.ts";
 export type {DurableHubRecord, PreparedHubMutation} from "./staged.ts";
-export type {HubOptions, ConditionalSeal, ConditionalSettlement} from "./hub.ts";
+export type {HubOptions, HubCheckpoint, ConditionalSeal, ConditionalSettlement} from "./hub.ts";
+export {
+    DurableHubStore,
+    MemoryStorageAdapter,
+    replayDurableRecord,
+} from "./storage.ts";
+export type {
+    DurableHubStoreOptions,
+    StorageAdapter,
+    StoredDocumentState,
+} from "./storage.ts";
 export {createDataHub} from "./data.ts";
 export type {DataHubOptions} from "./data.ts";
+export {
+    DEFAULT_PAYLOAD_LIMITS,
+    GuardError,
+    TokenBucketRateLimiter,
+    assertActorBinding,
+    assertJsonDepth,
+    assertRole,
+    createStaticTokenAuthenticator,
+    extractBearerToken,
+    validateChangePayload,
+    validateGuardedAck,
+    validateGuardedChange,
+    validateGuardedPresence,
+} from "./guard.ts";
+export type {
+    AuthContext,
+    AuthRequest,
+    Authenticator,
+    BucketConfig,
+    DocumentRole,
+    GuardStatus,
+    PayloadLimits,
+    StaticTokenGrant,
+} from "./guard.ts";
