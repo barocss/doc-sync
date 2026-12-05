@@ -40,3 +40,17 @@ export type {
     PayloadLimits,
     StaticTokenGrant,
 } from "./guard.ts";
+export {WsRoomHandler} from "./ws-room.ts";
+export type {WsRoomHandlerOptions} from "./ws-room.ts";
+export {
+    POSTGRES_STORAGE_SCHEMA_SQL,
+    PostgresStorageAdapter,
+    buildPostgresStorageSchemaSql,
+} from "./postgres-storage.ts";
+export type {
+    PostgresStorageAdapterOptions,
+    SqlExecutor,
+    SqlQueryResult,
+} from "./postgres-storage.ts";
+export {LocalPeerHost} from "./local-peer-host.ts";
+export type {LocalPeerHostOptions} from "./local-peer-host.ts";
