@@ -688,3 +688,98 @@ test("cloud server manages API keys (create, rotate, revoke) and records tenant-
         await app.close();
     }
 });
+
+test("Channel Desk login/logout issues HttpOnly session cookies, authenticates Control Plane APIs, and invalidates on key revocation", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "desk-session-jwt-secret",
+        sessionSecret: "desk-cookie-hmac-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        const html = await (await fetch(`${bound.url}/desk`)).text();
+        assert.equal(html.includes("Sign In"), true);
+        assert.equal(html.includes("Sign Out"), true);
+
+        // Signed-out session check returns authenticated: false.
+        const unauthSession = (await (await fetch(`${bound.url}/v1/desk/session`)).json()) as {
+            authenticated: boolean;
+            mode: string;
+        };
+        assert.equal(unauthSession.authenticated, false);
+        assert.equal(unauthSession.mode, "session");
+
+        // Invalid key is rejected.
+        const badLogin = await fetch(`${bound.url}/v1/desk/login`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({apiKey: "sk_wrong"}),
+        });
+        assert.equal(badLogin.status, 401);
+
+        // Mint a secondary key so we can test revocation invalidating its cookie session.
+        const created = (await (await fetch(`${bound.url}/v1/keys`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({name: "desk-operator"}),
+        })).json()) as {key: {id: string}; rawKey: string};
+
+        // Sign in with the secondary key -> receives HttpOnly SameSite=Lax cookie.
+        const loginRes = await fetch(`${bound.url}/v1/desk/login`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({apiKey: created.rawKey}),
+        });
+        assert.equal(loginRes.status, 200);
+        const setCookie = loginRes.headers.get("set-cookie") ?? "";
+        assert.equal(setCookie.includes("doc_sync_desk_session="), true);
+        assert.equal(setCookie.includes("HttpOnly"), true);
+        assert.equal(setCookie.includes("SameSite=Lax"), true);
+        const cookieHeader = setCookie.split(";")[0];
+
+        // Cookie-only requests (zero Authorization header) succeed across session, overview, keys, authorize, and audit logs.
+        const sessionRes = await fetch(`${bound.url}/v1/desk/session`, {headers: {cookie: cookieHeader}});
+        const sessionData = (await sessionRes.json()) as {authenticated: boolean; session: {tenantId: string; name: string}};
+        assert.equal(sessionData.authenticated, true);
+        assert.equal(sessionData.session.tenantId, "acme");
+        assert.equal(sessionData.session.name, "desk-operator");
+
+        const overviewRes = await fetch(`${bound.url}/v1/desk/overview`, {headers: {cookie: cookieHeader}});
+        assert.equal(overviewRes.status, 200);
+
+        const roomAuthRes = await fetch(`${bound.url}/v1/rooms/cookie-room/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", cookie: cookieHeader},
+            body: JSON.stringify({actor: "desk-admin", roles: ["read", "write"]}),
+        });
+        assert.equal(roomAuthRes.status, 200);
+
+        const auditRes = await fetch(`${bound.url}/v1/audit-logs?action=desk.login`, {headers: {cookie: cookieHeader}});
+        assert.equal(auditRes.status, 200);
+        const auditData = (await auditRes.json()) as {entries: Array<{action: string}>};
+        assert.equal(auditData.entries.length, 1);
+        assert.equal(auditData.entries[0].action, "desk.login");
+
+        // Revoking the backing API key immediately invalidates the Desk session cookie.
+        const revokeRes = await fetch(`${bound.url}/v1/keys/${encodeURIComponent(created.key.id)}`, {
+            method: "DELETE",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(revokeRes.status, 200);
+
+        const afterRevoke = await fetch(`${bound.url}/v1/desk/overview`, {headers: {cookie: cookieHeader}});
+        assert.equal(afterRevoke.status, 401);
+
+        // Logout clears cookie with Max-Age=0.
+        const logoutRes = await fetch(`${bound.url}/v1/desk/logout`, {
+            method: "POST",
+            headers: {cookie: cookieHeader},
+        });
+        assert.equal(logoutRes.status, 200);
+        const clearCookie = logoutRes.headers.get("set-cookie") ?? "";
+        assert.equal(clearCookie.includes("Max-Age=0"), true);
+    } finally {
+        await app.close();
+    }
+});
