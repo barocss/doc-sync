@@ -3,8 +3,13 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Configure edge secrets via:
+#   wrangler secret put DOC_SYNC_JWT_SECRET
+#   wrangler secret put DOC_SYNC_API_KEYS
+
 [vars]
 COMPACT_EVERY = "64"
+DOC_SYNC_DEFAULT_PLAN = "free"
 
 [[durable_objects.bindings]]
 name = "DOC_SYNC_ROOMS"
