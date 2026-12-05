@@ -1,0 +1,15 @@
+name = "doc-sync-edge"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+COMPACT_EVERY = "64"
+
+[[durable_objects.bindings]]
+name = "DOC_SYNC_ROOMS"
+class_name = "DocSyncRoomDurableObject"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["DocSyncRoomDurableObject"]
