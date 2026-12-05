@@ -4,9 +4,11 @@ export type {
     WidgetComment,
     WidgetConfig,
     WidgetFeature,
+    WidgetMode,
     WidgetPeer,
     WidgetState,
     WidgetStatus,
+    WidgetTextRun,
     WidgetTheme,
     WidgetThread,
 } from "./controller.ts";

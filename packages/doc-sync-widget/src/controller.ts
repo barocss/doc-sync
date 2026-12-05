@@ -1,15 +1,21 @@
 import {Client} from "@barocss/doc-sync/client";
 import type {Schema} from "@barocss/doc-sync";
 import {WebSocketTransport} from "@barocss/doc-sync/sync";
-import type {Presence} from "@barocss/doc-sync/sync";
+import type {Presence, Transport} from "@barocss/doc-sync/sync";
 
 export type WidgetFeature = "presence" | "threads" | "offline-p2p";
 export type WidgetTheme = "light" | "dark" | "auto";
 export type WidgetStatus = "disconnected" | "connecting" | "synced" | "error";
+export type WidgetMode = "cloud" | "offline-p2p";
 
 export interface WidgetAnchorRange {
     anchor: string;
     focus: string;
+}
+
+export interface WidgetTextRun {
+    text: string;
+    marks: string[];
 }
 
 export interface WidgetComment {
@@ -43,8 +49,8 @@ export interface WidgetPeer {
 }
 
 export interface WidgetConfig {
-    /** Base URL of the DocSync Cloud Server. */
-    serverUrl: string;
+    /** Base URL of the DocSync Cloud Server (optional when `features` includes `"offline-p2p"` or `transport` is provided). */
+    serverUrl?: string;
     /** Logical room / document identifier. */
     roomId: string;
     /** Local actor identifier (auto-generated if omitted). */
@@ -57,6 +63,8 @@ export interface WidgetConfig {
     token?: string;
     /** Optional host backend URL that returns `{ token, actor? }` for delegated Room JWT boot. */
     authEndpoint?: string;
+    /** Optional custom transport (e.g. WebRTC P2P transport over `RtcDataChannelSocket`). */
+    transport?: Transport;
     /** Optional theme mode (default: `"auto"`). */
     theme?: WidgetTheme;
     /** Enabled UI features (default: `["presence", "threads"]`). */
@@ -68,8 +76,12 @@ export interface WidgetConfig {
 }
 
 export interface WidgetState {
+    mode: WidgetMode;
     status: WidgetStatus;
     text: string;
+    runs: WidgetTextRun[];
+    canUndo: boolean;
+    canRedo: boolean;
     peers: WidgetPeer[];
     threads: WidgetThread[];
     error: string | null;
@@ -102,14 +114,28 @@ function toWebSocketUrl(serverUrl: string): string {
     return `ws://${trimmed}/ws`;
 }
 
+function readClientRuns(client: Client): WidgetTextRun[] {
+    const rawRuns = client.model().children?.[0]?.runs ?? [];
+    const out: WidgetTextRun[] = [];
+    for (const run of rawRuns) {
+        if ("text" in run && typeof run.text === "string") {
+            const marks = Object.entries(run.marks ?? {})
+                .filter(([, v]) => v === true)
+                .map(([k]) => k);
+            out.push({text: run.text, marks});
+        }
+    }
+    return out;
+}
+
 function readClientText(client: Client): string {
-    const run = client.model().children?.[0]?.runs?.[0];
-    return run && "text" in run ? run.text : "";
+    return readClientRuns(client).map(r => r.text).join("");
 }
 
 /**
  * DOM-independent controller powering `<doc-sync-editor>`.
- * Manages delegated Room JWT boot, WebSocket CRDT sync, Presence, and anchor-bound threads.
+ * Manages delegated Room JWT boot, WebSocket/P2P CRDT sync, Rich-Text marks,
+ * Undo/Redo, CRDT selection anchors, Presence, and anchor-bound threads.
  */
 export class DocSyncWidgetController {
     readonly serverUrl: string;
@@ -119,38 +145,51 @@ export class DocSyncWidgetController {
     readonly actorColor: string;
     readonly features: ReadonlySet<WidgetFeature>;
     readonly theme: WidgetTheme;
+    readonly mode: WidgetMode;
     private readonly schema: Schema;
     private readonly staticToken?: string;
     private readonly authEndpoint?: string;
+    private readonly customTransport?: Transport;
     private readonly fetchImpl: typeof fetch;
 
     private client: Client | null = null;
     private unsubscribeClient: (() => void) | null = null;
     private activeToken: string | undefined;
-    private state: WidgetState = {
-        status: "disconnected",
-        text: "",
-        peers: [],
-        threads: [],
-        error: null,
-    };
+    private state: WidgetState;
     private readonly listeners = new Set<(state: WidgetState) => void>();
 
     constructor(config: WidgetConfig) {
-        if (!config.serverUrl) throw new Error("DocSyncWidgetController requires serverUrl");
         if (!config.roomId) throw new Error("DocSyncWidgetController requires roomId");
-        this.serverUrl = config.serverUrl.replace(/\/+$/, "");
+        const features = new Set<WidgetFeature>(config.features ?? ["presence", "threads"]);
+        const isOffline = features.has("offline-p2p") && !config.serverUrl;
+        if (!config.serverUrl && !config.transport && !isOffline) {
+            throw new Error("DocSyncWidgetController requires serverUrl (or features: ['offline-p2p'] / custom transport)");
+        }
+        this.serverUrl = (config.serverUrl ?? "").replace(/\/+$/, "");
         this.roomId = config.roomId;
         this.actor = config.actor?.trim() || `user-${Math.random().toString(36).slice(2, 7)}`;
         this.actorName = config.actorName?.trim() || this.actor;
         this.actorColor = config.actorColor?.trim() || pickColor(this.actor);
         this.staticToken = config.token;
         this.authEndpoint = config.authEndpoint;
+        this.customTransport = config.transport;
         this.theme = config.theme ?? "auto";
-        this.features = new Set<WidgetFeature>(config.features ?? ["presence", "threads"]);
+        this.features = features;
+        this.mode = isOffline || Boolean(config.transport && features.has("offline-p2p")) ? "offline-p2p" : "cloud";
         this.schema = config.schema ?? DEFAULT_WIDGET_SCHEMA;
         this.fetchImpl = config.fetchImpl ?? fetch;
         this.activeToken = config.token;
+        this.state = {
+            mode: this.mode,
+            status: "disconnected",
+            text: "",
+            runs: [],
+            canUndo: false,
+            canRedo: false,
+            peers: [],
+            threads: [],
+            error: null,
+        };
     }
 
     getState(): WidgetState {
@@ -187,53 +226,65 @@ export class DocSyncWidgetController {
         return this.staticToken ?? "";
     }
 
-    /** Connect to the DocSync Cloud Server over WebSocket and load initial threads. */
+    /** Connect to the DocSync Cloud Server (or start offline-p2p/local session) and load threads. */
     connect(): void {
         this.disconnect();
-        this.patchState({status: "connecting", error: null});
 
-        const transport = new WebSocketTransport({
-            url: toWebSocketUrl(this.serverUrl),
-            docId: this.roomId,
-            actor: this.actor,
-            token: this.authEndpoint || this.staticToken ? () => this.resolveToken() : undefined,
-            onError: err => {
-                this.patchState({
-                    status: "error",
-                    error: `${err.code} (${err.status}): ${err.message}`,
-                });
-            },
-        });
+        const useLocalOnly = this.mode === "offline-p2p" && !this.customTransport && !this.serverUrl;
+        const transport: Transport | undefined = useLocalOnly
+            ? undefined
+            : (this.customTransport ?? new WebSocketTransport({
+                url: toWebSocketUrl(this.serverUrl),
+                docId: this.roomId,
+                actor: this.actor,
+                token: this.authEndpoint || this.staticToken ? () => this.resolveToken() : undefined,
+                onError: err => {
+                    this.patchState({
+                        status: "error",
+                        error: `${err.code} (${err.status}): ${err.message}`,
+                    });
+                },
+            }));
+
+        this.patchState({status: useLocalOnly ? "synced" : "connecting", error: null});
 
         const client = new Client({
             schema: this.schema,
             actor: this.actor,
-            transport,
+            ...(transport ? {transport} : {}),
         });
         this.client = client;
 
-        this.unsubscribeClient = client.subscribe({
-            update: () => {
-                const peers: WidgetPeer[] = [];
-                for (const p of client.presence() as Iterable<Presence>) {
-                    peers.push({
-                        actor: p.actor,
-                        name: p.name || p.actor,
-                        color: p.color || pickColor(p.actor),
-                    });
-                }
-                this.patchState({
-                    status: client.online ? "synced" : this.state.status,
-                    text: readClientText(client),
-                    peers,
-                    error: client.online ? null : this.state.error,
+        const syncStateFromClient = () => {
+            const peers: WidgetPeer[] = [];
+            for (const p of client.presence() as Iterable<Presence>) {
+                peers.push({
+                    actor: p.actor,
+                    name: p.name || p.actor,
+                    color: p.color || pickColor(p.actor),
                 });
-            },
-        });
+            }
+            const runs = readClientRuns(client);
+            const history = client.historyStatus();
+            const isOnline = useLocalOnly || client.online;
+            this.patchState({
+                status: isOnline ? "synced" : this.state.status,
+                text: runs.map(r => r.text).join(""),
+                runs,
+                canUndo: history.canUndo,
+                canRedo: history.canRedo,
+                peers,
+                error: isOnline ? null : this.state.error,
+            });
+        };
 
+        this.unsubscribeClient = client.subscribe({update: syncStateFromClient});
         client.connect();
+        if (useLocalOnly) {
+            syncStateFromClient();
+        }
 
-        if (this.features.has("presence")) {
+        if (!useLocalOnly && this.features.has("presence")) {
             queueMicrotask(() => {
                 if (this.client === client) {
                     try {
@@ -250,7 +301,7 @@ export class DocSyncWidgetController {
             });
         }
 
-        if (this.features.has("threads")) {
+        if (this.serverUrl && this.features.has("threads")) {
             void this.refreshThreads().catch(() => undefined);
         }
     }
@@ -285,8 +336,73 @@ export class DocSyncWidgetController {
         }
     }
 
+    /** Toggle a Rich-Text mark (`bold` or `italic`) across `[start, end)` in the first text block. */
+    toggleMark(mark: "bold" | "italic", start: number, end: number): boolean {
+        const client = this.client;
+        if (!client) return false;
+        const from = Math.max(0, Math.min(start, end));
+        const to = Math.max(from, Math.max(start, end));
+        const length = to - from;
+        if (length <= 0) return false;
+
+        const hasMarkAcrossSelection = this.isMarkActive(mark, from, to);
+        client.edit([{op: "update", at: [0, from], length, attrs: {[mark]: !hasMarkAcrossSelection}}]);
+        return !hasMarkAcrossSelection;
+    }
+
+    /** Check whether every character in `[start, end)` currently has `mark`. */
+    isMarkActive(mark: "bold" | "italic", start: number, end: number): boolean {
+        if (!this.client || end <= start) return false;
+        const runs = readClientRuns(this.client);
+        let offset = 0;
+        let covered = 0;
+        for (const run of runs) {
+            const runStart = offset;
+            const runEnd = offset + run.text.length;
+            offset = runEnd;
+            const overlapStart = Math.max(start, runStart);
+            const overlapEnd = Math.min(end, runEnd);
+            if (overlapEnd > overlapStart) {
+                if (!run.marks.includes(mark)) return false;
+                covered += overlapEnd - overlapStart;
+            }
+        }
+        return covered > 0;
+    }
+
+    /** Undo the last local edit in the CRDT history. */
+    undo(): boolean {
+        if (!this.client) return false;
+        return Boolean(this.client.undo());
+    }
+
+    /** Redo the last undone local edit in the CRDT history. */
+    redo(): boolean {
+        if (!this.client) return false;
+        return Boolean(this.client.redo());
+    }
+
+    /** Capture an immutable CRDT selection anchor range for `[start, end)`. */
+    captureAnchorRange(start: number, end: number): WidgetAnchorRange | null {
+        if (!this.client) return null;
+        const from = Math.max(0, Math.min(start, end));
+        const to = Math.max(from, Math.max(start, end));
+        return this.client.captureSelection({anchor: [0, from], focus: [0, to]});
+    }
+
+    /** Resolve an immutable CRDT selection anchor back to current `[start, end)` character offsets. */
+    resolveAnchorRange(range: WidgetAnchorRange | null): {start: number; end: number} | null {
+        if (!this.client || !range) return null;
+        const resolved = this.client.resolveSelection(range);
+        if (!resolved) return null;
+        const a = resolved.anchor.at(-1) ?? 0;
+        const f = resolved.focus.at(-1) ?? a;
+        return {start: Math.min(a, f), end: Math.max(a, f)};
+    }
+
     /** Fetch room threads from `/v1/rooms/:roomId/threads`. */
     async refreshThreads(status?: "open" | "resolved"): Promise<WidgetThread[]> {
+        if (!this.serverUrl) return this.state.threads;
         const headers = await this.buildAuthHeaders();
         const query = status ? `?status=${encodeURIComponent(status)}` : "";
         const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/threads${query}`, {
@@ -302,6 +418,9 @@ export class DocSyncWidgetController {
 
     /** Create a new anchor-bound comment thread. */
     async createThread(body: string, anchor: WidgetAnchorRange | null = null): Promise<WidgetThread> {
+        if (!this.serverUrl) {
+            throw new Error("Threads API requires serverUrl");
+        }
         const headers = await this.buildAuthHeaders(true);
         const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/threads`, {
             method: "POST",
@@ -318,6 +437,9 @@ export class DocSyncWidgetController {
 
     /** Reply to an existing thread. */
     async addComment(threadId: string, body: string): Promise<WidgetComment> {
+        if (!this.serverUrl) {
+            throw new Error("Threads API requires serverUrl");
+        }
         const headers = await this.buildAuthHeaders(true);
         const res = await this.fetchImpl(
             `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/threads/${encodeURIComponent(threadId)}/comments`,
@@ -340,6 +462,9 @@ export class DocSyncWidgetController {
 
     /** Resolve or reopen a thread. */
     async setThreadStatus(threadId: string, status: "open" | "resolved"): Promise<WidgetThread> {
+        if (!this.serverUrl) {
+            throw new Error("Threads API requires serverUrl");
+        }
         const headers = await this.buildAuthHeaders(true);
         const res = await this.fetchImpl(
             `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/threads/${encodeURIComponent(threadId)}`,
