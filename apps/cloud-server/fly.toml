@@ -1,6 +1,15 @@
 app = "doc-sync-cloud"
 primary_region = "nrt"
 
+# Configure production secrets via:
+#   fly secrets set \
+#     DATABASE_URL="..." \
+#     DOC_SYNC_JWT_SECRET="..." \
+#     DOC_SYNC_SESSION_SECRET="..." \
+#     DOC_SYNC_API_KEYS='[{"key":"sk_admin_...","tenantId":"default","projectId":"main","admin":true}]' \
+#     STRIPE_WEBHOOK_SECRET="whsec_..." \
+#     STRIPE_PRICE_MAP='{"price_starter_monthly":"starter","price_pro_monthly":"pro"}'
+
 [build]
   dockerfile = "Dockerfile"
 
@@ -8,6 +17,7 @@ primary_region = "nrt"
   HOST = "0.0.0.0"
   PORT = "8080"
   COMPACT_EVERY = "64"
+  DOC_SYNC_DEFAULT_PLAN = "free"
 
 [http_service]
   internal_port = 8080
