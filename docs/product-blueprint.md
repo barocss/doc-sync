@@ -1,0 +1,91 @@
+# DocSync Channel-Based Collaborative SaaS Product Blueprint
+
+This document defines the product positioning, target customer segments,
+feature tiers, pricing/quota model, embeddable widget contract, and platform
+expansion roadmap for turning **DocSync** into a **channel-based embeddable
+collaborative editing SaaS** (modeled after Channel Talk's workspace-per-channel
+plug-in distribution, built on DocSync's schema-driven CRDT core).
+
+## 1. Positioning: Channel-Based Embed vs. Low-Level Developer Infra
+
+| Dimension | Low-Level Infra (Liveblocks-style) | Channel-Based Embed SaaS (DocSync Cloud) |
+| --- | --- | --- |
+| **Unit of sale** | Project API key + usage-based billing | **Channel (`tenantId:projectId`) subscription + add-ons** |
+| **Integration** | Engineers assemble hooks, editor bindings, and comment UI | **One-line `<doc-sync-editor>` Shadow DOM embed** with editor, cursors, and comment sidebar |
+| **Primary buyer** | Frontend / platform engineers | **PMs, founders, and operations teams** optimizing time-to-market |
+| **Architecture mapping** | Raw rooms & storage primitives | Maps 1:1 to `formatScopedDocId`, Room JWT (`POST /v1/rooms/:id/authorize`), `UsageMeter`, `ThreadStore`, and `WebhookDispatcher` |
+
+## 2. Target Customer Segments
+
+1. **Vertical B2B SaaS Products (Fastest Monetization)**
+   - **Examples**: CRM (account notes, proposals), LegalTech (contract review & clause comments), EdTech/LMS (live instructor-student feedback), EMR/Healthcare, ERP, and groupware.
+   - **Value proposition**: Embed Notion-grade collaborative editing, presence cursors, and anchored comments in days instead of dedicating senior engineers for months.
+2. **AI Workspaces & Human-in-the-Loop App Builders**
+   - **Examples**: AI drafting, report generation, spec review, and marketing copy platforms.
+   - **DocSync advantage**: Native bot presence (`BotCharacter`, `BotActivity`), bounded reads, conditional edits, and owner proposal workflows (`apps/bot`, MCP) enable humans and AI agents to co-edit the same document safely.
+3. **Security-Sensitive & Air-Gapped Enterprises (Finance, Manufacturing, Public, Healthcare)**
+   - **Examples**: Organizations unable to place sensitive documents on public SaaS suites.
+   - **DocSync advantage**: Identical core runs as a **self-hosted VPC Docker container** (`apps/cloud-server` + Postgres) or **offline/LAN WebRTC P2P** (`LocalPeerHost` + `RtcDataChannelSocket`).
+4. **Agencies, SIs, and Internal Tool Teams**
+   - **Examples**: Teams delivering customer portals or internal dashboards across mixed frontend stacks (React, Vue, Rails, JSP, plain HTML) using a framework-agnostic Web Component.
+
+## 3. Feature Scope & Packaging Tiers
+
+| Tier | Included Capabilities | Strategic Role |
+| --- | --- | --- |
+| **Core (Free / Starter)** | One-line `<doc-sync-editor>` Shadow DOM widget, rich-text CRDT editing (ProseMirror/Tiptap/Slate/Lexical), Presence cursors & avatars, auto-reconnect, basic checkpoint persistence | **5-minute activation hook** |
+| **Paid Core (Growth / Business)** | Anchor-bound comment threads, `@mentions` & reactions, **Suggestion / Track Changes mode**, granular roles (`read` / `comment` / `write` / `admin`), version history timeline & v2 provenance recovery, signed Webhooks (`HMAC-SHA256`) + Slack/email notifications, **Channel Desk** admin console | **Primary B2B conversion drivers** |
+| **Enterprise & Add-ons** | **AI Co-Author Add-on** (bot summaries & review proposals), custom schema builder & non-additive schema migrations (`#41`), offline editing + WebRTC P2P sync, audit logs, SAML SSO, dedicated region or self-hosted VPC Docker license | **High ACV & retention** |
+
+### Channel-Based Pricing & Quota Model
+
+Each customer workspace maps to one **Channel** (`tenantId:projectId`), metered directly by `UsageMeter`:
+
+| Plan (per Channel / month) | Concurrent Connections | Monthly Active Rooms (MAR) | Checkpoint Retention | Highlights |
+| --- | --- | --- | --- | --- |
+| **Free (\$0)** | 10 | 20 | 7 days | Core editing & Presence, DocSync badge |
+| **Growth (\$49)** | 100 | 500 | 90 days | Anchored threads, 3 Webhooks, custom theme |
+| **Business (\$199)** | 500 | 5,000 | 1 year | Offline P2P, audit log, `kid` key rotation, unlimited Webhooks |
+| **Enterprise (Custom)** | Unlimited | Unlimited | Unlimited | Dedicated region (Seoul/Tokyo), VPC self-hosting, SLA |
+
+Optional add-ons per channel: **AI Authoring Bot** (per-proposal / token pack) and **Concurrency & Storage Packs** backed by `UsageMeter` rollups.
+
+## 4. One-Line Embed Widget (`@barocss/doc-sync-widget`) & Channel Desk
+
+### Embeddable Web Component Contract
+
+```html
+<script type="module" src="https://cdn.docsync.cloud/widget/v1.js"></script>
+<doc-sync-editor
+  server-url="https://sync.docsync.cloud"
+  room-id="contract-2026-01"
+  auth-endpoint="/api/docsync-token"
+  theme="auto"
+  features="presence,threads,offline-p2p"
+></doc-sync-editor>
+```
+
+- **Shadow DOM isolation**: Prevents host CSS collisions while exposing CSS custom properties (`--ds-accent`, `--ds-radius`, `--ds-font`) for brand theming.
+- **Delegated auth boot**: Fetches short-lived Room JWTs from the host app's `auth-endpoint` (which calls `POST /v1/rooms/:roomId/authorize`) and passes a token refresh callback to `WebSocketTransport`.
+- **Built-in UI slots**: Presence avatar bar, rich-text editor surface, anchor-bound comment sidebar (`/v1/rooms/:roomId/threads`), and online/offline P2P status badge.
+
+### Channel Desk (Admin Console) Views
+
+1. **Overview & Usage**: Real-time connections, MAR, ops, and storage quota gauges backed by `GET /v1/usage`.
+2. **Room Inspector**: Active rooms, current `epoch` / `serverSeq`, connected actors, and snapshot download/restore.
+3. **Auth & Keys**: Tenant API key issuance/revocation, zero-downtime JWT `kid` rotation, and CORS origin allowlists.
+4. **Webhooks & Dead Letters**: Subscription management, `whsec_` signing secrets, and manual retry for `dead_letter` deliveries.
+5. **Widget Studio**: Visual theme & feature toggles generating copy-paste embed snippets.
+
+## 5. Platform Expansion Axes
+
+1. **Multi-Modal Collaboration Domains**
+   - **Whiteboard / Canvas**: Extend DocSync's `graphic` schema into an embeddable FigJam/Miro-style canvas widget.
+   - **Collaborative Spreadsheets**: Integrate `SparseSheet` / `StructuralSheet` (S3) with `DocHub` for embeddable ERP/planning grids.
+   - **Shared App State (`Client.data`)**: Lightweight real-time state sync for kanban boards, form builders, and live dashboards.
+2. **AI Agent Collaboration Hub (MCP)**
+   - External MCP agents authenticate with channel credentials to read bounded slices, attach anchored review comments, and submit owner-approved edit proposals.
+3. **Write-Once Hybrid Deployment Topology**
+   - Seamless portability across **Cloudflare Durable Objects** (`apps/cloudflare-worker`), **Docker + Postgres VPC** (`apps/cloud-server`), and **Offline/LAN WebRTC P2P** (`LocalPeerHost`) with zero frontend embed changes.
+4. **Channel App Marketplace**
+   - One-click integrations toggled per channel: Slack/Teams mention alerts, PDF/DOCX export, Google Drive/Notion sync, e-signature & approval workflows, and custom block plugins (charts, code, math, issue embeds).
