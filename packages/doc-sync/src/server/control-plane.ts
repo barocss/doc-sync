@@ -266,3 +266,127 @@ export class MemoryAuditLogStore implements AuditLogStore {
         return out;
     }
 }
+
+export const DESK_SESSION_COOKIE = "doc_sync_desk_session";
+
+export interface DeskSessionClaims {
+    keyId: string;
+    name: string;
+    tenantId: string;
+    projectId: string;
+    admin: boolean;
+    iat: number;
+    exp: number;
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) {
+        bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromBase64Url(input: string): Uint8Array | null {
+    try {
+        const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
+        const bin = atob(padded);
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+            out[i] = bin.charCodeAt(i);
+        }
+        return out;
+    } catch {
+        return null;
+    }
+}
+
+async function hmacSha256Base64Url(secret: string, data: string): Promise<string> {
+    const key = await crypto.subtle.importKey(
+        "raw",
+        UTF8_ENCODER.encode(secret),
+        {name: "HMAC", hash: "SHA-256"},
+        false,
+        ["sign"],
+    );
+    const sig = await crypto.subtle.sign("HMAC", key, UTF8_ENCODER.encode(data));
+    return toBase64Url(new Uint8Array(sig));
+}
+
+/** Sign a compact HMAC-SHA256 Channel Desk session token suitable for an HttpOnly cookie. */
+export async function signDeskSessionToken(
+    secret: string,
+    claims: Omit<DeskSessionClaims, "iat" | "exp">,
+    ttlSec = 8 * 3600,
+    nowSec = Math.floor(Date.now() / 1000),
+): Promise<{token: string; claims: DeskSessionClaims}> {
+    const full: DeskSessionClaims = {
+        ...claims,
+        iat: nowSec,
+        exp: nowSec + ttlSec,
+    };
+    const payload = toBase64Url(UTF8_ENCODER.encode(JSON.stringify(full)));
+    const sig = await hmacSha256Base64Url(secret, payload);
+    return {token: `${payload}.${sig}`, claims: full};
+}
+
+/** Verify an HMAC-SHA256 Channel Desk session token with constant-time comparison and expiry check. */
+export async function verifyDeskSessionToken(
+    secret: string,
+    token: string | null | undefined,
+    nowSec = Math.floor(Date.now() / 1000),
+): Promise<DeskSessionClaims | null> {
+    if (!token) return null;
+    const dot = token.indexOf(".");
+    if (dot <= 0 || dot === token.length - 1) return null;
+    const payload = token.slice(0, dot);
+    const sig = token.slice(dot + 1);
+    const expected = await hmacSha256Base64Url(secret, payload);
+    if (!constantTimeEqual(sig, expected)) return null;
+    const rawBytes = fromBase64Url(payload);
+    if (!rawBytes) return null;
+    try {
+        const parsed = JSON.parse(new TextDecoder().decode(rawBytes)) as Partial<DeskSessionClaims>;
+        if (
+            typeof parsed.keyId !== "string" ||
+            typeof parsed.tenantId !== "string" ||
+            typeof parsed.projectId !== "string" ||
+            typeof parsed.exp !== "number" ||
+            typeof parsed.iat !== "number"
+        ) {
+            return null;
+        }
+        if (parsed.exp <= nowSec) return null;
+        return {
+            keyId: parsed.keyId,
+            name: typeof parsed.name === "string" ? parsed.name : parsed.keyId,
+            tenantId: parsed.tenantId,
+            projectId: parsed.projectId,
+            admin: Boolean(parsed.admin),
+            iat: parsed.iat,
+            exp: parsed.exp,
+        };
+    } catch {
+        return null;
+    }
+}
+
+/** Parse a raw HTTP `Cookie` header into a key/value map. */
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!cookieHeader) return out;
+    for (const part of cookieHeader.split(";")) {
+        const eq = part.indexOf("=");
+        if (eq <= 0) continue;
+        const name = part.slice(0, eq).trim();
+        const value = part.slice(eq + 1).trim();
+        if (name) {
+            try {
+                out[name] = decodeURIComponent(value);
+            } catch {
+                out[name] = value;
+            }
+        }
+    }
+    return out;
+}
