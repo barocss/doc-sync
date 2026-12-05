@@ -1,4 +1,9 @@
-import type {QuotaStatus, UsageRollupBucket, WebhookDeliveryRecord} from "../../../packages/doc-sync/src/server/index.ts";
+import type {
+    ActiveRoomSummary,
+    QuotaStatus,
+    UsageRollupBucket,
+    WebhookDeliveryRecord,
+} from "../../../packages/doc-sync/src/server/index.ts";
 
 export interface DeskOverviewTenant {
     tenantId: string;
@@ -14,6 +19,7 @@ export interface DeskOverview {
     liveConnections: number;
     tenant: DeskOverviewTenant | null;
     quota: QuotaStatus | null;
+    activeRooms: ActiveRoomSummary[];
     usage: {
         buckets: UsageRollupBucket[];
         totals: {
@@ -46,15 +52,16 @@ export function buildDeskOverview(params: {
     liveConnections: number;
     tenant: DeskOverviewTenant | null;
     quota?: QuotaStatus | null;
+    activeRooms?: ActiveRoomSummary[];
     buckets: UsageRollupBucket[];
     deliveries: WebhookDeliveryRecord[];
 }): DeskOverview {
-    let activeRooms = 0;
+    let activeRoomsCount = 0;
     let peakConnections = 0;
     let changesSubmitted = 0;
     let opsSubmitted = 0;
     for (const b of params.buckets) {
-        activeRooms += b.activeRooms;
+        activeRoomsCount += b.activeRooms;
         if (b.peakConnections > peakConnections) peakConnections = b.peakConnections;
         changesSubmitted += b.changesSubmitted;
         opsSubmitted += b.opsSubmitted;
@@ -87,9 +94,10 @@ export function buildDeskOverview(params: {
         liveConnections: params.liveConnections,
         tenant: params.tenant,
         quota: params.quota ?? null,
+        activeRooms: params.activeRooms ?? [],
         usage: {
             buckets: params.buckets,
-            totals: {activeRooms, peakConnections, changesSubmitted, opsSubmitted},
+            totals: {activeRooms: activeRoomsCount, peakConnections, changesSubmitted, opsSubmitted},
         },
         webhooks: {
             delivered,
@@ -108,7 +116,7 @@ function escapeHtml(value: string): string {
         .replace(/>/g, "&gt;");
 }
 
-/** Render the zero-dependency DocSync Channel Desk admin console HTML page. */
+/** Render the interactive DocSync Channel Desk admin console HTML page. */
 export function renderDeskHtml(params: {storageKind: string; authMode: string}): string {
     return `<!doctype html>
 <html lang="en">
@@ -116,6 +124,15 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DocSync Channel Desk</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "@barocss/doc-sync": "/pkg/index.js",
+        "@barocss/doc-sync/client": "/pkg/client/index.js",
+        "@barocss/doc-sync/sync": "/pkg/sync/index.js"
+      }
+    }
+  </script>
   <style>
     :root {
       color-scheme: light dark;
@@ -139,30 +156,38 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.5; }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 56px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
     h1 { margin: 0; font-size: 22px; }
     h2 { margin: 0 0 12px; font-size: 15px; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .pill { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
-    .bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
     input, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 13px; }
-    button { padding: 8px 14px; border: none; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
+    button { padding: 7px 13px; border: none; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }
     button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    button.sm { padding: 4px 9px; font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 18px; }
     .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
     .kpi-label { font-size: 12px; color: var(--muted); }
-    .kpi-value { font-size: 26px; font-weight: 700; margin-top: 4px; }
+    .kpi-value { font-size: 24px; font-weight: 700; margin-top: 4px; }
     .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-    @media (max-width: 820px) { .cols { grid-template-columns: 1fr; } }
+    @media (max-width: 880px) { .cols { grid-template-columns: 1fr; } }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
     pre { margin: 10px 0 0; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); overflow-x: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, monospace; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
     th { color: var(--muted); font-weight: 600; font-size: 12px; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
     .muted { font-size: 12px; color: var(--muted); }
-    .error { color: #ef4444; font-size: 12px; margin-top: 6px; }
+    .error { color: #ef4444; font-size: 12px; margin-bottom: 10px; }
+    .inbox { display: flex; flex-direction: column; gap: 10px; max-height: 360px; overflow-y: auto; margin-top: 10px; }
+    .thread-card { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--bg); font-size: 12px; }
+    .thread-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .comment { padding: 4px 0; border-top: 1px dashed var(--border); }
+    .comment:first-of-type { border-top: none; }
+    .preview-box { margin-top: 12px; }
+    a.nav-link { font-size: 13px; color: var(--accent); text-decoration: none; }
   </style>
 </head>
 <body>
@@ -170,19 +195,24 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     <header>
       <div>
         <h1>DocSync Channel Desk</h1>
-        <div class="muted">Multi-tenant rooms, usage metering, widget embed generator &amp; webhook inspector</div>
+        <div class="muted">Live rooms, interactive thread inbox, widget preview, quota metering &amp; webhook DLQ retry</div>
       </div>
       <div class="badges">
         <span class="pill">storage: ${escapeHtml(params.storageKind)}</span>
         <span class="pill">auth: ${escapeHtml(params.authMode)}</span>
-        <span id="tenantBadge" class="pill">scope: all</span>
+        <span id="tenantBadge" class="pill">scope: open</span>
+        <span id="updatedAt" class="pill">updated: -</span>
       </div>
     </header>
 
     <div class="bar">
-      <input id="apiKey" type="password" placeholder="Tenant API Key (sk_live_...)" style="flex:1;min-width:240px;" />
+      <input id="apiKey" type="password" placeholder="Tenant API Key (sk_live_...)" style="flex:1;min-width:220px;" />
       <button id="refreshBtn" type="button">Refresh Desk</button>
-      <a href="/" style="align-self:center;font-size:13px;color:var(--accent);text-decoration:none;margin-left:auto;">Open Playground &rarr;</a>
+      <label class="muted"><input id="autoRefresh" type="checkbox" checked /> Auto-refresh (3s)</label>
+      <div style="margin-left:auto;display:flex;gap:12px;">
+        <a class="nav-link" href="/demo">Live Demo &rarr;</a>
+        <a class="nav-link" href="/">Playground &rarr;</a>
+      </div>
     </div>
     <div id="deskError" class="error" hidden></div>
 
@@ -190,13 +220,23 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       <div class="kpi"><div class="kpi-label">Live Connections</div><div id="kpiLive" class="kpi-value">0</div></div>
       <div class="kpi"><div class="kpi-label">Active Rooms</div><div id="kpiRooms" class="kpi-value">0</div></div>
       <div class="kpi"><div class="kpi-label">Synced Operations</div><div id="kpiOps" class="kpi-value">0</div></div>
-      <div class="kpi"><div class="kpi-label">Webhook Deliveries (OK / Pending / DLQ)</div><div id="kpiWebhooks" class="kpi-value">0 / 0 / 0</div></div>
+      <div class="kpi"><div class="kpi-label">Webhooks (OK / Pending / DLQ)</div><div id="kpiWebhooks" class="kpi-value">0 / 0 / 0</div></div>
       <div class="kpi"><div class="kpi-label">Plan &amp; Quota Remaining</div><div id="kpiQuota" class="kpi-value">-</div></div>
     </div>
 
+    <section class="card">
+      <h2>Active Rooms</h2>
+      <table>
+        <thead>
+          <tr><th>Room ID</th><th>Tenant / Project</th><th>Connections</th><th>Connected Actors</th><th>Action</th></tr>
+        </thead>
+        <tbody id="activeRoomsBody"><tr><td colspan="5" class="muted">No active rooms connected right now.</td></tr></tbody>
+      </table>
+    </section>
+
     <div class="cols">
       <section class="card">
-        <h2>1-Line Widget Embed Generator</h2>
+        <h2>1-Line Widget Embed Generator &amp; Live Preview</h2>
         <div class="row">
           <input id="snRoom" value="demo-room" placeholder="room-id" />
           <input id="snAuth" value="/api/docsync-token" placeholder="auth-endpoint" style="flex:1;" />
@@ -210,20 +250,27 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
           <label class="muted"><input id="featPresence" type="checkbox" checked /> presence</label>
           <label class="muted"><input id="featThreads" type="checkbox" checked /> threads</label>
           <label class="muted"><input id="featP2p" type="checkbox" /> offline-p2p</label>
-          <button id="copySnippetBtn" class="ghost" type="button" style="margin-left:auto;">Copy</button>
+          <button id="copySnippetBtn" class="ghost sm" type="button" style="margin-left:auto;">Copy</button>
+          <button id="togglePreviewBtn" class="ghost sm" type="button">Live Preview</button>
         </div>
         <pre id="snippetOut"></pre>
+        <div id="livePreviewMount" class="preview-box" hidden></div>
       </section>
 
       <section class="card">
-        <h2>Room JWT Mint &amp; Thread Inspector</h2>
+        <h2>Interactive Thread Inbox</h2>
         <div class="row">
           <input id="insRoom" value="demo-room" placeholder="room id" />
-          <input id="insActor" value="desk-admin" placeholder="actor" />
-          <button id="mintBtn" type="button">Mint &amp; Inspect</button>
+          <input id="insActor" value="desk-admin" placeholder="actor" style="width:120px;" />
+          <select id="insStatusFilter">
+            <option value="">All</option>
+            <option value="open">Open</option>
+            <option value="resolved">Resolved</option>
+          </select>
+          <button id="mintBtn" type="button">Load Inbox</button>
         </div>
-        <div id="insStatus" class="muted">Mint a short-lived Room JWT via POST /v1/rooms/:id/authorize to inspect threads.</div>
-        <pre id="threadsOut">[]</pre>
+        <div id="insStatus" class="muted">Select a room (or click Inspect in Active Rooms) to reply and resolve threads.</div>
+        <div id="inboxList" class="inbox"></div>
       </section>
     </div>
 
@@ -244,6 +291,14 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         <input id="whSecret" type="password" placeholder="Signing secret (whsec_...)" style="flex:1;min-width:160px;" />
         <button id="addWebhookBtn" type="button">Add Webhook</button>
       </div>
+      <div class="row muted">
+        <span>Events:</span>
+        <label><input type="checkbox" class="wh-ev" value="room.created" /> room.created</label>
+        <label><input type="checkbox" class="wh-ev" value="room.checkpointed" /> room.checkpointed</label>
+        <label><input type="checkbox" class="wh-ev" value="thread.created" checked /> thread.created</label>
+        <label><input type="checkbox" class="wh-ev" value="comment.created" checked /> comment.created</label>
+        <label><input type="checkbox" class="wh-ev" value="thread.resolved" checked /> thread.resolved</label>
+      </div>
       <div id="whMsg" class="muted" style="margin-bottom:8px;">Register a webhook endpoint and click Test to verify HMAC-SHA256 delivery.</div>
       <table>
         <thead>
@@ -257,9 +312,9 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       <h2>Recent Webhook Deliveries</h2>
       <table>
         <thead>
-          <tr><th>ID</th><th>Event</th><th>Room</th><th>Status</th><th>Attempts</th><th>HTTP / Error</th></tr>
+          <tr><th>ID</th><th>Event</th><th>Room</th><th>Status</th><th>Attempts</th><th>HTTP / Error</th><th>Action</th></tr>
         </thead>
-        <tbody id="webhookBody"><tr><td colspan="6" class="muted">No webhook deliveries recorded yet.</td></tr></tbody>
+        <tbody id="webhookBody"><tr><td colspan="7" class="muted">No webhook deliveries recorded yet.</td></tr></tbody>
       </table>
     </section>
   </div>
@@ -268,6 +323,9 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     const apiKeyEl = document.getElementById("apiKey");
     const deskErrorEl = document.getElementById("deskError");
     const tenantBadgeEl = document.getElementById("tenantBadge");
+    let widgetRegistered = false;
+    let previewVisible = false;
+    let activeInboxToken = "";
 
     function authHeaders(json = false) {
       const h = {};
@@ -281,14 +339,19 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     }
 
-    function updateSnippet() {
-      const room = document.getElementById("snRoom").value.trim() || "demo-room";
-      const auth = document.getElementById("snAuth").value.trim();
-      const theme = document.getElementById("snTheme").value;
+    function selectedFeatures() {
       const feats = [];
       if (document.getElementById("featPresence").checked) feats.push("presence");
       if (document.getElementById("featThreads").checked) feats.push("threads");
       if (document.getElementById("featP2p").checked) feats.push("offline-p2p");
+      return feats;
+    }
+
+    function updateSnippet() {
+      const room = document.getElementById("snRoom").value.trim() || "demo-room";
+      const auth = document.getElementById("snAuth").value.trim();
+      const theme = document.getElementById("snTheme").value;
+      const feats = selectedFeatures();
       const origin = location.origin;
       const attrs = ['server-url="' + origin + '"', 'room-id="' + room + '"'];
       if (auth) attrs.push('auth-endpoint="' + auth + '"');
@@ -296,6 +359,25 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       if (feats.length) attrs.push('features="' + feats.join(",") + '"');
       const code = '<script type="module" src="' + origin + '/widget/index.js"><\\/script>\\n<doc-sync-editor ' + attrs.join(" ") + '></doc-sync-editor>';
       document.getElementById("snippetOut").textContent = code;
+      if (previewVisible) renderLivePreview();
+    }
+
+    async function renderLivePreview() {
+      const mount = document.getElementById("livePreviewMount");
+      mount.hidden = !previewVisible;
+      if (!previewVisible) {
+        mount.innerHTML = "";
+        return;
+      }
+      if (!widgetRegistered) {
+        const mod = await import("/widget/index.js");
+        mod.registerDocSyncWidget();
+        widgetRegistered = true;
+      }
+      const room = document.getElementById("snRoom").value.trim() || "demo-room";
+      const theme = document.getElementById("snTheme").value;
+      const feats = selectedFeatures().join(",");
+      mount.innerHTML = '<doc-sync-editor server-url="' + esc(location.origin) + '" room-id="' + esc(room) + '" actor="desk-preview" theme="' + esc(theme) + '" features="' + esc(feats) + '"></doc-sync-editor>';
     }
 
     async function refreshDesk() {
@@ -308,17 +390,35 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         }
         const data = await res.json();
         document.getElementById("kpiLive").textContent = String(data.liveConnections);
-        document.getElementById("kpiRooms").textContent = String(data.usage.totals.activeRooms);
+        document.getElementById("kpiRooms").textContent = String(data.activeRooms.length || data.usage.totals.activeRooms);
         document.getElementById("kpiOps").textContent = String(data.usage.totals.opsSubmitted);
         document.getElementById("kpiWebhooks").textContent =
           data.webhooks.delivered + " / " + data.webhooks.pending + " / " + data.webhooks.deadLetters;
         document.getElementById("kpiQuota").textContent = data.quota
-          ? (data.quota.plan + " (" + (data.quota.remaining.connections ?? "∞") + " conns left)")
+          ? (data.quota.plan + " (" + (data.quota.remaining.connections ?? "∞") + " left)")
           : "unlimited";
         tenantBadgeEl.textContent = data.tenant
           ? ("scope: " + data.tenant.tenantId + "/" + data.tenant.projectId + (data.tenant.admin ? " (admin)" : ""))
           : "scope: open";
-        void loadWebhooks();
+        document.getElementById("updatedAt").textContent = "updated: " + new Date().toLocaleTimeString();
+
+        const roomsBody = document.getElementById("activeRoomsBody");
+        if (!data.activeRooms.length) {
+          roomsBody.innerHTML = '<tr><td colspan="5" class="muted">No active rooms connected right now.</td></tr>';
+        } else {
+          roomsBody.innerHTML = data.activeRooms.map(r =>
+            "<tr><td><strong>" + esc(r.roomId) + "</strong></td><td>" + esc(r.tenantId + "/" + r.projectId) +
+            "</td><td>" + r.connections + "</td><td>" +
+            r.actors.map(a => '<span class="pill" style="margin-right:4px;">' + esc(a) + "</span>").join("") +
+            '</td><td><button class="ghost sm" data-inspect-room="' + esc(r.roomId) + '" type="button">Inspect Threads</button></td></tr>'
+          ).join("");
+          for (const btn of roomsBody.querySelectorAll("button[data-inspect-room]")) {
+            btn.addEventListener("click", () => {
+              document.getElementById("insRoom").value = btn.dataset.inspectRoom;
+              void loadInbox();
+            });
+          }
+        }
 
         const usageBody = document.getElementById("usageBody");
         if (!data.usage.buckets.length) {
@@ -332,27 +432,38 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
 
         const webhookBody = document.getElementById("webhookBody");
         if (!data.webhooks.recent.length) {
-          webhookBody.innerHTML = '<tr><td colspan="6" class="muted">No webhook deliveries recorded yet.</td></tr>';
+          webhookBody.innerHTML = '<tr><td colspan="7" class="muted">No webhook deliveries recorded yet.</td></tr>';
         } else {
           webhookBody.innerHTML = data.webhooks.recent.map(w =>
             "<tr><td>" + esc(w.id) + "</td><td>" + esc(w.eventType) + "</td><td>" + esc(w.roomId) +
             "</td><td>" + esc(w.status) + "</td><td>" + w.attempts + "</td><td>" +
-            esc(w.lastStatusCode ?? w.lastError ?? "-") + "</td></tr>"
+            esc(w.lastStatusCode ?? w.lastError ?? "-") + "</td><td>" +
+            (w.status !== "delivered" ? '<button class="ghost sm" data-retry="' + esc(w.id) + '" type="button">Retry</button>' : "-") +
+            "</td></tr>"
           ).join("");
+          for (const btn of webhookBody.querySelectorAll("button[data-retry]")) {
+            btn.addEventListener("click", async () => {
+              const id = btn.dataset.retry;
+              await fetch("/v1/webhooks/deliveries/" + encodeURIComponent(id) + "/retry", {method: "POST", headers: authHeaders()});
+              void refreshDesk();
+            });
+          }
         }
+        void loadWebhooks();
       } catch (err) {
         deskErrorEl.hidden = false;
         deskErrorEl.textContent = "Failed to load desk overview: " + (err instanceof Error ? err.message : String(err));
       }
     }
 
-    async function mintAndInspect() {
+    async function loadInbox() {
       const room = document.getElementById("insRoom").value.trim() || "demo-room";
       const actor = document.getElementById("insActor").value.trim() || "desk-admin";
+      const filterStatus = document.getElementById("insStatusFilter").value;
       const statusEl = document.getElementById("insStatus");
-      const outEl = document.getElementById("threadsOut");
+      const listEl = document.getElementById("inboxList");
       try {
-        let token = "";
+        activeInboxToken = "";
         const authRes = await fetch("/v1/rooms/" + encodeURIComponent(room) + "/authorize", {
           method: "POST",
           headers: authHeaders(true),
@@ -360,32 +471,75 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         });
         if (authRes.ok) {
           const authData = await authRes.json();
-          token = authData.token;
-          statusEl.textContent = "Minted JWT for " + authData.scopedRoomId + " (expires " + new Date(authData.expiresAt * 1000).toLocaleTimeString() + ")";
+          activeInboxToken = authData.token;
+          statusEl.textContent = "Viewing " + authData.scopedRoomId;
         } else if (authRes.status === 503) {
-          statusEl.textContent = "Open mode (JWT disabled) — querying room threads directly.";
+          statusEl.textContent = "Viewing room " + room + " (open mode)";
         } else {
           const err = await authRes.json().catch(() => ({}));
           throw new Error(err.message || ("authorize HTTP " + authRes.status));
         }
 
-        const headers = token ? {authorization: "Bearer " + token} : {};
-        const tRes = await fetch("/v1/rooms/" + encodeURIComponent(room) + "/threads", {headers});
+        const headers = activeInboxToken ? {authorization: "Bearer " + activeInboxToken} : {};
+        const query = filterStatus ? ("?status=" + encodeURIComponent(filterStatus)) : "";
+        const tRes = await fetch("/v1/rooms/" + encodeURIComponent(room) + "/threads" + query, {headers});
         if (!tRes.ok) throw new Error("threads HTTP " + tRes.status);
-        const tData = await tRes.json();
-        outEl.textContent = JSON.stringify(tData.threads, null, 2);
+        const {threads} = await tRes.json();
+
+        if (!threads.length) {
+          listEl.innerHTML = '<div class="muted">No threads found for this filter.</div>';
+          return;
+        }
+        listEl.innerHTML = threads.map(t =>
+          '<div class="thread-card">' +
+            '<div class="thread-top">' +
+              '<span><strong>' + esc(t.status.toUpperCase()) + '</strong> ' + (t.anchor ? '<span class="pill">anchored</span>' : '') + '</span>' +
+              '<button class="ghost sm" data-toggle-thread="' + esc(t.id) + '" data-next="' + (t.status === "open" ? "resolved" : "open") + '" type="button">' +
+                (t.status === "open" ? "Resolve" : "Reopen") +
+              '</button>' +
+            '</div>' +
+            t.comments.map(c => '<div class="comment"><strong>' + esc(c.actor) + '</strong>: ' + esc(c.body) + '</div>').join("") +
+            '<form class="row" style="margin:8px 0 0;" data-reply-form="' + esc(t.id) + '">' +
+              '<input class="reply-input" placeholder="Reply as ' + esc(actor) + '..." style="flex:1;" />' +
+              '<button class="sm" type="submit">Reply</button>' +
+            '</form>' +
+          '</div>'
+        ).join("");
+
+        for (const btn of listEl.querySelectorAll("button[data-toggle-thread]")) {
+          btn.addEventListener("click", async () => {
+            const id = btn.dataset.toggleThread;
+            const next = btn.dataset.next;
+            const h = {"content-type": "application/json", ...(activeInboxToken ? {authorization: "Bearer " + activeInboxToken} : {})};
+            await fetch("/v1/rooms/" + encodeURIComponent(room) + "/threads/" + encodeURIComponent(id), {
+              method: "PATCH",
+              headers: h,
+              body: JSON.stringify({actor, status: next}),
+            });
+            void loadInbox();
+          });
+        }
+        for (const form of listEl.querySelectorAll("form[data-reply-form]")) {
+          form.addEventListener("submit", async e => {
+            e.preventDefault();
+            const id = form.dataset.replyForm;
+            const input = form.querySelector(".reply-input");
+            const body = input.value.trim();
+            if (!body) return;
+            const h = {"content-type": "application/json", ...(activeInboxToken ? {authorization: "Bearer " + activeInboxToken} : {})};
+            await fetch("/v1/rooms/" + encodeURIComponent(room) + "/threads/" + encodeURIComponent(id) + "/comments", {
+              method: "POST",
+              headers: h,
+              body: JSON.stringify({actor, body}),
+            });
+            void loadInbox();
+          });
+        }
       } catch (err) {
         statusEl.textContent = "Error: " + (err instanceof Error ? err.message : String(err));
       }
     }
 
-    for (const id of ["snRoom", "snAuth", "snTheme", "featPresence", "featThreads", "featP2p"]) {
-      document.getElementById(id).addEventListener("input", updateSnippet);
-      document.getElementById(id).addEventListener("change", updateSnippet);
-    }
-    document.getElementById("copySnippetBtn").addEventListener("click", () => {
-      void navigator.clipboard?.writeText(document.getElementById("snippetOut").textContent || "");
-    });
     async function loadWebhooks() {
       const subsBody = document.getElementById("subsBody");
       try {
@@ -398,8 +552,8 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         }
         subsBody.innerHTML = data.subscriptions.map(s =>
           "<tr><td>" + esc(s.id) + "</td><td>" + esc(s.url) + "</td><td>" + esc(s.events.join(", ")) +
-          '</td><td><button class="ghost" data-test="' + esc(s.id) + '" type="button">Test</button> ' +
-          '<button class="ghost" data-del="' + esc(s.id) + '" type="button">Delete</button></td></tr>'
+          '</td><td><button class="ghost sm" data-test="' + esc(s.id) + '" type="button">Test</button> ' +
+          '<button class="ghost sm" data-del="' + esc(s.id) + '" type="button">Delete</button></td></tr>'
         ).join("");
         for (const btn of subsBody.querySelectorAll("button[data-test]")) {
           btn.addEventListener("click", async () => {
@@ -423,14 +577,19 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       const url = document.getElementById("whUrl").value.trim();
       const secret = document.getElementById("whSecret").value.trim();
       const msgEl = document.getElementById("whMsg");
+      const events = [...document.querySelectorAll(".wh-ev:checked")].map(el => el.value);
       if (!url || !secret) {
         msgEl.textContent = "Enter both webhook URL and signing secret.";
+        return;
+      }
+      if (!events.length) {
+        msgEl.textContent = "Select at least one webhook event.";
         return;
       }
       const res = await fetch("/v1/webhooks", {
         method: "POST",
         headers: authHeaders(true),
-        body: JSON.stringify({url, secret, events: ["thread.created", "comment.created", "thread.resolved"]}),
+        body: JSON.stringify({url, secret, events}),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -443,9 +602,27 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       void loadWebhooks();
     }
 
+    for (const id of ["snRoom", "snAuth", "snTheme", "featPresence", "featThreads", "featP2p"]) {
+      document.getElementById(id).addEventListener("input", updateSnippet);
+      document.getElementById(id).addEventListener("change", updateSnippet);
+    }
+    document.getElementById("copySnippetBtn").addEventListener("click", () => {
+      void navigator.clipboard?.writeText(document.getElementById("snippetOut").textContent || "");
+    });
+    document.getElementById("togglePreviewBtn").addEventListener("click", () => {
+      previewVisible = !previewVisible;
+      void renderLivePreview();
+    });
     document.getElementById("addWebhookBtn").addEventListener("click", () => { void addWebhook(); });
     document.getElementById("refreshBtn").addEventListener("click", refreshDesk);
-    document.getElementById("mintBtn").addEventListener("click", mintAndInspect);
+    document.getElementById("mintBtn").addEventListener("click", loadInbox);
+    document.getElementById("insStatusFilter").addEventListener("change", loadInbox);
+
+    setInterval(() => {
+      if (document.getElementById("autoRefresh").checked) {
+        void refreshDesk();
+      }
+    }, 3000);
 
     updateSnippet();
     refreshDesk();
