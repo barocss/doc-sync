@@ -56,7 +56,10 @@ function validateHistoryDocument(history: HistorySnapshot, doc: Doc, actor: stri
         const obj = value as Record<string, unknown>;
         if (obj.type === "existence") {
             (obj.ids as unknown[]).forEach(ticketExists);
-            const owned = obj.delAt === null ? obj.ids as unknown[] : [obj.delAt];
+            const origin = obj.origin as {kind?: string; ticket?: unknown} | undefined;
+            const owned = origin && (origin.kind === "insert" || origin.kind === "delete")
+                ? [origin.ticket, ...(obj.delAt !== null ? [obj.delAt] : [])]
+                : (obj.delAt === null ? obj.ids as unknown[] : [obj.delAt]);
             if (owned.some(value => !isTicket(value) || value.actor !== actor)) invalid("history belongs to another actor");
         }
         if (obj.type === "split") ticketExists(obj.id);

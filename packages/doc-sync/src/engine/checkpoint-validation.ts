@@ -42,14 +42,23 @@ export function validateCheckpointDocument(doc: Doc, history: HistorySnapshot, s
         }
     }
     for (const [stack, groups] of [["undo", history.undo], ["redo", history.redo]] as const) for (const value of groups) {
-        const group = value as {steps: Array<{type: string; ids: Ticket[]; delAt: Ticket | null; id: Ticket; target: Ticket; targets: Array<{id: Ticket}>}>};
+        const group = value as {steps: Array<{type: string; ids: Ticket[]; delAt: Ticket | null; origin?: {kind: string; ticket?: Ticket}; id: Ticket; target: Ticket; targets: Array<{id: Ticket}>}>};
         for (const step of group.steps) {
             if (step.type === "existence") {
                 step.ids.forEach(exists);
-                // A revived local deletion has null delAt in the redo stack and may
-                // legitimately target foreign text. Null undo steps are insertions.
-                const owned = step.delAt === null ? stack === "undo" ? step.ids : [] : [step.delAt];
-                for (const value of owned) { ticket(value); if (value.actor !== actor) invalid("history belongs to another actor"); }
+                if (history.version === 2 && step.origin && (step.origin.kind === "insert" || step.origin.kind === "delete") && step.origin.ticket) {
+                    ticket(step.origin.ticket);
+                    if (step.origin.ticket.actor !== actor) invalid("history belongs to another actor");
+                    if (step.delAt !== null) {
+                        ticket(step.delAt);
+                        if (step.delAt.actor !== actor) invalid("history belongs to another actor");
+                    }
+                } else {
+                    // A revived local deletion has null delAt in the redo stack and may
+                    // legitimately target foreign text. Null undo steps are insertions.
+                    const owned = step.delAt === null ? stack === "undo" ? step.ids : [] : [step.delAt];
+                    for (const value of owned) { ticket(value); if (value.actor !== actor) invalid("history belongs to another actor"); }
+                }
             } else if (step.type === "split") exists(step.id);
             else if (step.type === "move") exists(step.target);
             else if (step.type === "set") step.targets.forEach(target => exists(target.id));
