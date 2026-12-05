@@ -1,0 +1,234 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {Client} from "../../../packages/doc-sync/src/client/index.ts";
+import {SOCKET_READY_STATE, WebSocketTransport} from "../../../packages/doc-sync/src/sync/index.ts";
+import type {MessageSocket} from "../../../packages/doc-sync/src/sync/index.ts";
+import {DurableHubStore} from "../../../packages/doc-sync/src/server/index.ts";
+import {Doc} from "../../../packages/doc-sync/src/crdt/doc.ts";
+import type {
+    CfDurableObjectState,
+    CfDurableObjectStorage,
+    CfDurableObjectStorageListOptions,
+    CfDurableObjectTransaction,
+    CfWebSocket,
+} from "../src/cf-types.ts";
+import {DurableObjectStorageAdapter} from "../src/do-storage.ts";
+import {DEFAULT_WORKER_SCHEMA, DocSyncRoomDurableObject, resolveRoomIdFromUrl} from "../src/index.ts";
+
+class InMemoryCfStorage implements CfDurableObjectStorage {
+    private readonly kv = new Map<string, unknown>();
+
+    async get<T = unknown>(key: string): Promise<T | undefined> {
+        const val = this.kv.get(key);
+        return val === undefined ? undefined : (structuredClone(val) as T);
+    }
+
+    async put<T = unknown>(key: string, value: T): Promise<void> {
+        this.kv.set(key, structuredClone(value));
+    }
+
+    async delete(keys: string | string[]): Promise<boolean | number> {
+        if (Array.isArray(keys)) {
+            let count = 0;
+            for (const key of keys) {
+                if (this.kv.delete(key)) count += 1;
+            }
+            return count;
+        }
+        return this.kv.delete(keys);
+    }
+
+    async list<T = unknown>(options: CfDurableObjectStorageListOptions = {}): Promise<Map<string, T>> {
+        const keys = [...this.kv.keys()]
+            .filter(key => (!options.prefix || key.startsWith(options.prefix)))
+            .sort();
+        const result = new Map<string, T>();
+        for (const key of keys) {
+            result.set(key, structuredClone(this.kv.get(key)) as T);
+        }
+        return result;
+    }
+
+    async transaction<T>(closure: (txn: CfDurableObjectTransaction) => Promise<T>): Promise<T> {
+        return closure(this);
+    }
+
+    keyCount(prefix: string): number {
+        let count = 0;
+        for (const key of this.kv.keys()) {
+            if (key.startsWith(prefix)) count += 1;
+        }
+        return count;
+    }
+}
+
+function createMockCfSocketPair(): {client: MessageSocket; server: CfWebSocket} {
+    let state: number = SOCKET_READY_STATE.OPEN;
+    const messageListeners: Array<(event: {data: unknown}) => void> = [];
+    const closeListeners: Array<(event: {code?: number; reason?: string}) => void> = [];
+    const errorListeners: Array<(event: unknown) => void> = [];
+
+    const client: MessageSocket = {
+        get readyState() { return state; },
+        onopen: null,
+        onmessage: null,
+        onclose: null,
+        onerror: null,
+        send(data: string) {
+            if (state !== SOCKET_READY_STATE.OPEN) throw new Error("Client closed");
+            queueMicrotask(() => {
+                if (state === SOCKET_READY_STATE.OPEN) {
+                    for (const fn of messageListeners) fn({data});
+                }
+            });
+        },
+        close(code = 1000, reason = "") {
+            if (state === SOCKET_READY_STATE.CLOSED) return;
+            state = SOCKET_READY_STATE.CLOSED;
+            queueMicrotask(() => {
+                client.onclose?.({code, reason});
+                for (const fn of closeListeners) fn({code, reason});
+            });
+        },
+    };
+
+    const server: CfWebSocket = {
+        get readyState() { return state; },
+        accept() {
+            // Ready in mock.
+        },
+        send(data: string) {
+            if (state !== SOCKET_READY_STATE.OPEN) return;
+            queueMicrotask(() => {
+                if (state === SOCKET_READY_STATE.OPEN) {
+                    client.onmessage?.({data});
+                }
+            });
+        },
+        close(code = 1000, reason = "") {
+            if (state === SOCKET_READY_STATE.CLOSED) return;
+            state = SOCKET_READY_STATE.CLOSED;
+            queueMicrotask(() => {
+                for (const fn of closeListeners) fn({code, reason});
+                client.onclose?.({code, reason});
+            });
+        },
+        addEventListener(type: string, listener: (event: never) => void) {
+            if (type === "message") messageListeners.push(listener as (event: {data: unknown}) => void);
+            if (type === "close") closeListeners.push(listener as (event: {code?: number; reason?: string}) => void);
+            if (type === "error") errorListeners.push(listener as (event: unknown) => void);
+        },
+    };
+
+    return {client, server};
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+    const start = Date.now();
+    while (!predicate()) {
+        if (Date.now() - start > timeoutMs) throw new Error("Timed out waiting for condition");
+        await new Promise(resolve => setTimeout(resolve, 10));
+    }
+}
+
+function readFirstText(client: Client): string {
+    const run = client.model().children?.[0]?.runs?.[0];
+    return run && "text" in run ? run.text : "";
+}
+
+test("DurableObjectStorageAdapter persists WAL, compacts checkpoints, and recovers across DO restarts", async () => {
+    const cfStorage = new InMemoryCfStorage();
+    const adapter = new DurableObjectStorageAdapter(cfStorage);
+
+    const store1 = new DurableHubStore(adapter, {compactEvery: 2});
+    await store1.open("edge-room", {schema: DEFAULT_WORKER_SCHEMA});
+
+    const doc = new Doc("alice", DEFAULT_WORKER_SCHEMA);
+    const op1 = doc.edit([{op: "insert", at: [0, 0], content: "Edge"}]).ops;
+    const op2 = doc.edit([{op: "insert", at: [0, 4], content: " DO"}]).ops;
+    const op3 = doc.edit([{op: "insert", at: [0, 7], content: "!"}]).ops;
+
+    await store1.mutate("edge-room", hub => { hub.submit({actor: "alice", seq: 1, ops: op1}); });
+    assert.equal(cfStorage.keyCount("rec:edge-room:"), 1);
+
+    await store1.mutate("edge-room", hub => { hub.submit({actor: "alice", seq: 2, ops: op2}); });
+    assert.equal(cfStorage.keyCount("rec:edge-room:"), 0);
+
+    await store1.mutate("edge-room", hub => { hub.submit({actor: "alice", seq: 3, ops: op3}); });
+    assert.equal(cfStorage.keyCount("rec:edge-room:"), 1);
+
+    const originalEpoch = (await store1.open("edge-room", {schema: DEFAULT_WORKER_SCHEMA})).epoch;
+
+    // Simulate Durable Object eviction & cold restart.
+    const store2 = new DurableHubStore(adapter, {compactEvery: 2});
+    const recovered = await store2.open("edge-room", {schema: DEFAULT_WORKER_SCHEMA});
+    assert.equal(recovered.epoch, originalEpoch);
+    assert.equal(recovered.serverSeq, 3);
+    const run = recovered.doc.toJSON().children?.[0]?.runs?.[0];
+    assert.ok(run && "text" in run);
+    assert.equal(run.text, "Edge DO!");
+});
+
+test("DocSyncRoomDurableObject routes rooms and synchronizes two clients via CfWebSocketAdapter", async () => {
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/ws?room=room-a")), "room-a");
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/rooms/team%201/ws")), "team 1");
+
+    const state: CfDurableObjectState = {
+        id: {toString: () => "do-id-room-a", name: "room-a"},
+        storage: new InMemoryCfStorage(),
+    };
+    const room = new DocSyncRoomDurableObject(state, {
+        COMPACT_EVERY: "2",
+        DOC_SYNC_TOKENS: JSON.stringify([
+            {token: "t-alice", actor: "alice", docId: "room-a", roles: ["read", "write"]},
+            {token: "t-bob", actor: "bob", docId: "room-a", roles: ["read", "write"]},
+        ]),
+    });
+
+    const alicePair = createMockCfSocketPair();
+    const bobPair = createMockCfSocketPair();
+    room.acceptWebSocket(alicePair.server);
+    room.acceptWebSocket(bobPair.server);
+
+    const alice = new Client({
+        schema: DEFAULT_WORKER_SCHEMA,
+        actor: "alice",
+        transport: new WebSocketTransport({
+            docId: "room-a",
+            actor: "alice",
+            token: "t-alice",
+            reconnect: false,
+            createSocket: () => alicePair.client,
+        }),
+    });
+    const bob = new Client({
+        schema: DEFAULT_WORKER_SCHEMA,
+        actor: "bob",
+        transport: new WebSocketTransport({
+            docId: "room-a",
+            actor: "bob",
+            token: "t-bob",
+            reconnect: false,
+            createSocket: () => bobPair.client,
+        }),
+    });
+
+    try {
+        alice.connect();
+        bob.connect();
+        await waitFor(() => room.handler.connectionCount === 2);
+        await new Promise(resolve => setTimeout(resolve, 25));
+
+        alice.edit([{op: "insert", at: [0, 0], content: "Hello Cloudflare"}]);
+        await waitFor(() => readFirstText(bob) === "Hello Cloudflare");
+
+        const healthRes = await room.fetch(new Request("https://edge.example/rooms/room-a/healthz"));
+        assert.equal(healthRes.status, 200);
+        const health = (await healthRes.json()) as {runtime: string; connections: number};
+        assert.equal(health.runtime, "cloudflare-durable-object");
+        assert.equal(health.connections, 2);
+    } finally {
+        alice.disconnect();
+        bob.disconnect();
+    }
+});
