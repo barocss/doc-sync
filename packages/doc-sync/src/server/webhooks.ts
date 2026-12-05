@@ -275,6 +275,19 @@ export class WebhookDispatcher {
         return out;
     }
 
+    /** Manually retry a pending or dead-letter delivery immediately. */
+    async retryDelivery(deliveryId: string, nowMs: number = this.now()): Promise<WebhookDeliveryRecord | null> {
+        const entry = this.deliveries.get(deliveryId);
+        if (!entry) return null;
+        if (entry.record.status === "delivered") {
+            return structuredClone(entry.record);
+        }
+        entry.record.status = "pending";
+        entry.record.nextAttemptAt = nowMs;
+        await this.deliverDue(nowMs);
+        return structuredClone(entry.record);
+    }
+
     private scheduleRetryOrDeadLetter(record: WebhookDeliveryRecord, nowMs: number, errorMessage: string): void {
         record.lastError = errorMessage;
         const retryIndex = record.attempts - 1;

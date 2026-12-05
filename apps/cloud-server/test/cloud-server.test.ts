@@ -497,3 +497,104 @@ test("cloud server serves interactive /demo HTML and executes live AI agent stre
         await app.close();
     }
 });
+
+test("Channel Desk exposes live activeRooms in /v1/desk/overview and retries dead-letter webhooks via /v1/webhooks/deliveries/:id/retry", async () => {
+    let shouldSucceed = false;
+    const webhooks = new WebhookDispatcher({
+        backoffMs: [],
+        subscriptions: [
+            {
+                id: "sub-retry",
+                tenantId: "acme",
+                projectId: "docs",
+                url: "https://acme.example/retry-hook",
+                secret: "whsec_retry_test",
+                events: ["thread.created"],
+            },
+        ],
+        fetchImpl: async () => (shouldSucceed ? {ok: true, status: 200} : {ok: false, status: 503}),
+    });
+
+    const app = await createCloudServer({
+        jwtSecret: "desk-upgrade-jwt-secret",
+        apiKeys: [
+            {key: "sk_live_acme", tenantId: "acme", projectId: "docs"},
+            {key: "sk_live_globex", tenantId: "globex", projectId: "docs"},
+        ],
+        webhooks,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const acmeAuth = (await (await fetch(`${bound.url}/v1/rooms/live-room-1/authorize`, {
+        method: "POST",
+        headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+        body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+    })).json()) as {token: string};
+
+    const alice = new Client({
+        schema: DEFAULT_CLOUD_SCHEMA,
+        actor: "alice",
+        transport: new WebSocketTransport({
+            url: bound.wsUrl,
+            docId: "live-room-1",
+            actor: "alice",
+            token: acmeAuth.token,
+            reconnect: false,
+        }),
+    });
+
+    try {
+        const html = await (await fetch(`${bound.url}/desk`)).text();
+        assert.equal(html.includes("Active Rooms"), true);
+        assert.equal(html.includes("Interactive Thread Inbox"), true);
+        assert.equal(html.includes("Auto-refresh (3s)"), true);
+        assert.equal(html.includes("Live Preview"), true);
+
+        alice.connect();
+        await waitFor(() => app.handler.listActiveRooms({tenantId: "acme"}).length === 1);
+
+        // Trigger a failing webhook -> lands in dead_letter immediately (backoffMs: []).
+        const threadRes = await fetch(`${bound.url}/v1/rooms/live-room-1/threads`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${acmeAuth.token}`},
+            body: JSON.stringify({body: "Trigger DLQ"}),
+        });
+        assert.equal(threadRes.status, 201);
+        await waitFor(() => app.webhooks.listDeliveries({status: "dead_letter"}).length === 1);
+
+        const overview = (await (await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        })).json()) as {
+            activeRooms: Array<{roomId: string; connections: number; actors: string[]}>;
+            webhooks: {deadLetters: number; recent: Array<{id: string; status: string}>};
+        };
+        assert.equal(overview.activeRooms.length, 1);
+        assert.equal(overview.activeRooms[0].roomId, "live-room-1");
+        assert.equal(overview.activeRooms[0].connections, 1);
+        assert.deepEqual(overview.activeRooms[0].actors, ["alice"]);
+        assert.equal(overview.webhooks.deadLetters, 1);
+
+        const dlqId = overview.webhooks.recent[0].id;
+
+        // Globex cannot retry Acme's delivery.
+        const forbiddenRetry = await fetch(`${bound.url}/v1/webhooks/deliveries/${encodeURIComponent(dlqId)}/retry`, {
+            method: "POST",
+            headers: {authorization: "Bearer sk_live_globex"},
+        });
+        assert.equal(forbiddenRetry.status, 404);
+
+        // Recover endpoint and retry via Desk API.
+        shouldSucceed = true;
+        const retryRes = await fetch(`${bound.url}/v1/webhooks/deliveries/${encodeURIComponent(dlqId)}/retry`, {
+            method: "POST",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(retryRes.status, 200);
+        const retryData = (await retryRes.json()) as {delivery: {status: string; lastStatusCode: number}};
+        assert.equal(retryData.delivery.status, "delivered");
+        assert.equal(retryData.delivery.lastStatusCode, 200);
+    } finally {
+        alice.disconnect();
+        await app.close();
+    }
+});
