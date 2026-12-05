@@ -32,6 +32,7 @@ import type {
     WebhookEventType,
     WebhookSubscription,
 } from "../../../packages/doc-sync/src/server/index.ts";
+import {buildDeskOverview, renderDeskHtml} from "./desk.ts";
 import {upgradeToMessageSocket} from "./ws-upgrade.ts";
 
 export const DEFAULT_CLOUD_SCHEMA: Schema = {
@@ -95,6 +96,7 @@ export interface CloudServerHandle {
 }
 
 const PKG_DIST_DIR = resolve(fileURLToPath(new URL("../../../packages/doc-sync/dist", import.meta.url)));
+const WIDGET_DIST_DIR = resolve(fileURLToPath(new URL("../../../packages/doc-sync-widget/dist", import.meta.url)));
 const VALID_ROLES = new Set<DocumentRole>(["read", "write", "admin"]);
 
 const MIME_TYPES: Record<string, string> = {
@@ -575,16 +577,58 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         }
     }
 
+    if (req.method === "GET" && url.pathname === "/v1/desk/overview") {
+        let matchedKey: TenantApiKeyConfig | null = null;
+        if (ctx.apiKeys.length > 0) {
+            matchedKey = matchApiKey(req.headers.authorization, ctx.apiKeys);
+            if (!matchedKey) {
+                sendJson(res, 401, {error: "unauthorized", message: "Valid tenant API key required"});
+                return;
+            }
+        }
+        const filterTenant = matchedKey && !matchedKey.admin
+            ? {tenantId: matchedKey.tenantId, projectId: matchedKey.projectId}
+            : null;
+        const allBuckets = ctx.meter.snapshot();
+        const buckets = filterTenant
+            ? allBuckets.filter(b => b.tenantId === filterTenant.tenantId && b.projectId === filterTenant.projectId)
+            : allBuckets;
+        const liveConnections = filterTenant
+            ? ctx.meter.currentConnections(filterTenant.tenantId, filterTenant.projectId)
+            : ctx.handler.connectionCount;
+        const deliveries = ctx.webhooks.listDeliveries(filterTenant ? {tenantId: filterTenant.tenantId} : undefined);
+
+        sendJson(res, 200, buildDeskOverview({
+            storage: ctx.storageKind,
+            authMode: ctx.authMode,
+            uptimeSec: Math.floor((Date.now() - ctx.startedAt) / 1000),
+            liveConnections,
+            tenant: matchedKey ? {tenantId: matchedKey.tenantId, projectId: matchedKey.projectId, admin: Boolean(matchedKey.admin)} : null,
+            buckets,
+            deliveries,
+        }));
+        return;
+    }
+
+    if (req.method === "GET" && (url.pathname === "/desk" || url.pathname === "/desk/")) {
+        res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
+        res.end(renderDeskHtml({storageKind: ctx.storageKind, authMode: ctx.authMode}));
+        return;
+    }
+
     if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
         res.end(renderPlaygroundHtml(ctx.storageKind, ctx.authEnabled));
         return;
     }
 
-    if (req.method === "GET" && url.pathname.startsWith("/pkg/")) {
-        const relPath = normalize(url.pathname.slice("/pkg/".length)).replace(/^(\.\.(\/|\\|$))+/, "");
-        const target = resolve(PKG_DIST_DIR, relPath);
-        if (!target.startsWith(PKG_DIST_DIR)) {
+    if (req.method === "GET" && (url.pathname.startsWith("/pkg/") || url.pathname.startsWith("/widget/"))) {
+        const isWidget = url.pathname.startsWith("/widget/");
+        const baseDir = isWidget ? WIDGET_DIST_DIR : PKG_DIST_DIR;
+        const prefix = isWidget ? "/widget/" : "/pkg/";
+        const relPath = normalize(url.pathname.slice(prefix.length)).replace(/^(\.\.(\/|\\|$))+/, "");
+        const target = resolve(baseDir, relPath);
+        if (!target.startsWith(baseDir)) {
             res.writeHead(403);
             res.end("Forbidden");
             return;
