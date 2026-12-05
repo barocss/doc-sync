@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import {Client} from "../src/client/index.ts";
 import {
     PLAN_QUOTAS,
+    PostgresApiKeyStore,
+    PostgresAuditLogStore,
     PostgresThreadStore,
     PostgresWebhookOutbox,
     QuotaEnforcer,
     UsageMeter,
     buildPostgresCollabSchemaSql,
+    buildPostgresControlPlaneSchemaSql,
     createAgentParticipant,
 } from "../src/server/index.ts";
 import type {SqlExecutor} from "../src/server/index.ts";
@@ -464,6 +467,191 @@ test("AgentParticipant streams CRDT edits live and replies to @mentions in ancho
     } finally {
         human.disconnect();
         agent.disconnect();
+        await app.close();
+    }
+});
+
+function createMockControlPlaneSql(): SqlExecutor {
+    const keys = new Map<string, Record<string, unknown>>();
+    const audits: Array<Record<string, unknown>> = [];
+
+    const sql: SqlExecutor = {
+        async query<Row = Record<string, unknown>>(text: string, params: readonly unknown[] = []) {
+            const normalized = text.replace(/\s+/g, " ").trim();
+            if (normalized.startsWith("CREATE TABLE")) {
+                return {rows: []};
+            }
+            if (normalized.startsWith("SELECT 1 AS exists_flag FROM doc_sync_api_keys")) {
+                return {rows: keys.size > 0 ? ([{exists_flag: 1}] as Row[]) : []};
+            }
+            if (normalized.startsWith("SELECT * FROM doc_sync_api_keys WHERE key_hash = $1")) {
+                const hash = String(params[0]);
+                const row = [...keys.values()].find(r => r.key_hash === hash);
+                return {rows: row ? [row as Row] : []};
+            }
+            if (normalized.startsWith("SELECT * FROM doc_sync_api_keys WHERE id = $1 AND tenant_id = $2")) {
+                const [id, tenant_id] = params;
+                const row = keys.get(String(id));
+                return {rows: row && row.tenant_id === tenant_id ? [row as Row] : []};
+            }
+            if (normalized.startsWith("SELECT * FROM doc_sync_api_keys WHERE id = $1")) {
+                const row = keys.get(String(params[0]));
+                return {rows: row ? [row as Row] : []};
+            }
+            if (normalized.startsWith("SELECT * FROM doc_sync_api_keys WHERE tenant_id = $1")) {
+                const tenant_id = params[0];
+                return {
+                    rows: [...keys.values()]
+                        .filter(r => r.tenant_id === tenant_id)
+                        .sort((a, b) => Number(b.created_at) - Number(a.created_at)) as Row[],
+                };
+            }
+            if (normalized.startsWith("SELECT * FROM doc_sync_api_keys ORDER BY")) {
+                return {
+                    rows: [...keys.values()].sort((a, b) => Number(b.created_at) - Number(a.created_at)) as Row[],
+                };
+            }
+            if (normalized.startsWith("INSERT INTO doc_sync_api_keys")) {
+                const [id, name, prefix, key_hash, tenant_id, project_id, admin, created_at] = params;
+                const dup = [...keys.values()].some(r => r.key_hash === key_hash);
+                if (!dup) {
+                    keys.set(String(id), {
+                        id,
+                        name,
+                        prefix,
+                        key_hash,
+                        tenant_id,
+                        project_id,
+                        admin,
+                        created_at,
+                        revoked_at: null,
+                        last_used_at: null,
+                    });
+                }
+                return {rows: []};
+            }
+            if (normalized.startsWith("UPDATE doc_sync_api_keys SET last_used_at = $1 WHERE id = $2")) {
+                const [last_used_at, id] = params;
+                const row = keys.get(String(id));
+                if (row) row.last_used_at = last_used_at;
+                return {rows: []};
+            }
+            if (normalized.startsWith("UPDATE doc_sync_api_keys SET revoked_at = $1 WHERE id = $2")) {
+                const [revoked_at, id] = params;
+                const row = keys.get(String(id));
+                if (row) row.revoked_at = revoked_at;
+                return {rows: []};
+            }
+            if (normalized.startsWith("INSERT INTO doc_sync_audit_logs")) {
+                const [id, tenant_id, project_id, actor, action, target_id, metadata_json, occurred_at] = params;
+                audits.push({id, tenant_id, project_id, actor, action, target_id, metadata_json, occurred_at});
+                return {rows: []};
+            }
+            if (normalized.startsWith("SELECT * FROM doc_sync_audit_logs")) {
+                let rows = [...audits];
+                let idx = 0;
+                if (normalized.includes("tenant_id = $")) {
+                    const tenant = params[idx++];
+                    rows = rows.filter(r => r.tenant_id === tenant);
+                }
+                if (normalized.includes("action = $")) {
+                    const action = params[idx++];
+                    rows = rows.filter(r => r.action === action);
+                }
+                const limit = Number(params[idx]);
+                rows.sort((a, b) => Number(b.occurred_at) - Number(a.occurred_at));
+                return {rows: rows.slice(0, limit) as Row[]};
+            }
+            throw new Error(`Unhandled control-plane mock SQL: ${normalized}`);
+        },
+        async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+            return fn(sql);
+        },
+    };
+    return sql;
+}
+
+test("PostgresApiKeyStore and PostgresAuditLogStore persist keys, rotations, revocations, and audit logs end-to-end", async () => {
+    const ddl = buildPostgresControlPlaneSchemaSql();
+    assert.equal(ddl.includes("CREATE TABLE IF NOT EXISTS doc_sync_api_keys"), true);
+    assert.equal(ddl.includes("CREATE TABLE IF NOT EXISTS doc_sync_audit_logs"), true);
+
+    let clock = 1_700_000_000_000;
+    const sql = createMockControlPlaneSql();
+    const apiKeyStore = new PostgresApiKeyStore({sql, now: () => (clock += 10)});
+    const auditLog = new PostgresAuditLogStore({sql, now: () => (clock += 10)});
+    await apiKeyStore.ensureSchema();
+    await auditLog.ensureSchema();
+
+    assert.equal(await apiKeyStore.hasKeys(), false);
+
+    // Idempotent seed on restart
+    const seeded1 = await apiKeyStore.seedKey({key: "sk_live_pg_acme", tenantId: "acme", projectId: "docs", name: "boot"});
+    const seeded2 = await apiKeyStore.seedKey({key: "sk_live_pg_acme", tenantId: "acme", projectId: "docs", name: "boot"});
+    assert.equal(seeded1.id, seeded2.id);
+    assert.equal(await apiKeyStore.hasKeys(), true);
+
+    // Wire Postgres-backed control plane stores directly into CloudServer
+    const app = await createCloudServer({
+        jwtSecret: "pg-cp-jwt-secret",
+        apiKeyStore,
+        auditLog,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        // Create a new key via HTTP
+        const createRes = await fetch(`${bound.url}/v1/keys`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_pg_acme"},
+            body: JSON.stringify({name: "ci-deploy"}),
+        });
+        assert.equal(createRes.status, 201);
+        const created = (await createRes.json()) as {key: {id: string; name: string}; rawKey: string};
+        assert.equal(created.key.name, "ci-deploy");
+        assert.equal(created.rawKey.startsWith("sk_live_"), true);
+
+        // Rotate the newly created key via HTTP
+        const rotateRes = await fetch(`${bound.url}/v1/keys/${created.key.id}/rotate`, {
+            method: "POST",
+            headers: {authorization: `Bearer ${created.rawKey}`},
+        });
+        assert.equal(rotateRes.status, 200);
+        const rotated = (await rotateRes.json()) as {key: {id: string}; rawKey: string};
+        assert.notEqual(rotated.key.id, created.key.id);
+
+        // Old rotated key is immediately rejected
+        const oldCheck = await fetch(`${bound.url}/v1/keys`, {
+            headers: {authorization: `Bearer ${created.rawKey}`},
+        });
+        assert.equal(oldCheck.status, 401);
+
+        // Replacement key works and updates lastUsedAt
+        const newCheck = await fetch(`${bound.url}/v1/keys`, {
+            headers: {authorization: `Bearer ${rotated.rawKey}`},
+        });
+        assert.equal(newCheck.status, 200);
+        const listed = (await newCheck.json()) as {keys: Array<{id: string; lastUsedAt: number | null}>};
+        const activeEntry = listed.keys.find(k => k.id === rotated.key.id);
+        assert.ok(activeEntry && activeEntry.lastUsedAt !== null);
+
+        // Revoke replacement key
+        const revokeRes = await fetch(`${bound.url}/v1/keys/${rotated.key.id}`, {
+            method: "DELETE",
+            headers: {authorization: "Bearer sk_live_pg_acme"},
+        });
+        assert.equal(revokeRes.status, 200);
+
+        // Verify persisted audit logs with action filter
+        const auditRes = await fetch(`${bound.url}/v1/audit-logs?action=api_key.rotated`, {
+            headers: {authorization: "Bearer sk_live_pg_acme"},
+        });
+        assert.equal(auditRes.status, 200);
+        const auditBody = (await auditRes.json()) as {entries: Array<{action: string; targetId: string}>};
+        assert.equal(auditBody.entries.length, 1);
+        assert.equal(auditBody.entries[0].action, "api_key.rotated");
+        assert.equal(auditBody.entries[0].targetId, created.key.id);
+    } finally {
         await app.close();
     }
 });

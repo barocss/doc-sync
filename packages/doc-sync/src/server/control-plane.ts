@@ -54,6 +54,27 @@ export interface RecordAuditInput {
     metadata?: Record<string, unknown>;
 }
 
+export interface AuditLogFilter {
+    tenantId?: string;
+    action?: string;
+    limit?: number;
+}
+
+export interface ApiKeyStore {
+    hasKeys(): Promise<boolean> | boolean;
+    seedKey(input: SeedApiKeyInput): Promise<ApiKeyRecord>;
+    createKey(input: CreateApiKeyInput): Promise<IssuedApiKey>;
+    authenticate(rawKey: string | null | undefined): Promise<ApiKeyRecord | null>;
+    listKeys(tenantId?: string): Promise<ApiKeyRecord[]> | ApiKeyRecord[];
+    revokeKey(id: string, tenantId?: string): Promise<ApiKeyRecord | null> | ApiKeyRecord | null;
+    rotateKey(id: string, tenantId?: string): Promise<IssuedApiKey | null>;
+}
+
+export interface AuditLogStore {
+    record(input: RecordAuditInput): Promise<AuditLogEntry> | AuditLogEntry;
+    list(filter?: AuditLogFilter): Promise<AuditLogEntry[]> | AuditLogEntry[];
+}
+
 function bytesToHex(bytes: Uint8Array): string {
     let hex = "";
     for (let i = 0; i < bytes.length; i += 1) {
@@ -62,12 +83,12 @@ function bytesToHex(bytes: Uint8Array): string {
     return hex;
 }
 
-async function sha256Hex(input: string): Promise<string> {
+export async function sha256Hex(input: string): Promise<string> {
     const digest = await crypto.subtle.digest("SHA-256", UTF8_ENCODER.encode(input));
     return bytesToHex(new Uint8Array(digest));
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
     const maxLen = Math.max(a.length, b.length);
     let diff = a.length ^ b.length;
     for (let i = 0; i < maxLen; i += 1) {
@@ -76,13 +97,13 @@ function constantTimeEqual(a: string, b: string): boolean {
     return diff === 0;
 }
 
-function generateRawApiKey(admin: boolean): string {
+export function generateRawApiKey(admin: boolean): string {
     const bytes = new Uint8Array(24);
     crypto.getRandomValues(bytes);
     return `${admin ? "sk_admin_" : "sk_live_"}${bytesToHex(bytes)}`;
 }
 
-function keyPrefix(rawKey: string): string {
+export function keyPrefix(rawKey: string): string {
     return rawKey.length <= 14 ? `${rawKey.slice(0, 6)}...` : `${rawKey.slice(0, 12)}...`;
 }
 
@@ -90,7 +111,7 @@ function keyPrefix(rawKey: string): string {
  * In-memory tenant API key store with SHA-256 hashed verification,
  * constant-time comparison, one-time key reveal, rotation, and revocation.
  */
-export class MemoryApiKeyStore {
+export class MemoryApiKeyStore implements ApiKeyStore {
     private readonly entries = new Map<string, {record: ApiKeyRecord; hash: string}>();
     private readonly now: () => number;
     private seq = 0;
@@ -101,6 +122,10 @@ export class MemoryApiKeyStore {
 
     get size(): number {
         return this.entries.size;
+    }
+
+    hasKeys(): boolean {
+        return this.entries.size > 0;
     }
 
     /** Seed a pre-existing static API key (e.g. from environment config). */
@@ -200,7 +225,7 @@ export class MemoryApiKeyStore {
 /**
  * Bounded in-memory audit log recording Control Plane security and configuration mutations.
  */
-export class MemoryAuditLogStore {
+export class MemoryAuditLogStore implements AuditLogStore {
     private readonly entries: AuditLogEntry[] = [];
     private readonly maxEntries: number;
     private readonly now: () => number;

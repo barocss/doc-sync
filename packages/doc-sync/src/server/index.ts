@@ -134,9 +134,23 @@ export {
 } from "./control-plane.ts";
 export type {
     ApiKeyRecord,
+    ApiKeyStore,
     AuditLogEntry,
+    AuditLogFilter,
+    AuditLogStore,
     CreateApiKeyInput,
     IssuedApiKey,
     RecordAuditInput,
     SeedApiKeyInput,
 } from "./control-plane.ts";
+export {
+    POSTGRES_CONTROL_PLANE_SCHEMA_SQL,
+    PostgresApiKeyStore,
+    PostgresAuditLogStore,
+    buildPostgresControlPlaneSchemaSql,
+} from "./postgres-control-plane.ts";
+export type {
+    PostgresApiKeyStoreOptions,
+    PostgresAuditLogStoreOptions,
+    PostgresControlPlaneSchemaOptions,
+} from "./postgres-control-plane.ts";
