@@ -34,7 +34,6 @@ test("DocSyncWidgetController synchronizes edits and anchor threads across two w
     });
     const bound = await app.listen(0, "127.0.0.1");
 
-    // Simulate a customer backend authEndpoint that calls /v1/rooms/:id/authorize using its server API key.
     const customerAuthFetch: typeof fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         if (url === "https://customer.local/api/docsync-token") {
@@ -93,5 +92,78 @@ test("DocSyncWidgetController synchronizes edits and anchor threads across two w
         alice.disconnect();
         bob.disconnect();
         await app.close();
+    }
+});
+
+test("DocSyncWidgetController syncs Rich-Text marks, Undo/Redo, and real CRDT selection anchors across concurrent edits", async () => {
+    const app = await createCloudServer();
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const alice = new DocSyncWidgetController({serverUrl: bound.url, roomId: "rt-room", actor: "alice"});
+    const bob = new DocSyncWidgetController({serverUrl: bound.url, roomId: "rt-room", actor: "bob"});
+
+    try {
+        alice.connect();
+        bob.connect();
+        await waitFor(() => app.handler.connectionCount === 2);
+        await new Promise(resolve => setTimeout(resolve, 40));
+
+        alice.applyTextDiff("Hello collaborative world");
+        await waitFor(() => bob.getState().text === "Hello collaborative world");
+
+        // Bold "collaborative" (offsets 6..19) and verify Bob receives formatted runs.
+        const applied = alice.toggleMark("bold", 6, 19);
+        assert.equal(applied, true);
+        await waitFor(() => bob.getState().runs.some(r => r.text === "collaborative" && r.marks.includes("bold")));
+        assert.equal(bob.isMarkActive("bold", 6, 19), true);
+
+        // Capture a real CRDT anchor on "world" (offsets 20..25), then insert text BEFORE it.
+        const anchor = alice.captureAnchorRange(20, 25);
+        assert.notEqual(anchor, null);
+
+        bob.applyTextDiff("Intro: Hello collaborative world");
+        await waitFor(() => alice.getState().text === "Intro: Hello collaborative world");
+
+        // The CRDT anchor shifts automatically from 20..25 to 27..32 ("world")!
+        const resolved = alice.resolveAnchorRange(anchor);
+        assert.notEqual(resolved, null);
+        assert.equal(alice.getState().text.slice(resolved!.start, resolved!.end), "world");
+
+        // Undo Alice's bold mark and verify it reverts on Bob as well.
+        assert.equal(alice.getState().canUndo, true);
+        alice.undo();
+        await waitFor(() => bob.isMarkActive("bold", 13, 26) === false);
+
+        alice.redo();
+        await waitFor(() => bob.isMarkActive("bold", 13, 26) === true);
+    } finally {
+        alice.disconnect();
+        bob.disconnect();
+        await app.close();
+    }
+});
+
+test("DocSyncWidgetController supports offline-p2p local mode without a cloud server", () => {
+    const localWidget = new DocSyncWidgetController({
+        roomId: "offline-note",
+        actor: "solo",
+        features: ["offline-p2p"],
+    });
+
+    try {
+        localWidget.connect();
+        assert.equal(localWidget.getState().mode, "offline-p2p");
+        assert.equal(localWidget.getState().status, "synced");
+
+        localWidget.applyTextDiff("Local draft");
+        assert.equal(localWidget.getState().text, "Local draft");
+
+        localWidget.toggleMark("italic", 0, 5);
+        assert.equal(localWidget.isMarkActive("italic", 0, 5), true);
+
+        localWidget.undo();
+        assert.equal(localWidget.isMarkActive("italic", 0, 5), false);
+    } finally {
+        localWidget.disconnect();
     }
 });
