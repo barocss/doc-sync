@@ -31,3 +31,13 @@ export {
 export type {MessageSocket, WsClientFrame, WsServerFrame} from "./ws-protocol.ts";
 export {WebSocketTransport} from "./ws-transport.ts";
 export type {WebSocketTransportOptions} from "./ws-transport.ts";
+export {
+    RtcDataChannelSocket,
+    createWebRtcTransport,
+    isRtcDataChannelLike,
+} from "./webrtc-socket.ts";
+export type {
+    RtcDataChannelLike,
+    RtcDataChannelSocketOptions,
+    WebRtcTransportOptions,
+} from "./webrtc-socket.ts";

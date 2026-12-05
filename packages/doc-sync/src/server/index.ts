@@ -52,3 +52,5 @@ export type {
     SqlExecutor,
     SqlQueryResult,
 } from "./postgres-storage.ts";
+export {LocalPeerHost} from "./local-peer-host.ts";
+export type {LocalPeerHostOptions} from "./local-peer-host.ts";
