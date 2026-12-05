@@ -24,6 +24,7 @@ import type {
     AnchorRange,
     Authenticator,
     DocumentRole,
+    QuotaEnforcer,
     SqlExecutor,
     StaticTokenGrant,
     StorageAdapter,
@@ -70,6 +71,8 @@ export interface CloudServerOptions {
     authenticator?: Authenticator;
     /** Optional UsageMeter instance (defaults to a fresh in-memory UsageMeter). */
     meter?: UsageMeter;
+    /** Optional QuotaEnforcer for per-tenant plan limits (connections, rooms, threads, webhooks). */
+    quota?: QuotaEnforcer;
     /** Optional ThreadStore for anchor-bound comment threads (defaults to MemoryThreadStore). */
     threads?: ThreadStore;
     /** Optional WebhookDispatcher for room/thread events (defaults to an in-memory WebhookDispatcher). */
@@ -296,12 +299,14 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         changeLimiter: new TokenBucketRateLimiter({capacity: 120, refillPerSec: 40}),
         presenceLimiter: new TokenBucketRateLimiter({capacity: 60, refillPerSec: 30}),
         meter,
+        quota: options.quota,
     });
 
     const server = createServer((req, res) => {
         void handleHttp(req, res, {
             handler,
             meter,
+            quota: options.quota,
             threads,
             webhooks,
             authenticator,
@@ -366,6 +371,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
 interface HttpContext {
     handler: WsRoomHandler;
     meter: UsageMeter;
+    quota?: QuotaEnforcer;
     threads: ThreadStore;
     webhooks: WebhookDispatcher;
     authenticator?: Authenticator;
@@ -516,6 +522,10 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(400, "invalid_body", "Thread payload must be a JSON object");
                 }
                 const body = raw as Record<string, unknown>;
+                if (ctx.quota) {
+                    const existingThreads = await ctx.threads.listThreads(resolved.scopedRoomId);
+                    ctx.quota.assertThreadAllowed(resolved.tenantId, existingThreads.length);
+                }
                 const actor = resolved.actor ?? (typeof body.actor === "string" && body.actor.trim() ? body.actor.trim() : "anonymous");
                 const thread = await ctx.threads.createThread({
                     roomId: resolved.scopedRoomId,
@@ -604,6 +614,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             uptimeSec: Math.floor((Date.now() - ctx.startedAt) / 1000),
             liveConnections,
             tenant: matchedKey ? {tenantId: matchedKey.tenantId, projectId: matchedKey.projectId, admin: Boolean(matchedKey.admin)} : null,
+            quota: ctx.quota && matchedKey ? ctx.quota.status(matchedKey.tenantId, matchedKey.projectId) : null,
             buckets,
             deliveries,
         }));
