@@ -7,7 +7,21 @@ import {stripTypeScriptTypes} from "node:module";
 import {dirname, extname, join, normalize, resolve, sep} from "node:path";
 import {fileURLToPath} from "node:url";
 import {Worker} from "node:worker_threads";
-import {DocHub, PostPersistUncertainError, RecoveryCompactionDeferredError, prepareDurableMutation} from "@barocss/doc-sync/server";
+import {
+    DocHub,
+    GuardError,
+    PostPersistUncertainError,
+    RecoveryCompactionDeferredError,
+    TokenBucketRateLimiter,
+    assertActorBinding,
+    assertRole,
+    createStaticTokenAuthenticator,
+    prepareDurableMutation,
+    validateGuardedAck,
+    validateGuardedChange,
+    validateGuardedPresence,
+} from "@barocss/doc-sync/server";
+import type {AuthContext, Authenticator, DocumentRole, StaticTokenGrant} from "@barocss/doc-sync/server";
 import {isAlive, schemaVersion} from "@barocss/doc-sync";
 import {DEMO_SCHEMA} from "../../fixtures/demo-schema.ts";
 import {PRODUCT_SCHEMAS} from "../../fixtures/product-schemas.ts";
@@ -51,6 +65,24 @@ const LEASE = 2 * 60_000;
 const AUTO_GC = 12;
 const recoveryThreshold = Number(process.env.RECOVERY_COMPACT_THRESHOLD ?? 128);
 if (!Number.isSafeInteger(recoveryThreshold) || recoveryThreshold < 1) throw new Error("Invalid recovery compaction threshold");
+const maxBodyBytes = Number(process.env.DOC_SYNC_MAX_BODY_BYTES ?? 1024 * 1024);
+if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 1) throw new Error("Invalid DOC_SYNC_MAX_BODY_BYTES");
+const authenticator: Authenticator | null = process.env.DOC_SYNC_AUTH_TOKENS
+    ? createStaticTokenAuthenticator(JSON.parse(process.env.DOC_SYNC_AUTH_TOKENS) as StaticTokenGrant[])
+    : null;
+const rateLimiter: TokenBucketRateLimiter | null =
+    process.env.DOC_SYNC_RATE_LIMIT_CAPACITY || process.env.DOC_SYNC_RATE_LIMIT_REFILL
+        ? new TokenBucketRateLimiter({
+              capacity: Number(process.env.DOC_SYNC_RATE_LIMIT_CAPACITY ?? 40),
+              refillPerSec: Number(process.env.DOC_SYNC_RATE_LIMIT_REFILL ?? 20),
+          })
+        : null;
+
+function requiredRoleFor(action: string, method: string): DocumentRole {
+    if (action === "gc" || action === "reset" || (action === "schema" && method === "POST")) return "admin";
+    if (action === "stream" || action === "state" || action === "recovery-state" || action === "schema" || action === "receipt" || action === "change-receipt") return "read";
+    return "write";
+}
 const hubs = new Map<string, DocHub>();
 const seenDocuments = new Set<string>();
 const streams = new Map<DocHub, Set<ServerResponse>>();
@@ -646,17 +678,38 @@ const scheduleGc = (doc: string, hub: DocHub) => {
     }, 800);
 };
 
-const readBody = (req: IncomingMessage): Promise<string> =>
+const readBody = (req: IncomingMessage, limit = maxBodyBytes): Promise<string> =>
     new Promise((ok, fail) => {
-        let body = "";
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let rejected = false;
 
-        req.on("data", chunk => (body += chunk));
-        req.on("end", () => ok(body));
-        req.on("error", fail);
+        req.on("data", (chunk: Buffer | string) => {
+            if (rejected) return;
+            const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+            total += buf.length;
+            if (total > limit) {
+                rejected = true;
+                req.pause();
+                fail(new GuardError(413, "payload_too_large", `Request body exceeds ${limit} bytes`));
+                return;
+            }
+            chunks.push(buf);
+        });
+        req.on("end", () => !rejected && ok(Buffer.concat(chunks).toString("utf8")));
+        req.on("error", err => !rejected && fail(err));
     });
 
-const send = (res: ServerResponse, status: number, body: string, type = "application/json; charset=utf-8") => {
-    res.writeHead(status, {"content-type": type, "cache-control": "no-store"});
+function parseJson<T>(raw: string): T {
+    try {
+        return JSON.parse(raw) as T;
+    } catch {
+        throw new GuardError(400, "invalid_json", "Malformed JSON body");
+    }
+}
+
+const send = (res: ServerResponse, status: number, body: string, type = "application/json; charset=utf-8", extraHeaders: Record<string, string> = {}) => {
+    res.writeHead(status, {"content-type": type, "cache-control": "no-store", ...extraHeaders});
     res.end(body);
 };
 
@@ -688,12 +741,14 @@ const serveStatic = (res: ServerResponse, urlPath: string) => {
 };
 
 /** SSE: 첫 인사 + 밀린 변경을 보내고, 이후 이벤트를 흘린다 */
-const stream = (doc: string, req: IncomingMessage, res: ServerResponse, hub: DocHub, url: URL) => {
+const stream = (doc: string, req: IncomingMessage, res: ServerResponse, hub: DocHub, url: URL, auth: AuthContext | null) => {
     if (url.searchParams.get("protocol") !== String(PROTOCOL_VERSION)) {
         return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
     }
     const since = Number(url.searchParams.get("since") ?? 0);
-    const actor = url.searchParams.get("actor") ?? "";
+    const requestedActor = url.searchParams.get("actor") ?? "";
+    if (auth && requestedActor) assertActorBinding(auth, requestedActor);
+    const actor = auth ? auth.actor : requestedActor;
     const write = (event: ServerEvent) => res.write(`data: ${JSON.stringify(event)}\n\n`);
 
     res.writeHead(200, {
@@ -754,6 +809,20 @@ const server = createServer(async (req, res) => {
         }
 
         const [, doc, action] = match;
+        let auth: AuthContext | null = null;
+        if (authenticator) {
+            auth = await authenticator.authenticate({
+                authorization: req.headers.authorization,
+                token: url.searchParams.get("token") ?? undefined,
+                docId: doc,
+            });
+            if (!auth) throw new GuardError(401, "unauthorized", "Missing or invalid credentials");
+            assertRole(auth, requiredRoleFor(action, req.method ?? "GET"));
+        }
+        if (rateLimiter && action !== "stream") {
+            const subject = auth ? auth.actor : (req.socket.remoteAddress ?? "unknown");
+            rateLimiter.consume(`${doc}:${subject}`);
+        }
         if (action === "reset-state" || action === "reset-test-release") {
             if (resetGateDoc !== doc) return send(res, 404, "{}");
             const job = resetJobs.get(doc);
@@ -803,7 +872,7 @@ const server = createServer(async (req, res) => {
             if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) {
                 return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
             }
-            const payload = JSON.parse(await readBody(req)) as {generation?: unknown; change?: Change};
+            const payload = parseJson<{generation?: unknown; change?: Change}>(await readBody(req));
             const {generation, change} = payload;
             if (typeof generation !== "string" || !change || typeof change.actor !== "string" ||
                 !Number.isSafeInteger(change.seq) || change.seq < 1 || !Array.isArray(change.ops)) {
@@ -817,7 +886,7 @@ const server = createServer(async (req, res) => {
             if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) {
                 return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
             }
-            const payload = JSON.parse(await readBody(req)) as {generation?: unknown; base?: {epoch: string; serverSeq: number; schemaVersion: string | null}; change?: Change};
+            const payload = parseJson<{generation?: unknown; base?: {epoch: string; serverSeq: number; schemaVersion: string | null}; change?: Change}>(await readBody(req));
             const {generation, base, change} = payload;
             if (typeof generation !== "string" || !base || typeof base.epoch !== "string" || !Number.isSafeInteger(base.serverSeq) || base.serverSeq < 0 ||
                 !(typeof base.schemaVersion === "string" || base.schemaVersion === null) || !change || typeof change.actor !== "string" ||
@@ -832,10 +901,11 @@ const server = createServer(async (req, res) => {
         if (action === "settle-conditional") {
             if (req.method !== "POST") return send(res, 405, "{}");
             if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) return send(res, 426, "{}");
-            const {generation, base, change} = JSON.parse(await readBody(req)) as {generation?: unknown; base?: {epoch: string; serverSeq: number; schemaVersion: string | null}; change?: Change};
+            const {generation, base, change} = parseJson<{generation?: unknown; base?: {epoch: string; serverSeq: number; schemaVersion: string | null}; change?: Change}>(await readBody(req));
             if (typeof generation !== "string" || !base || typeof base.epoch !== "string" || !Number.isSafeInteger(base.serverSeq) || base.serverSeq < 0 ||
                 !(typeof base.schemaVersion === "string" || base.schemaVersion === null) || !change || typeof change.actor !== "string" || !change.actor ||
                 !Number.isSafeInteger(change.seq) || change.seq < 1 || !Array.isArray(change.ops)) return send(res, 400, JSON.stringify({status: "unknown"}));
+            if (auth) assertActorBinding(auth, change.actor);
             try {
                 // Source verification is read-only. The fence append and the body
                 // acceptance share the same per-document mutation queue.
@@ -861,7 +931,7 @@ const server = createServer(async (req, res) => {
             return await serializeDoc(doc, () => {
                 if (hubs.get(doc) !== hub) return send(res, 503, JSON.stringify({code: "storage_unknown", error: "Document state changed"}));
                 if (res.destroyed) return;
-                return stream(doc, req, res, hub, url);
+                return stream(doc, req, res, hub, url, auth);
             });
         }
 
@@ -884,11 +954,12 @@ const server = createServer(async (req, res) => {
         const body = await readBody(req);
         if (action === "recovery-lease") {
             if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
-            const payload = JSON.parse(body) as {generation?: unknown; actor?: unknown; reservationId?: unknown; pin?: unknown; action?: unknown; requireExisting?: unknown};
+            const payload = parseJson<{generation?: unknown; actor?: unknown; reservationId?: unknown; pin?: unknown; action?: unknown; requireExisting?: unknown}>(body);
             if (typeof payload.generation !== "string" || typeof payload.actor !== "string" || !payload.actor || typeof payload.reservationId !== "string" || !payload.reservationId ||
                 (payload.action !== undefined && payload.action !== "release") ||
                 (payload.requireExisting !== undefined && typeof payload.requireExisting !== "boolean") ||
                 (payload.action !== "release" && payload.pin !== null && (!Number.isSafeInteger(payload.pin) || (payload.pin as number) < 1))) return send(res, 400, JSON.stringify({error: "Invalid recovery reservation"}));
+            if (auth) assertActorBinding(auth, payload.actor);
             const {result, operationGeneration} = await serializeDoc(doc, async () => {
                 if (hubs.get(doc) !== hub) throw new StorageUncertainError("Document state changed while the request was in flight");
                 const operationGeneration = hub.generation;
@@ -922,13 +993,14 @@ const server = createServer(async (req, res) => {
                 if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) {
                     return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
                 }
-                const payload = JSON.parse(body) as {generation?: unknown; reservationId?: unknown; schemaVersion?: unknown; change?: Change};
+                const payload = parseJson<{generation?: unknown; reservationId?: unknown; schemaVersion?: unknown; change?: Change}>(body);
                 const {generation, reservationId, schemaVersion: version, change} = payload;
                 if (typeof generation !== "string" || typeof reservationId !== "string" || !reservationId ||
                     !(typeof version === "string" || version === null) || !change || typeof change.actor !== "string" || !change.actor ||
                     !Number.isSafeInteger(change.seq) || change.seq < 1 || !Array.isArray(change.ops)) {
                     return send(res, 400, JSON.stringify({error: "Invalid recovery change"}));
                 }
+                if (auth) validateGuardedChange(auth, change);
                 try {
                     const result = await durableMutation(doc, hub, () => hub.submitRecovery(generation, reservationId, version, change));
                     if (result.status === "accepted") scheduleGc(doc, hub);
@@ -945,8 +1017,9 @@ const server = createServer(async (req, res) => {
                 if (hub.schemaVersion !== null && req.headers["x-doc-sync-schema"] !== hub.schemaVersion) {
                     return send(res, 409, JSON.stringify({code: "schema", error: "Document schema changed", schemaVersion: hub.schemaVersion}));
                 }
+                const change = parseJson<Change>(body);
+                if (auth) validateGuardedChange(auth, change);
                 try {
-                    const change = JSON.parse(body) as Change;
                     const envelope = await durableMutation(doc, hub, () => hub.submit(change));
 
                     scheduleGc(doc, hub);
@@ -961,13 +1034,14 @@ const server = createServer(async (req, res) => {
                 if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) {
                     return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
                 }
-                const payload = JSON.parse(body) as {base?: {epoch: string; serverSeq: number; schemaVersion: string | null}; change?: Change};
+                const payload = parseJson<{base?: {epoch: string; serverSeq: number; schemaVersion: string | null}; change?: Change}>(body);
                 const {base, change} = payload;
                 if (!base || typeof base.epoch !== "string" || !Number.isSafeInteger(base.serverSeq) || base.serverSeq < 0 ||
                     !(typeof base.schemaVersion === "string" || base.schemaVersion === null) || !change || typeof change.actor !== "string" ||
                     !Number.isSafeInteger(change.seq) || change.seq < 1 || !Array.isArray(change.ops)) {
                     return send(res, 400, JSON.stringify({error: "Invalid conditional change"}));
                 }
+                if (auth) validateGuardedChange(auth, change);
                 try {
                     // The hub validates the body base atomically and resolves an exact
                     // retry first, even if its old transport headers are now stale.
@@ -985,7 +1059,7 @@ const server = createServer(async (req, res) => {
                 if (req.headers["x-doc-sync-protocol"] !== String(PROTOCOL_VERSION)) {
                     return send(res, 426, JSON.stringify({error: "Unsupported doc-sync protocol", protocol: PROTOCOL_VERSION}));
                 }
-                const payload = JSON.parse(body) as {base?: {epoch: string; serverSeq: number; schemaVersion: string}; schema?: Schema};
+                const payload = parseJson<{base?: {epoch: string; serverSeq: number; schemaVersion: string}; schema?: Schema}>(body);
                 const {base, schema} = payload;
                 if (!base || typeof base.epoch !== "string" || !Number.isSafeInteger(base.serverSeq) || base.serverSeq < 0 || typeof base.schemaVersion !== "string" || !schema) {
                     return send(res, 400, JSON.stringify({error: "Invalid schema transition"}));
@@ -1001,19 +1075,28 @@ const server = createServer(async (req, res) => {
                     return send(res, 409, JSON.stringify({code: "schema", error: (error as Error).message}));
                 }
             }
-            case "ack":
-                hub.ack(JSON.parse(body) as Ack);
+            case "ack": {
+                const ack = parseJson<Ack>(body);
+                if (auth) validateGuardedAck(auth, ack);
+                hub.ack(ack);
                 scheduleGc(doc, hub);
 
                 return send(res, 200, "{}");
-            case "presence":
-                hub.setPresence(JSON.parse(body) as Presence);
+            }
+            case "presence": {
+                const presence = parseJson<Presence>(body);
+                if (auth) validateGuardedPresence(auth, presence);
+                hub.setPresence(presence);
 
                 return send(res, 200, "{}");
-            case "leave":
-                hub.leave((JSON.parse(body) as {actor: string}).actor);
+            }
+            case "leave": {
+                const leavePayload = parseJson<{actor: string}>(body);
+                if (auth) assertActorBinding(auth, leavePayload.actor);
+                hub.leave(leavePayload.actor);
 
                 return send(res, 200, "{}");
+            }
             case "gc": {
                 const envelope = await durableMutation(doc, hub, () => hub.gc());
 
@@ -1055,6 +1138,11 @@ const server = createServer(async (req, res) => {
         }
         });
     } catch (error) {
+        if (error instanceof GuardError) {
+            const headers: Record<string, string> = error.retryAfterSec !== undefined ? {"retry-after": String(error.retryAfterSec)} : {};
+            send(res, error.status, JSON.stringify({code: error.code, error: error.message}), "application/json; charset=utf-8", headers);
+            return;
+        }
         send(res, error instanceof StorageUncertainError ? 503 : 500, JSON.stringify({...(error instanceof StorageUncertainError ? {code: "storage_unknown"} : {}), error: (error as Error).message}));
     }
 });
