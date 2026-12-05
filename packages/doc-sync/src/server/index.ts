@@ -54,3 +54,21 @@ export type {
 } from "./postgres-storage.ts";
 export {LocalPeerHost} from "./local-peer-host.ts";
 export type {LocalPeerHostOptions} from "./local-peer-host.ts";
+export {
+    createJwtAuthenticator,
+    formatScopedDocId,
+    signRoomJwt,
+    verifyRoomJwt,
+} from "./jwt-auth.ts";
+export type {
+    RoomJwtClaims,
+    RoomJwtHeader,
+    SignRoomJwtOptions,
+    VerifyRoomJwtOptions,
+} from "./jwt-auth.ts";
+export {UsageMeter} from "./metering.ts";
+export type {
+    UsageMeterOptions,
+    UsageRollupBucket,
+    UsageSink,
+} from "./metering.ts";
