@@ -72,3 +72,29 @@ export type {
     UsageRollupBucket,
     UsageSink,
 } from "./metering.ts";
+export {MemoryThreadStore, extractMentions} from "./threads.ts";
+export type {
+    AddCommentInput,
+    AnchorRange,
+    CommentRecord,
+    CreateThreadInput,
+    ListThreadsOptions,
+    MemoryThreadStoreOptions,
+    ThreadRecord,
+    ThreadStatus,
+    ThreadStore,
+} from "./threads.ts";
+export {
+    WebhookDispatcher,
+    signWebhookPayload,
+    verifyWebhookSignature,
+} from "./webhooks.ts";
+export type {
+    WebhookDeliveryRecord,
+    WebhookDeliveryStatus,
+    WebhookDispatcherOptions,
+    WebhookEvent,
+    WebhookEventType,
+    WebhookFetchLike,
+    WebhookSubscription,
+} from "./webhooks.ts";
