@@ -73,8 +73,9 @@ export function renderDemoHtml(params: {authMode: string}): string {
       <input id="roomInput" value="demo-collab-room" placeholder="room id" />
       <button id="reloadBtn" class="ghost" type="button">Switch Room</button>
       <button id="aiStreamBtn" class="secondary" type="button">Stream AI Draft</button>
+      <button id="aiProposeBtn" class="secondary" type="button">Propose AI Track-Changes</button>
       <button id="aiReplyBtn" class="secondary" type="button">Reply to @agent-copilot</button>
-      <span id="demoLog">Ready. Try typing in either widget, toggling Bold/Italic, or posting a thread mentioning @agent-copilot.</span>
+      <span id="demoLog">Ready. Try typing in either widget, proposing AI Track-Changes, or mentioning @agent-copilot.</span>
     </div>
 
     <div class="grid">
@@ -100,9 +101,9 @@ export function renderDemoHtml(params: {authMode: string}): string {
       const room = roomInput.value.trim() || "demo-collab-room";
       const origin = location.origin;
       document.getElementById("mountA").innerHTML =
-        '<doc-sync-editor server-url="' + origin + '" room-id="' + room + '" actor="alice" theme="light" features="presence,threads"></doc-sync-editor>';
+        '<doc-sync-editor server-url="' + origin + '" room-id="' + room + '" actor="alice" theme="light" features="presence,threads,proposals"></doc-sync-editor>';
       document.getElementById("mountB").innerHTML =
-        '<doc-sync-editor server-url="' + origin + '" room-id="' + room + '" actor="bob" theme="dark" features="presence,threads"></doc-sync-editor>';
+        '<doc-sync-editor server-url="' + origin + '" room-id="' + room + '" actor="bob" theme="dark" features="presence,threads,proposals"></doc-sync-editor>';
       logEl.textContent = "Mounted Alice & Bob widgets on room " + room;
     }
 
@@ -120,6 +121,20 @@ export function renderDemoHtml(params: {authMode: string}): string {
       logEl.textContent = res.ok
         ? ("AI Copilot streamed " + (data.inserted?.length ?? 0) + " chars into " + room)
         : ("AI stream failed: " + (data.message || res.status));
+    });
+
+    document.getElementById("aiProposeBtn").addEventListener("click", async () => {
+      const room = roomInput.value.trim() || "demo-collab-room";
+      logEl.textContent = "AI Copilot acquiring lease & creating Track-Changes proposal...";
+      const res = await fetch("/v1/demo/agent-propose", {
+        method: "POST",
+        headers: {"content-type": "application/json"},
+        body: JSON.stringify({roomId: room}),
+      });
+      const data = await res.json().catch(() => ({}));
+      logEl.textContent = res.ok
+        ? ("AI Copilot proposed " + data.proposal.id + " — click 'Sync AI Proposals' in either widget to Accept/Reject!")
+        : ("AI proposal failed: " + (data.message || res.status));
     });
 
     document.getElementById("aiReplyBtn").addEventListener("click", async () => {

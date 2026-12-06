@@ -167,3 +167,58 @@ test("DocSyncWidgetController supports offline-p2p local mode without a cloud se
         localWidget.disconnect();
     }
 });
+
+test("DocSyncWidgetController reviews AI proposals and syncs accepted Track-Changes diffs across widgets", async () => {
+    const app = await createCloudServer();
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const alice = new DocSyncWidgetController({
+        serverUrl: bound.url,
+        roomId: "ai-proposal-room",
+        actor: "alice",
+        features: ["presence", "threads", "proposals"],
+    });
+    const bob = new DocSyncWidgetController({
+        serverUrl: bound.url,
+        roomId: "ai-proposal-room",
+        actor: "bob",
+        features: ["presence", "threads", "proposals"],
+    });
+
+    try {
+        alice.connect();
+        bob.connect();
+        await waitFor(() => app.handler.connectionCount === 2);
+        await new Promise(resolve => setTimeout(resolve, 40));
+
+        alice.applyTextDiff("Our old sync engine works.");
+        await waitFor(() => bob.getState().text === "Our old sync engine works.");
+
+        // AI Copilot proposes a replacement via /v1/demo/agent-propose
+        const propRes = await fetch(`${bound.url}/v1/demo/agent-propose`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+                roomId: "ai-proposal-room",
+                originalText: "old sync engine",
+                proposedText: "AI-native CRDT engine",
+                rationale: "Highlight AI-native CRDT architecture",
+            }),
+        });
+        assert.equal(propRes.status, 201);
+        const {proposal} = (await propRes.json()) as {proposal: {id: string}};
+
+        const pending = await alice.refreshProposals("pending");
+        assert.equal(pending.length, 1);
+        assert.equal(pending[0].id, proposal.id);
+
+        // Alice accepts the AI proposal -> diff applies atomically and syncs to Bob!
+        const accepted = await alice.acceptProposal(proposal.id, "Ship it!");
+        assert.equal(accepted.status, "accepted");
+        await waitFor(() => bob.getState().text === "Our AI-native CRDT engine works.");
+    } finally {
+        alice.disconnect();
+        bob.disconnect();
+        await app.close();
+    }
+});
