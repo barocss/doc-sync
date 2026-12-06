@@ -78,10 +78,25 @@ const {token} = await res.json();
 
 ---
 
-## 5. Production Deployment Checklist
+## 5. AI-Agent-Native Collaboration Endpoints
 
-- [ ] Set `DATABASE_URL` and install `pg` so rooms, anchor threads, webhook subscriptions, API keys, and audit logs persist in PostgreSQL.
+DocSync Cloud ships first-class primitives for AI Agents collaborating alongside humans:
+
+- **Real-Time Room SSE Stream**: `GET /v1/rooms/:roomId/events?token=<RoomJWT>` pushes `proposal.*`, `lease.*`, `thread.*`, and `agent.run.*` events live to `<doc-sync-editor>` and external listeners.
+- **Anchor-Bound AI Proposals (Track-Changes)**: `POST /v1/rooms/:roomId/proposals`, `POST .../accept`, `POST .../reject`, and `POST .../revert` (1-click rollback).
+- **Cooperative Section Leases**: `POST /v1/rooms/:roomId/leases` acquires a TTL soft-lock (`409 lease_conflict` on multi-agent collision without blocking humans).
+- **Autonomous Ask AI**: Set `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` (or leave unset for the local fallback) and call `POST /v1/rooms/:roomId/ask-ai` or use the inline **Ask AI** bar in `<doc-sync-editor features="presence,threads,proposals">`.
+- **AI Agent Runs & Kill-Switch**: Track token/cost telemetry via `/v1/rooms/:roomId/agent-runs` and halt active runs mid-stream via `POST /v1/rooms/:roomId/agent-runs/:runId/cancel` (or from Channel Desk `/desk`).
+- **Hosted HTTP MCP Gateway**: Point any MCP client to `POST /v1/mcp` with a Tenant API key to invoke `docsync_read_context`, `docsync_propose_edit`, `docsync_acquire_lease`, `docsync_release_lease`, `docsync_create_thread`, and `docsync_list_runs`.
+- **Enterprise AI Guardrails**: Embed `agentPolicy: { mode: "propose_only", allowedSections: ["summary"] }` in `POST /v1/rooms/:roomId/authorize` and enforce monthly USD spend caps via `QuotaEnforcer` (`402 ai_budget_exceeded`).
+
+---
+
+## 6. Production Deployment Checklist
+
+- [ ] Set `DATABASE_URL` and install `pg` so rooms, anchor threads, webhook subscriptions, API keys, audit logs, AI proposals, and AI agent runs persist in PostgreSQL.
 - [ ] Configure strong random secrets for `DOC_SYNC_JWT_SECRET` and `DOC_SYNC_SESSION_SECRET`.
 - [ ] Terminate TLS at your reverse proxy / load balancer and forward `x-forwarded-proto: https` + WebSocket `Upgrade` headers to `/ws`.
-- [ ] Configure `STRIPE_WEBHOOK_SECRET` and `STRIPE_PRICE_MAP` if enforcing automated subscription tiers.
-- [ ] Monitor `GET /healthz` for liveness/readiness probes and inspect dead-letter webhooks in `/desk`.
+- [ ] Configure `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_MAP`, and `STRIPE_PORTAL_URL` for automated billing tiers and self-serve Customer Portal.
+- [ ] Configure `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` if enabling live LLM responses on `/v1/rooms/:roomId/ask-ai`.
+- [ ] Monitor `GET /healthz` for liveness/readiness probes and inspect dead-letter webhooks and active AI runs in `/desk`.
