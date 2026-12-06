@@ -13,7 +13,7 @@ const output = join(root, 'output/binding-packages');
 mkdirSync(output, {recursive: true});
 const temp = mkdtempSync(join(tmpdir(), 'doc-sync-pack-'));
 const cache = process.env.DOC_SYNC_NPM_CACHE ?? '/tmp/doc-sync-binding-npm-cache';
-const names = ['doc-sync', 'doc-sync-prosemirror', 'doc-sync-slate', 'doc-sync-lexical', 'doc-sync-tiptap', 'doc-sync-presence-ui', 'doc-sync-presence-react', 'doc-sync-presence-vue', 'doc-sync-presence-svelte', 'doc-sync-presence-solid'];
+const names = ['doc-sync', 'doc-sync-prosemirror', 'doc-sync-slate', 'doc-sync-lexical', 'doc-sync-tiptap', 'doc-sync-presence-ui', 'doc-sync-presence-react', 'doc-sync-presence-vue', 'doc-sync-presence-svelte', 'doc-sync-presence-solid', 'doc-sync-widget'];
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const run = (cmd, args, cwd = root) => execFileSync(cmd, args, {cwd, encoding: 'utf8', env: {...process.env, NODE_PATH: '', NODE_OPTIONS: '', npm_config_cache: cache}, maxBuffer: 16 * 1024 * 1024});
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -337,6 +337,24 @@ const store=core.createPresenceStore({actor:'packed'});store.updateLocal({activi
     for (const unrelated of ['prosemirror-model','slate','lexical',...['react','vue','svelte','solid-js'].filter(peer=>!peers.includes(peer))]) assert(!existsSync(join(directory,'node_modules',unrelated)), `${name} installed unrelated ${unrelated}`);
     cases.push({name,status:'PASS',directory,types:'PASS',ssrImport:'PASS',unrelatedPeersAbsent:true});
 }
+
+const widgetConsumer = consumer('doc-sync-widget', ['doc-sync', 'doc-sync-widget']);
+script(widgetConsumer, `import assert from 'node:assert/strict';
+import * as widget from '@barocss/doc-sync-widget';
+import {createDocSyncAiClient} from '@barocss/doc-sync-widget/ai-client';
+assert.equal(typeof widget.DocSyncWidgetController, 'function');
+assert.equal(typeof widget.DocSyncCanvasController, 'function');
+assert.equal(typeof widget.DocSyncSheetController, 'function');
+assert.equal(typeof widget.renderEmbedSnippet, 'function');
+assert.equal(typeof createDocSyncAiClient, 'function');
+assert.equal(widget.evaluateSheetFormula('=10+5', () => ''), '15');
+assert.equal(widget.renderEmbedSnippet({scriptUrl:'https://cdn.example/widget.js',serverUrl:'https://sync.example',roomId:'r1'}).includes('<doc-sync-editor'), true);`);
+types(widgetConsumer, `import {DocSyncWidgetController, DocSyncCanvasController, DocSyncSheetController, createDocSyncAiClient, renderEmbedSnippet} from '@barocss/doc-sync-widget';
+import {DocSyncAiClient} from '@barocss/doc-sync-widget/ai-client';
+const ai: DocSyncAiClient = createDocSyncAiClient({serverUrl: 'https://sync.example', roomId: 'r1'});
+void [DocSyncWidgetController, DocSyncCanvasController, DocSyncSheetController, renderEmbedSnippet, ai];`);
+for (const unrelated of ['prosemirror-model','slate','lexical','react','vue','svelte','solid-js']) assert(!existsSync(join(widgetConsumer,'node_modules',unrelated)), `doc-sync-widget installed unrelated ${unrelated}`);
+cases.push({name:'doc-sync-widget',status:'PASS',directory:widgetConsumer,types:'PASS',ssrImport:'PASS',unrelatedPeersAbsent:true});
 
 const all = consumer('all-library-packages', names, {...versions([...Object.values(editorPeers).flat(),'react','@types/react','vue','svelte','solid-js']),jsdom:'26.1.0'});
 script(all, `import assert from 'node:assert/strict';

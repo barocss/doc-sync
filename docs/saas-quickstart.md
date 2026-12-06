@@ -73,7 +73,7 @@ const {token} = await res.json();
 
 - **Channel Desk Session Auth**: Sign in at `/desk` using any active Tenant API Key (`POST /v1/desk/login`). The server issues an `HttpOnly; SameSite=Lax` cookie (`Secure` automatically enabled behind HTTPS reverse proxies via `x-forwarded-proto: https`) and never persists raw keys in `localStorage`. Revoking the backing API key immediately invalidates its Desk sessions.
 - **API Key Lifecycle**: Manage keys via `/desk` or `/v1/keys` (`GET`, `POST`, `POST /v1/keys/:id/rotate`, `DELETE /v1/keys/:id`). Keys are stored strictly as SHA-256 hashes and verified in constant time.
-- **Audit Logs**: Query tenant-scoped Control Plane mutations (`api_key.*`, `webhook.*`, `room.authorized`, `desk.login/logout`, `billing.plan_updated`, `billing.payment_failed`) via `GET /v1/audit-logs?action=...&limit=50`.
+- **Audit Logs & Compliance Export**: Query tenant-scoped Control Plane and AI pipeline mutations (`agent.pipeline.completed`, `api_key.*`, `webhook.*`, `room.authorized`, `desk.login/logout`, `billing.*`) via `GET /v1/audit-logs?action=...&actor=...&format=json|csv&limit=500`, or click **Export CSV** in `/desk`.
 - **Stripe Billing Webhooks**: Point your Stripe webhook endpoint to `POST https://your-docsync-host/v1/billing/stripe/webhook` and subscribe to `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, and `invoice.payment_failed`. Include `metadata.tenantId` on Checkout Sessions / Subscriptions so `QuotaEnforcer` upgrades or downgrades the tenant immediately.
 
 ---
@@ -88,6 +88,8 @@ DocSync Cloud ships first-class primitives for AI Agents collaborating alongside
 - **Autonomous Ask AI**: Set `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` (or leave unset for the local fallback) and call `POST /v1/rooms/:roomId/ask-ai` or use the inline **Ask AI** bar in `<doc-sync-editor features="presence,threads,proposals">`.
 - **AI Agent Runs & Kill-Switch**: Track token/cost telemetry via `/v1/rooms/:roomId/agent-runs` and halt active runs mid-stream via `POST /v1/rooms/:roomId/agent-runs/:runId/cancel` (or from Channel Desk `/desk`).
 - **Hosted HTTP MCP Gateway**: Point any MCP client to `POST /v1/mcp` with a Tenant API key to invoke `docsync_read_context`, `docsync_propose_edit`, `docsync_acquire_lease`, `docsync_release_lease`, `docsync_create_thread`, and `docsync_list_runs`.
+- **Multi-Agent Pipelines (Writer → Reviewer → Refiner)**: Invoke `POST /v1/rooms/:roomId/agent-pipeline` (or `createDocSyncAiClient(...).runAgentPipeline(...)`) to chain Writer draft proposals, Reviewer anchored review threads, optional Refiner revisions, inter-stage Kill-Switch checks, and compliance audit entries.
+- **Multi-Modal Shadow DOM Widgets**: Embed `<doc-sync-editor>`, `<doc-sync-canvas>` (whiteboard on `canvas-*` rooms), or `<doc-sync-sheet>` (spreadsheet with live formulas on `sheet-*` rooms) from `@barocss/doc-sync-widget` — try all three live at `/demo`.
 - **Enterprise AI Guardrails**: Embed `agentPolicy: { mode: "propose_only", allowedSections: ["summary"] }` in `POST /v1/rooms/:roomId/authorize` and enforce monthly USD spend caps via `QuotaEnforcer` (`402 ai_budget_exceeded`).
 
 ---
