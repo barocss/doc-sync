@@ -1,0 +1,73 @@
+name: SaaS Cloud & Postgres E2E CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  saas-e2e:
+    name: Build, Widget, SaaS Tests & PostgreSQL 16 E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: docsync
+          POSTGRES_PASSWORD: docsync
+          POSTGRES_DB: docsync_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.0'
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Build and typecheck @barocss/doc-sync & @barocss/doc-sync-widget
+        run: |
+          npm run build --workspace @barocss/doc-sync
+          npm run build --workspace @barocss/doc-sync-widget
+          npm run typecheck --workspace @barocss/doc-sync
+          npm run typecheck --workspace @barocss/doc-sync-widget
+
+      - name: Run SaaS integration test suite (Cloud, Worker, Widget, Examples)
+        run: |
+          node --test \
+            apps/cloud-server/test/cloud-server.test.ts \
+            apps/cloudflare-worker/test/cloudflare-worker.test.ts \
+            packages/doc-sync/test/saas-extensions.test.ts \
+            packages/doc-sync-widget/test/widget.test.ts \
+            examples/test/token-proxy.test.ts
+
+      - name: Run live PostgreSQL 16 restart-recovery E2E test
+        env:
+          DATABASE_URL: postgres://docsync:docsync@127.0.0.1:5432/docsync_e2e
+        run: |
+          npm install --no-save pg
+          node --test apps/cloud-server/test/postgres-e2e.test.ts
+
+      - name: Verify READMEs and documentation site
+        run: |
+          npm run check:readmes
+          npm run docs:build
+          npm run docs:check
