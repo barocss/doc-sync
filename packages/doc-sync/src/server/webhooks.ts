@@ -5,7 +5,11 @@ export type WebhookEventType =
     | "room.checkpointed"
     | "thread.created"
     | "comment.created"
-    | "thread.resolved";
+    | "thread.resolved"
+    | "proposal.created"
+    | "proposal.accepted"
+    | "proposal.rejected"
+    | "agent.run.completed";
 
 export interface WebhookEvent {
     id: string;
