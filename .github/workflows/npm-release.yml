@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       packages:
-        description: Comma-separated package dirs (or "all" for all 10 packages in topological order)
+        description: Comma-separated package dirs (or "all" for all 11 packages in topological order)
         required: false
         type: string
         default: all
@@ -88,6 +88,7 @@ jobs:
             doc-sync-slate
             doc-sync-lexical
             doc-sync-presence-ui
+            doc-sync-widget
             doc-sync-tiptap
             doc-sync-presence-react
             doc-sync-presence-vue
