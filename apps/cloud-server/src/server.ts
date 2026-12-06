@@ -8,12 +8,16 @@ import {
     DESK_SESSION_COOKIE,
     DurableHubStore,
     GuardError,
+    LeaseConflictError,
+    LeaseManager,
     MemoryApiKeyStore,
     MemoryAuditLogStore,
+    MemoryProposalStore,
     MemoryStorageAdapter,
     MemoryThreadStore,
     PostgresApiKeyStore,
     PostgresAuditLogStore,
+    PostgresProposalStore,
     PostgresStorageAdapter,
     PostgresThreadStore,
     PostgresWebhookOutbox,
@@ -41,6 +45,9 @@ import type {
     Authenticator,
     DocumentRole,
     PlanTier,
+    ProposalOperation,
+    ProposalStatus,
+    ProposalStore,
     SqlExecutor,
     StaticTokenGrant,
     StorageAdapter,
@@ -94,6 +101,10 @@ export interface CloudServerOptions {
     quota?: QuotaEnforcer;
     /** Optional ThreadStore for anchor-bound comment threads (defaults to MemoryThreadStore). */
     threads?: ThreadStore;
+    /** Optional ProposalStore for AI Agent track-changes proposals (defaults to PostgresProposalStore when databaseUrl is set, else MemoryProposalStore). */
+    proposals?: ProposalStore;
+    /** Optional LeaseManager for cooperative AI section soft-locks. */
+    leases?: LeaseManager;
     /** Optional WebhookDispatcher for room/thread events (defaults to an in-memory WebhookDispatcher). */
     webhooks?: WebhookDispatcher;
     /** Optional initial webhook subscriptions when `webhooks` is not provided. */
@@ -122,6 +133,8 @@ export interface CloudServerHandle {
     readonly quota?: QuotaEnforcer;
     readonly billing?: StripeBillingHandler;
     readonly threads: ThreadStore;
+    readonly proposals: ProposalStore;
+    readonly leases: LeaseManager;
     readonly webhooks: WebhookDispatcher;
     readonly apiKeyStore: ApiKeyStore;
     readonly auditLog: AuditLogStore;
@@ -140,6 +153,10 @@ const VALID_WEBHOOK_EVENTS = new Set<WebhookEventType>([
     "thread.created",
     "comment.created",
     "thread.resolved",
+    "proposal.created",
+    "proposal.accepted",
+    "proposal.rejected",
+    "agent.run.completed",
 ]);
 
 const MIME_TYPES: Record<string, string> = {
@@ -306,6 +323,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     let auditLog: AuditLogStore = options.auditLog ?? new MemoryAuditLogStore();
     const meter = options.meter ?? new UsageMeter();
     let threads: ThreadStore = options.threads ?? new MemoryThreadStore();
+    let proposals: ProposalStore = options.proposals ?? new MemoryProposalStore();
+    const leases = options.leases ?? new LeaseManager();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
     let webhookOutbox: PostgresWebhookOutbox | undefined;
     let storage: StorageAdapter;
@@ -326,6 +345,11 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             const pgThreads = new PostgresThreadStore({sql: pg.sql});
             await pgThreads.ensureSchema();
             threads = pgThreads;
+        }
+        if (!options.proposals) {
+            const pgProposals = new PostgresProposalStore({sql: pg.sql});
+            await pgProposals.ensureSchema();
+            proposals = pgProposals;
         }
         if (!options.apiKeyStore) {
             const pgKeys = new PostgresApiKeyStore({sql: pg.sql});
@@ -396,6 +420,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             billing,
             stripePortalUrl: options.stripePortalUrl,
             threads,
+            proposals,
+            leases,
             webhooks,
             webhookOutbox,
             authenticator,
@@ -432,6 +458,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         quota,
         billing,
         threads,
+        proposals,
+        leases,
         webhooks,
         apiKeyStore,
         auditLog,
@@ -470,6 +498,8 @@ interface HttpContext {
     billing?: StripeBillingHandler;
     stripePortalUrl?: string;
     threads: ThreadStore;
+    proposals: ProposalStore;
+    leases: LeaseManager;
     webhooks: WebhookDispatcher;
     webhookOutbox?: PostgresWebhookOutbox;
     authenticator?: Authenticator;
@@ -701,6 +731,189 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             }
         } catch (error) {
             if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+            return;
+        }
+    }
+
+    const proposalsListMatch = /^\/v1\/rooms\/([^/]+)\/proposals$/.exec(url.pathname);
+    const proposalDecisionMatch = /^\/v1\/rooms\/([^/]+)\/proposals\/([^/]+)\/(accept|reject)$/.exec(url.pathname);
+    if (proposalsListMatch || proposalDecisionMatch) {
+        const roomId = decodeURIComponent((proposalsListMatch ?? proposalDecisionMatch)![1]);
+        try {
+            const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+            const emitProposalWebhook = (type: WebhookEventType, data: Record<string, unknown>) => {
+                ctx.webhooks.enqueue({
+                    id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                    type,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    roomId,
+                    occurredAt: Date.now(),
+                    data,
+                });
+                void ctx.webhooks.deliverDue().catch(() => undefined);
+            };
+
+            if (proposalsListMatch && req.method === "GET") {
+                const statusParam = url.searchParams.get("status");
+                const status = statusParam === "pending" || statusParam === "accepted" || statusParam === "rejected" || statusParam === "superseded"
+                    ? (statusParam as ProposalStatus)
+                    : undefined;
+                const agentId = url.searchParams.get("agentId") ?? undefined;
+                const list = await ctx.proposals.listProposals(resolved.scopedRoomId, {status, agentId});
+                sendJson(res, 200, {proposals: list});
+                return;
+            }
+
+            if (proposalsListMatch && req.method === "POST") {
+                const raw = await readJsonBody(req, 64 * 1024);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Proposal payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                const agentId = resolved.actor ?? (typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "ai-agent");
+                if (typeof body.proposedText !== "string") {
+                    throw new HttpError(400, "invalid_proposed_text", "proposedText must be a string");
+                }
+                const op = body.operation === "insert" || body.operation === "replace" || body.operation === "delete"
+                    ? (body.operation as ProposalOperation)
+                    : undefined;
+                const range = body.range && typeof body.range === "object" && !Array.isArray(body.range)
+                    ? {
+                        from: Number((body.range as Record<string, unknown>).from ?? 0),
+                        to: Number((body.range as Record<string, unknown>).to ?? 0),
+                    }
+                    : null;
+                const proposal = await ctx.proposals.createProposal({
+                    roomId: resolved.scopedRoomId,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    agentId,
+                    model: typeof body.model === "string" ? body.model : null,
+                    runId: typeof body.runId === "string" ? body.runId : null,
+                    operation: op,
+                    anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
+                    range,
+                    originalText: typeof body.originalText === "string" ? body.originalText : "",
+                    proposedText: body.proposedText,
+                    rationale: typeof body.rationale === "string" ? body.rationale : "",
+                    confidence: typeof body.confidence === "number" ? body.confidence : null,
+                });
+                emitProposalWebhook("proposal.created", {
+                    proposalId: proposal.id,
+                    agentId: proposal.agentId,
+                    model: proposal.model,
+                    operation: proposal.operation,
+                    rationale: proposal.rationale,
+                });
+                await ctx.auditLog.record({
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    actor: agentId,
+                    action: "proposal.created",
+                    targetId: proposal.id,
+                    metadata: {roomId, operation: proposal.operation, model: proposal.model},
+                });
+                sendJson(res, 201, {proposal});
+                return;
+            }
+
+            if (proposalDecisionMatch && req.method === "POST") {
+                const proposalId = decodeURIComponent(proposalDecisionMatch[2]);
+                const action = proposalDecisionMatch[3] === "accept" ? "accepted" : "rejected";
+                const raw = await readJsonBody(req);
+                const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+                const reviewer = resolved.actor ?? (typeof body.reviewer === "string" && body.reviewer.trim() ? body.reviewer.trim() : "reviewer");
+                const note = typeof body.note === "string" ? body.note : null;
+                const proposal = await ctx.proposals.reviewProposal(resolved.scopedRoomId, proposalId, action, {reviewer, note});
+                emitProposalWebhook(action === "accepted" ? "proposal.accepted" : "proposal.rejected", {
+                    proposalId: proposal.id,
+                    agentId: proposal.agentId,
+                    reviewer,
+                    note,
+                });
+                await ctx.auditLog.record({
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    actor: reviewer,
+                    action: action === "accepted" ? "proposal.accepted" : "proposal.rejected",
+                    targetId: proposal.id,
+                    metadata: {roomId, agentId: proposal.agentId, note},
+                });
+                sendJson(res, 200, {proposal});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                const msg = error instanceof Error ? error.message : String(error);
+                const status = msg.includes("not found") ? 404 : msg.includes("already ") ? 409 : 400;
+                sendJson(res, status, {error: status === 404 ? "proposal_not_found" : status === 409 ? "proposal_conflict" : "bad_request", message: msg});
+            }
+            return;
+        }
+    }
+
+    const leasesListMatch = /^\/v1\/rooms\/([^/]+)\/leases$/.exec(url.pathname);
+    const leaseIdMatch = /^\/v1\/rooms\/([^/]+)\/leases\/([^/]+)$/.exec(url.pathname);
+    if (leasesListMatch || leaseIdMatch) {
+        const roomId = decodeURIComponent((leasesListMatch ?? leaseIdMatch)![1]);
+        try {
+            const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+
+            if (leasesListMatch && req.method === "GET") {
+                const list = ctx.leases.list({roomId: resolved.scopedRoomId});
+                sendJson(res, 200, {leases: list});
+                return;
+            }
+
+            if (leasesListMatch && req.method === "POST") {
+                const raw = await readJsonBody(req);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Lease payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                const sectionId = typeof body.sectionId === "string" ? body.sectionId.trim() : "";
+                if (!sectionId) {
+                    throw new HttpError(400, "invalid_section_id", "sectionId must be a non-empty string");
+                }
+                const holder = resolved.actor ?? (typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : "ai-agent");
+                const lease = ctx.leases.acquire({
+                    roomId: resolved.scopedRoomId,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    sectionId,
+                    holder,
+                    intent: typeof body.intent === "string" ? body.intent : "editing",
+                    anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
+                    ttlSec: body.ttlSec === undefined ? 30 : Number(body.ttlSec),
+                });
+                sendJson(res, 201, {lease});
+                return;
+            }
+
+            if (leaseIdMatch && req.method === "DELETE") {
+                const leaseId = decodeURIComponent(leaseIdMatch[2]);
+                const released = ctx.leases.release(resolved.scopedRoomId, leaseId, resolved.actor ?? undefined);
+                if (!released) {
+                    throw new HttpError(404, "lease_not_found", `Active lease "${leaseId}" not found or owned by another holder`);
+                }
+                sendJson(res, 200, {released: true, leaseId});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof LeaseConflictError) {
+                sendJson(res, 409, {error: error.code, message: error.message, existingLease: error.existingLease});
+            } else if (error instanceof HttpError) {
                 sendJson(res, error.status, {error: error.code, message: error.message});
             } else if (error instanceof GuardError) {
                 sendJson(res, error.status, {error: error.code, message: error.message});

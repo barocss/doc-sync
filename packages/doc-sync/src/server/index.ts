@@ -169,3 +169,25 @@ export type {
     StripeBillingWebhookResult,
     StripeEventPayload,
 } from "./billing.ts";
+export {
+    MemoryProposalStore,
+    PostgresProposalStore,
+} from "./agent-proposals.ts";
+export type {
+    CreateProposalInput,
+    ListProposalsOptions,
+    PostgresProposalStoreOptions,
+    ProposalOperation,
+    ProposalRecord,
+    ProposalStatus,
+    ProposalStore,
+    ReviewProposalInput,
+} from "./agent-proposals.ts";
+export {
+    LeaseConflictError,
+    LeaseManager,
+} from "./agent-leases.ts";
+export type {
+    AcquireLeaseInput,
+    SectionLease,
+} from "./agent-leases.ts";
