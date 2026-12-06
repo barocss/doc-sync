@@ -16,7 +16,7 @@ export function DocSyncEditor({
     serverUrl = import.meta.env.VITE_DOC_SYNC_SERVER_URL ?? "http://localhost:8080",
     authEndpoint = "/api/docsync-token",
     theme = "auto",
-    features = "presence,threads",
+    features = "presence,threads,proposals",
 }: DocSyncEditorProps) {
     useEffect(() => {
         registerDocSyncWidget();
