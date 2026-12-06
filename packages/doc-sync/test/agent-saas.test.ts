@@ -5,7 +5,9 @@ import {
     LeaseManager,
     MemoryProposalStore,
     PostgresProposalStore,
+    PostgresRoomEventBridge,
     QuotaEnforcer,
+    RoomEventBus,
     WebhookDispatcher,
     createAgentParticipant,
     createAnthropicProvider,
@@ -14,7 +16,7 @@ import {
     createLlmProviderFromEnv,
     createOpenAiProvider,
 } from "../src/server/index.ts";
-import type {SqlExecutor} from "../src/server/index.ts";
+import type {PgNotifyClient, SqlExecutor} from "../src/server/index.ts";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
 
 test("MemoryProposalStore manages AI track-changes proposals and prevents double-review", async () => {
@@ -697,4 +699,37 @@ test("AI guardrails enforce propose_only JWT policy, allowedSections, per-tenant
     } finally {
         await app.close();
     }
+});
+
+test("PostgresRoomEventBridge fans out events across sibling pods and deduplicates self-echoes", async () => {
+    const listeners: Array<(msg: {channel: string; payload?: string}) => void> = [];
+    const makeNotifyClient = (): PgNotifyClient => ({
+        async query() { return {}; },
+        on(_event, listener) { listeners.push(listener); },
+    });
+    const notifyQuery = async (_text: string, params?: unknown[]) => {
+        const channel = String(params?.[0] ?? "");
+        const payload = String(params?.[1] ?? "");
+        for (const fn of listeners) fn({channel, payload});
+    };
+
+    const podA = new RoomEventBus({instanceId: "pod-a"});
+    const podB = new RoomEventBus({instanceId: "pod-b"});
+    await podA.attachBridge(new PostgresRoomEventBridge({listenClient: makeNotifyClient(), notifyQuery}));
+    await podB.attachBridge(new PostgresRoomEventBridge({listenClient: makeNotifyClient(), notifyQuery}));
+
+    const seenA: string[] = [];
+    const seenB: string[] = [];
+    podA.subscribe("room-scale", ev => seenA.push(ev.id));
+    podB.subscribe("room-scale", ev => seenB.push(ev.id));
+
+    const published = podA.publish("room-scale", "proposal.created", {proposedText: "Cross-pod sync!"});
+    await new Promise(resolve => setTimeout(resolve, 15));
+
+    // Pod A sees its own event exactly once (no self-echo); Pod B receives it via LISTEN/NOTIFY!
+    assert.deepEqual(seenA, [published.id]);
+    assert.deepEqual(seenB, [published.id]);
+
+    await podA.close();
+    await podB.close();
 });

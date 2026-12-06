@@ -208,8 +208,15 @@ export type {
     UpdateAgentRunInput,
 } from "./agent-runs.ts";
 export type {AgentPresenceStatus, AgentStructuredContext} from "./agent-participant.ts";
-export {RoomEventBus} from "./room-events.ts";
-export type {RoomEvent, RoomEventListener, RoomEventType} from "./room-events.ts";
+export {PostgresRoomEventBridge, RoomEventBus} from "./room-events.ts";
+export type {
+    PgNotifyClient,
+    RoomEvent,
+    RoomEventBridge,
+    RoomEventBusOptions,
+    RoomEventListener,
+    RoomEventType,
+} from "./room-events.ts";
 export {
     createAnthropicProvider,
     createGeminiProvider,

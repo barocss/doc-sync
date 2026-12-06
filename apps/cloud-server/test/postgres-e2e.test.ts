@@ -293,7 +293,7 @@ test(
             assert.equal(actions.has("api_key.created"), true);
             assert.equal(actions.has("api_key.revoked"), true);
 
-            // 7. Logout clears cookie cleanly
+            // 8. Logout clears cookie cleanly
             const logoutRes = await fetch(`${bound2.url}/v1/desk/logout`, {
                 method: "POST",
                 headers: {cookie: sessionCookie},
@@ -302,6 +302,74 @@ test(
             assert.equal((logoutRes.headers.get("set-cookie") ?? "").includes("Max-Age=0"), true);
         } finally {
             await app2.close();
+        }
+    },
+);
+
+test(
+    "PostgreSQL 16 Multi-Pod E2E: LISTEN/NOTIFY fans out live SSE room events from Pod A to Pod B",
+    {skip: !DATABASE_URL ? "DATABASE_URL is not set; skipping live PostgreSQL 16 Multi-Pod E2E test" : false},
+    async () => {
+        const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const roomId = `pg-multipod-${suffix}`;
+        const seedKey = `sk_live_mp_${suffix}`;
+        const jwtSecret = `pg-mp-secret-${suffix}`;
+
+        const podA = await createCloudServer({
+            databaseUrl: DATABASE_URL,
+            jwtSecret,
+            apiKeys: [{key: seedKey, tenantId: `mp_${suffix}`, projectId: "prod"}],
+        });
+        const podB = await createCloudServer({
+            databaseUrl: DATABASE_URL,
+            jwtSecret,
+        });
+        const boundA = await podA.listen(0, "127.0.0.1");
+        const boundB = await podB.listen(0, "127.0.0.1");
+        const ac = new AbortController();
+
+        try {
+            const authRes = await fetch(`${boundA.url}/v1/rooms/${encodeURIComponent(roomId)}/authorize`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: `Bearer ${seedKey}`},
+                body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+            });
+            assert.equal(authRes.status, 200);
+            const {token} = (await authRes.json()) as {token: string};
+
+            // Client connects SSE stream to Pod B
+            const sseRes = await fetch(`${boundB.url}/v1/rooms/${encodeURIComponent(roomId)}/events?token=${encodeURIComponent(token)}`, {
+                signal: ac.signal,
+            });
+            assert.equal(sseRes.status, 200);
+            const reader = sseRes.body!.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            const readUntil = async (needle: string): Promise<void> => {
+                const deadline = Date.now() + 3000;
+                while (!buf.includes(needle)) {
+                    if (Date.now() > deadline) throw new Error(`Timed out waiting for cross-pod SSE "${needle}". Got:\n${buf}`);
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    buf += decoder.decode(value, {stream: true});
+                }
+            };
+            await readUntil("event: connected");
+
+            // AI agent creates a proposal on Pod A -> Pod B's SSE subscriber receives it via PostgreSQL LISTEN/NOTIFY!
+            const propRes = await fetch(`${boundA.url}/v1/rooms/${encodeURIComponent(roomId)}/proposals`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: `Bearer ${token}`},
+                body: JSON.stringify({proposedText: "Multi-pod Postgres LISTEN/NOTIFY works!", rationale: "Cross-pod fanout"}),
+            });
+            assert.equal(propRes.status, 201);
+
+            await readUntil("event: proposal.created");
+            assert.equal(buf.includes("Multi-pod Postgres LISTEN/NOTIFY works!"), true);
+        } finally {
+            ac.abort();
+            await podA.close();
+            await podB.close();
         }
     },
 );
