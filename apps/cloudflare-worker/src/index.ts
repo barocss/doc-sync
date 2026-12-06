@@ -9,6 +9,7 @@ import {
     MemoryThreadStore,
     MemoryVersionStore,
     QuotaEnforcer,
+    RoomEventBus,
     TokenBucketRateLimiter,
     UsageMeter,
     WsRoomHandler,
@@ -107,6 +108,7 @@ export class DocSyncRoomDurableObject {
     readonly leases: LeaseManager;
     readonly agentRuns: AgentRunStore;
     readonly versions: VersionStore;
+    readonly roomEvents: RoomEventBus;
     readonly handler: WsRoomHandler;
     private readonly authenticator?: Authenticator;
 
@@ -121,6 +123,7 @@ export class DocSyncRoomDurableObject {
         this.leases = new LeaseManager();
         this.agentRuns = new MemoryAgentRunStore();
         this.versions = new MemoryVersionStore();
+        this.roomEvents = new RoomEventBus();
 
         const plans = parseJson<Record<string, PlanTier | Partial<PlanQuota>>>(env.DOC_SYNC_PLANS, "DOC_SYNC_PLANS");
         this.quota = plans ? new QuotaEnforcer({plans, meter: this.meter}) : undefined;
@@ -170,6 +173,14 @@ export class DocSyncRoomDurableObject {
         const threadPatchMatch = /^\/v1\/rooms\/([^/]+)\/threads\/([^/]+)$/.exec(url.pathname);
         if (threadsListMatch || threadCommentMatch || threadPatchMatch) {
             return this.handleThreadsHttp(request, url, threadsListMatch, threadCommentMatch, threadPatchMatch);
+        }
+
+        if (/^\/v1\/rooms\/([^/]+)\/events$/.test(url.pathname) && request.method === "GET") {
+            return this.handleRoomEventsSse(request, url);
+        }
+
+        if (url.pathname === "/v1/mcp" && request.method === "POST") {
+            return this.handleEdgeMcpCall(request);
         }
 
         if (/^\/v1\/rooms\/([^/]+)\/(?:proposals|leases|agent-runs|versions)(?:\/.*)?$/.test(url.pathname)) {
@@ -334,6 +345,7 @@ export class DocSyncRoomDurableObject {
                     rationale: typeof body.rationale === "string" ? body.rationale : "",
                     confidence: typeof body.confidence === "number" ? body.confidence : null,
                 });
+                this.roomEvents.publish(scopedRoomId, "proposal.created", {proposal});
                 return jsonResponse(201, {proposal});
             }
             if (propDecision && request.method === "POST") {
@@ -372,6 +384,7 @@ export class DocSyncRoomDurableObject {
                     intent: typeof body.intent === "string" ? body.intent : "editing",
                     ttlSec: body.ttlSec === undefined ? 30 : Number(body.ttlSec),
                 });
+                this.roomEvents.publish(scopedRoomId, "lease.acquired", {lease});
                 return jsonResponse(201, {lease});
             }
             if (leaseIdMatch && request.method === "DELETE") {
@@ -458,15 +471,144 @@ export class DocSyncRoomDurableObject {
             return jsonResponse(400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
         }
     }
+
+    private async handleRoomEventsSse(request: Request, url: URL): Promise<Response> {
+        const match = /^\/v1\/rooms\/([^/]+)\/events$/.exec(url.pathname);
+        if (!match) return jsonResponse(404, {error: "not_found"});
+        const roomId = decodeURIComponent(match[1]);
+        let scopedRoomId = roomId;
+        if (this.authenticator) {
+            const queryToken = url.searchParams.get("token")?.trim();
+            const authHeader = request.headers.get("authorization") ?? (queryToken ? `Bearer ${queryToken}` : undefined);
+            const auth = await this.authenticator.authenticate({authorization: authHeader, docId: roomId});
+            if (!auth) return jsonResponse(401, {error: "unauthorized", message: "Valid room token required"});
+            assertRole(auth, "read");
+            scopedRoomId = auth.scopedDocId ?? roomId;
+        }
+
+        const encoder = new TextEncoder();
+        let unsubscribe: (() => void) | null = null;
+        const stream = new ReadableStream<Uint8Array>({
+            start: controller => {
+                controller.enqueue(encoder.encode(`event: connected\ndata: ${JSON.stringify({roomId, scopedRoomId})}\n\n`));
+                unsubscribe = this.roomEvents.subscribe(scopedRoomId, event => {
+                    try {
+                        controller.enqueue(encoder.encode(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+                    } catch {
+                        unsubscribe?.();
+                    }
+                });
+                request.signal?.addEventListener("abort", () => {
+                    unsubscribe?.();
+                    try { controller.close(); } catch { /* ignore */ }
+                });
+            },
+            cancel: () => {
+                unsubscribe?.();
+            },
+        });
+        return new Response(stream, {
+            status: 200,
+            headers: {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache, no-transform",
+            },
+        });
+    }
+
+    private async handleEdgeMcpCall(request: Request): Promise<Response> {
+        const rpc = (await request.json().catch(() => null)) as {
+            id?: string | number | null;
+            params?: {name?: string; arguments?: Record<string, unknown>};
+        } | null;
+        const id = rpc?.id ?? null;
+        const toolName = rpc?.params?.name ?? "";
+        const args = rpc?.params?.arguments ?? {};
+        const roomId = typeof args.roomId === "string" ? args.roomId.trim() : "";
+        const tenantId = request.headers.get("x-docsync-tenant-id") ?? "default";
+        const projectId = request.headers.get("x-docsync-project-id") ?? "default";
+        const scopedRoomId = this.authenticator ? `${tenantId}:${projectId}:${roomId}` : roomId;
+
+        const wrap = (payload: unknown, isError = false) =>
+            jsonResponse(200, {
+                jsonrpc: "2.0",
+                id,
+                result: {content: [{type: "text", text: JSON.stringify(payload)}], ...(isError ? {isError: true} : {})},
+            });
+
+        if (toolName === "docsync_read_context") {
+            const [openThreads, pendingProposals, runs] = await Promise.all([
+                this.threads.listThreads(scopedRoomId, {status: "open"}),
+                this.proposals.listProposals(scopedRoomId, {status: "pending"}),
+                this.agentRuns.listRuns({roomId: scopedRoomId, limit: 10}),
+            ]);
+            return wrap({roomId, openThreads, pendingProposals, activeLeases: this.leases.list({roomId: scopedRoomId}), recentRuns: runs});
+        }
+        if (toolName === "docsync_propose_edit") {
+            const proposal = await this.proposals.createProposal({
+                roomId: scopedRoomId,
+                tenantId,
+                projectId,
+                agentId: typeof args.agentId === "string" ? args.agentId : "mcp-edge-agent",
+                model: typeof args.model === "string" ? args.model : "mcp-client",
+                originalText: typeof args.originalText === "string" ? args.originalText : "",
+                proposedText: typeof args.proposedText === "string" ? args.proposedText : "",
+                rationale: typeof args.rationale === "string" ? args.rationale : "",
+            });
+            this.roomEvents.publish(scopedRoomId, "proposal.created", {proposal});
+            return wrap({proposal});
+        }
+        if (toolName === "docsync_acquire_lease") {
+            try {
+                const lease = this.leases.acquire({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    sectionId: String(args.sectionId ?? ""),
+                    holder: typeof args.holder === "string" ? args.holder : "mcp-edge-agent",
+                    intent: typeof args.intent === "string" ? args.intent : "mcp-editing",
+                    ttlSec: args.ttlSec === undefined ? 30 : Number(args.ttlSec),
+                });
+                this.roomEvents.publish(scopedRoomId, "lease.acquired", {lease});
+                return wrap({lease});
+            } catch (err) {
+                if (err instanceof LeaseConflictError) {
+                    return wrap({error: err.code, message: err.message, existingLease: err.existingLease}, true);
+                }
+                throw err;
+            }
+        }
+        if (toolName === "docsync_release_lease") {
+            const leaseId = String(args.leaseId ?? "");
+            const released = this.leases.release(scopedRoomId, leaseId, typeof args.holder === "string" ? args.holder : undefined);
+            if (released) this.roomEvents.publish(scopedRoomId, "lease.released", {leaseId});
+            return wrap({released, leaseId});
+        }
+        if (toolName === "docsync_create_thread") {
+            const thread = await this.threads.createThread({
+                roomId: scopedRoomId,
+                actor: typeof args.actor === "string" ? args.actor : "mcp-edge-agent",
+                body: typeof args.body === "string" ? args.body : "",
+                anchor: null,
+            });
+            this.roomEvents.publish(scopedRoomId, "thread.created", {thread});
+            return wrap({thread});
+        }
+        if (toolName === "docsync_list_runs") {
+            const runs = await this.agentRuns.listRuns({roomId: scopedRoomId, limit: 20});
+            return wrap({runs, summary: summarizeAgentRuns(runs)});
+        }
+        return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32601, message: `Unknown MCP tool "${toolName}"`}});
+    }
 }
 
-/** Extract room ID from `/ws?room=<id>`, `/rooms/<id>/ws`, `/rooms/<id>/healthz`, or `/v1/rooms/<id>/(threads|proposals|leases|agent-runs|versions)*`. */
+/** Extract room ID from `/ws?room=<id>`, `/rooms/<id>/ws`, `/rooms/<id>/healthz`, or `/v1/rooms/<id>/(threads|proposals|leases|agent-runs|versions|events)*`. */
 export function resolveRoomIdFromUrl(url: URL): string | null {
     const queryRoom = url.searchParams.get("room")?.trim();
     if (queryRoom) return queryRoom;
     const roomMatch = /^\/rooms\/([^/]+)\/(?:ws|healthz)$/.exec(url.pathname);
     if (roomMatch) return decodeURIComponent(roomMatch[1]);
-    const apiMatch = /^\/v1\/rooms\/([^/]+)\/(?:threads|proposals|leases|agent-runs|versions)(?:\/.*)?$/.exec(url.pathname);
+    const apiMatch = /^\/v1\/rooms\/([^/]+)\/(?:threads|proposals|leases|agent-runs|versions|events)(?:\/.*)?$/.exec(url.pathname);
     return apiMatch ? decodeURIComponent(apiMatch[1]) : null;
 }
 
@@ -476,6 +618,58 @@ export default {
 
         if (request.method === "GET" && url.pathname === "/healthz") {
             return jsonResponse(200, {status: "ok", runtime: "cloudflare-workers"});
+        }
+
+        if (request.method === "POST" && url.pathname === "/v1/mcp") {
+            const apiKeys = parseJson<EdgeTenantApiKey[]>(env.DOC_SYNC_API_KEYS, "DOC_SYNC_API_KEYS") ?? [];
+            const apiKey = apiKeys.length > 0 ? matchApiKey(request.headers.get("authorization"), apiKeys) : null;
+            if (apiKeys.length > 0 && !apiKey) {
+                return jsonResponse(401, {error: "unauthorized", message: "Valid tenant API key required for /v1/mcp"});
+            }
+            const rawBody = await request.text();
+            const rpc = parseJson<{id?: string | number | null; method?: string; params?: {name?: string; arguments?: Record<string, unknown>}}>(rawBody, "MCP body");
+            const id = rpc?.id ?? null;
+            if (rpc?.method === "initialize") {
+                return jsonResponse(200, {
+                    jsonrpc: "2.0",
+                    id,
+                    result: {protocolVersion: "2024-11-05", serverInfo: {name: "doc-sync-edge-mcp", version: "0.1.0"}, capabilities: {tools: {}}},
+                });
+            }
+            if (rpc?.method === "tools/list") {
+                return jsonResponse(200, {
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                        tools: [
+                            {name: "docsync_read_context", description: "Read room threads, proposals, leases, and runs."},
+                            {name: "docsync_propose_edit", description: "Submit an AI Track-Changes proposal."},
+                            {name: "docsync_acquire_lease", description: "Acquire a cooperative section lease."},
+                            {name: "docsync_release_lease", description: "Release a cooperative section lease."},
+                            {name: "docsync_create_thread", description: "Create an anchor-bound review thread."},
+                            {name: "docsync_list_runs", description: "List AI agent runs and cost summary."},
+                        ],
+                    },
+                });
+            }
+            if (rpc?.method === "tools/call") {
+                const roomId = typeof rpc.params?.arguments?.roomId === "string" ? rpc.params.arguments.roomId.trim() : "";
+                if (!roomId) {
+                    return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32602, message: "roomId is required"}});
+                }
+                const doId = env.DOC_SYNC_ROOMS.idFromName(roomId);
+                const stub = env.DOC_SYNC_ROOMS.get(doId);
+                return stub.fetch(new Request(request.url, {
+                    method: "POST",
+                    headers: {
+                        "content-type": "application/json",
+                        "x-docsync-tenant-id": apiKey?.tenantId ?? "default",
+                        "x-docsync-project-id": apiKey?.projectId ?? "default",
+                    },
+                    body: rawBody,
+                }));
+            }
+            return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32601, message: `Unsupported MCP method "${String(rpc?.method)}"`}});
         }
 
         const authMatch = /^\/v1\/rooms\/([^/]+)\/authorize$/.exec(url.pathname);
