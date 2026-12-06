@@ -43,6 +43,7 @@ import {
     verifyDeskSessionToken,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
+    AgentPolicy,
     AgentRunStatus,
     AgentRunStore,
     AnchorRange,
@@ -243,7 +244,7 @@ async function authenticateRoomHttp(
     req: IncomingMessage,
     roomId: string,
     authenticator: Authenticator | undefined,
-): Promise<{actor: string | null; scopedRoomId: string; tenantId: string; projectId: string}> {
+): Promise<{actor: string | null; scopedRoomId: string; tenantId: string; projectId: string; agentPolicy?: AgentPolicy}> {
     if (!authenticator) {
         return {actor: null, scopedRoomId: roomId, tenantId: "default", projectId: "default"};
     }
@@ -260,6 +261,7 @@ async function authenticateRoomHttp(
         scopedRoomId: auth.scopedDocId ?? roomId,
         tenantId: auth.tenantId ?? "default",
         projectId: auth.projectId ?? "default",
+        agentPolicy: auth.agentPolicy,
     };
 }
 
@@ -617,6 +619,9 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 throw new HttpError(400, "invalid_ttl", "ttlSec must be an integer between 60 and 3600");
             }
 
+            const agentPolicy = body.agentPolicy && typeof body.agentPolicy === "object" && !Array.isArray(body.agentPolicy)
+                ? (body.agentPolicy as AgentPolicy)
+                : undefined;
             const signed = await signRoomJwt({
                 secret: ctx.jwtSecret,
                 issuer: ctx.jwtIssuer,
@@ -626,6 +631,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 roomId,
                 roles: rawRoles as DocumentRole[],
                 ttlSec,
+                agentPolicy,
             });
 
             await ctx.auditLog.record({
@@ -686,6 +692,10 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         const roomId = decodeURIComponent(askAiMatch[1]);
         try {
             const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+            if (ctx.quota) {
+                const priorRuns = await ctx.agentRuns.listRuns({tenantId: resolved.tenantId});
+                ctx.quota.assertAiBudgetAllowed(resolved.tenantId, summarizeAgentRuns(priorRuns).totalCostUsd);
+            }
             const raw = await readJsonBody(req, 64 * 1024);
             if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
                 throw new HttpError(400, "invalid_body", "Ask AI payload must be a JSON object");
@@ -958,7 +968,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
     }
 
     const proposalsListMatch = /^\/v1\/rooms\/([^/]+)\/proposals$/.exec(url.pathname);
-    const proposalDecisionMatch = /^\/v1\/rooms\/([^/]+)\/proposals\/([^/]+)\/(accept|reject)$/.exec(url.pathname);
+    const proposalDecisionMatch = /^\/v1\/rooms\/([^/]+)\/proposals\/([^/]+)\/(accept|reject|revert)$/.exec(url.pathname);
     if (proposalsListMatch || proposalDecisionMatch) {
         const roomId = decodeURIComponent((proposalsListMatch ?? proposalDecisionMatch)![1]);
         try {
@@ -1043,11 +1053,34 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
             if (proposalDecisionMatch && req.method === "POST") {
                 const proposalId = decodeURIComponent(proposalDecisionMatch[2]);
-                const action = proposalDecisionMatch[3] === "accept" ? "accepted" : "rejected";
+                const rawAction = proposalDecisionMatch[3];
                 const raw = await readJsonBody(req);
                 const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
                 const reviewer = resolved.actor ?? (typeof body.reviewer === "string" && body.reviewer.trim() ? body.reviewer.trim() : "reviewer");
                 const note = typeof body.note === "string" ? body.note : null;
+
+                if (rawAction === "revert") {
+                    const proposal = await ctx.proposals.revertProposal(resolved.scopedRoomId, proposalId, {reviewer, note});
+                    await ctx.auditLog.record({
+                        tenantId: resolved.tenantId,
+                        projectId: resolved.projectId,
+                        actor: reviewer,
+                        action: "proposal.reverted",
+                        targetId: proposal.id,
+                        metadata: {roomId, agentId: proposal.agentId, note},
+                    });
+                    ctx.roomEvents.publish(resolved.scopedRoomId, "proposal.reverted", {proposal});
+                    sendJson(res, 200, {
+                        proposal,
+                        revertPatch: {
+                            removeText: proposal.proposedText,
+                            restoreText: proposal.originalText,
+                        },
+                    });
+                    return;
+                }
+
+                const action = rawAction === "accept" ? "accepted" : "rejected";
                 const proposal = await ctx.proposals.reviewProposal(resolved.scopedRoomId, proposalId, action, {reviewer, note});
                 emitProposalWebhook(action === "accepted" ? "proposal.accepted" : "proposal.rejected", {
                     proposalId: proposal.id,
@@ -1107,6 +1140,13 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 const sectionId = typeof body.sectionId === "string" ? body.sectionId.trim() : "";
                 if (!sectionId) {
                     throw new HttpError(400, "invalid_section_id", "sectionId must be a non-empty string");
+                }
+                if (resolved.agentPolicy?.allowedSections && !resolved.agentPolicy.allowedSections.includes(sectionId)) {
+                    throw new HttpError(
+                        403,
+                        "section_not_allowed",
+                        `Agent policy restricts leases to sections: ${resolved.agentPolicy.allowedSections.join(", ")}`,
+                    );
                 }
                 const holder = resolved.actor ?? (typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : "ai-agent");
                 const lease = ctx.leases.acquire({
@@ -1179,6 +1219,10 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             }
 
             if (agentRunsListMatch && req.method === "POST") {
+                if (ctx.quota) {
+                    const priorRuns = await ctx.agentRuns.listRuns({tenantId: resolved.tenantId});
+                    ctx.quota.assertAiBudgetAllowed(resolved.tenantId, summarizeAgentRuns(priorRuns).totalCostUsd);
+                }
                 const raw = await readJsonBody(req);
                 const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
                 const agentId = resolved.actor ?? (typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "ai-agent");

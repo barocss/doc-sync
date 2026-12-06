@@ -31,6 +31,7 @@ export {
     validateGuardedPresence,
 } from "./guard.ts";
 export type {
+    AgentPolicy,
     AuthContext,
     AuthRequest,
     Authenticator,
