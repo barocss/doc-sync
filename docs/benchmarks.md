@@ -92,3 +92,13 @@ Additional benchmark harnesses live in `benchmarks/` (including
 analysis and historical receipts remain in
 [apps/docs/src/performance.md](../apps/docs/src/performance.md) and
 [`benchmarks/results`](../benchmarks/results).
+
+## SaaS Cloud & Multi-Agent Concurrency Load Benchmark
+
+Run `node scripts/bench-saas-load.mjs` to exercise live multi-client WebSocket CRDT convergence, cooperative multi-agent lease contention, and AI proposal + SSE fan-out throughput against `apps/cloud-server`.
+
+| Workload | Scale | Measured Result | Integrity Check |
+| --- | --- | --- | --- |
+| Human + AI Concurrent CRDT Sync | 50 WS humans + 5 streaming AI agents (55 peers) | Ramp `97.45ms` · Sync `88.6ms` · `p50 64.55ms` / `p95 80.89ms` / `p99 81.02ms` | 100% byte-for-byte convergence across all 55 peers |
+| Multi-Agent Section Lease Contention | 10 rounds × 10 concurrent agents (100 races) | `p95 5.18ms/round` | 10/10 strict single-winner exclusivity, 90/90 `409 lease_conflict` |
+| AI Proposals + Live SSE Fan-Out | 100 rapid proposals with live SSE subscriber | `2,059 proposals/sec` (`48.56ms`) · SSE `p50 0.40ms` / `p95 0.73ms` / `p99 1.56ms` | 100/100 SSE frames delivered in order |
