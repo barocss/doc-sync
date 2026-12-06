@@ -1,7 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
-import {DocSyncWidgetController, createDocSyncAiClient, renderEmbedSnippet} from "../src/index.ts";
+import {
+    DocSyncCanvasController,
+    DocSyncSheetController,
+    DocSyncWidgetController,
+    createDocSyncAiClient,
+    evaluateSheetFormula,
+    renderEmbedSnippet,
+} from "../src/index.ts";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2500): Promise<void> {
     const start = Date.now();
@@ -286,6 +293,64 @@ test("createDocSyncAiClient provides headless Ask AI, proposals, revert, leases,
 
         assert.equal(await ai.releaseLease(lease.id), true);
     } finally {
+        await app.close();
+    }
+});
+
+test("DocSyncCanvasController syncs graphic CRDT sticky notes, moves, and AI brainstorm ideas across two peers", async () => {
+    const app = await createCloudServer({});
+    const bound = await app.listen(0, "127.0.0.1");
+    const alice = new DocSyncCanvasController({serverUrl: bound.url, roomId: "canvas-arch-1", actor: "alice"});
+    const bob = new DocSyncCanvasController({serverUrl: bound.url, roomId: "canvas-arch-1", actor: "bob"});
+    try {
+        await alice.connect();
+        await bob.connect();
+        await waitFor(() => app.handler.connectionCount === 2);
+
+        const id = alice.addShape("rectangle", "Realtime Gateway", {x: 60, y: 40, color: "#fef08a"});
+        assert.notEqual(id, null);
+        await waitFor(() => bob.getState().shapes.length === 1);
+        assert.equal(bob.getState().shapes[0].name, "Realtime Gateway");
+
+        bob.moveShape(bob.getState().shapes[0].index, 240, 120);
+        await waitFor(() => alice.getState().shapes[0]?.x === 240 && alice.getState().shapes[0]?.y === 120);
+
+        const aiIds = await alice.askAi("Add multi-agent reviewer pipeline nodes");
+        assert.ok(aiIds.length >= 1);
+        await waitFor(() => bob.getState().shapes.length === 1 + aiIds.length);
+    } finally {
+        alice.disconnect();
+        bob.disconnect();
+        await app.close();
+    }
+});
+
+test("DocSyncSheetController syncs SparseSheet cells, live formulas (=SUM, =B2+C2), and AI forecast fill across peers", async () => {
+    const app = await createCloudServer({});
+    const bound = await app.listen(0, "127.0.0.1");
+    const alice = new DocSyncSheetController({serverUrl: bound.url, roomId: "sheet-q4-1", actor: "alice", rows: 7, cols: 4});
+    const bob = new DocSyncSheetController({serverUrl: bound.url, roomId: "sheet-q4-1", actor: "bob", rows: 7, cols: 4});
+    try {
+        await alice.connect();
+        await bob.connect();
+        await waitFor(() => app.handler.connectionCount === 2);
+
+        const filled = await alice.askAi("Fill Q1-Q3 SaaS revenue forecast");
+        assert.ok(filled >= 12);
+        await waitFor(() => bob.getCellDisplay(4, 3) === "76900");
+        assert.equal(bob.getCellDisplay(1, 3), "15400");
+        assert.equal(bob.getCellDisplay(4, 1), "57500");
+
+        // Bob updates Q1 MRR and Alice sees the recomputed SUM immediately
+        bob.setCell(1, 1, "20000");
+        await waitFor(() => alice.getCellDisplay(1, 3) === "23400");
+        assert.equal(alice.getCellDisplay(4, 3), "84900");
+
+        // Direct formula evaluation guardrails
+        assert.equal(evaluateSheetFormula("=10/0", () => ""), "#DIV/0!");
+    } finally {
+        alice.disconnect();
+        bob.disconnect();
         await app.close();
     }
 });
