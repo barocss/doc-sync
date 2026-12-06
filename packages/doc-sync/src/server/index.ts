@@ -225,3 +225,11 @@ export {
     createOpenAiProvider,
 } from "./llm-provider.ts";
 export type {LlmGenerateInput, LlmGenerateResult, LlmProvider} from "./llm-provider.ts";
+export {MemoryVersionStore, PostgresVersionStore} from "./versions.ts";
+export type {
+    CreateVersionInput,
+    ListVersionsOptions,
+    PostgresVersionStoreOptions,
+    VersionRecord,
+    VersionStore,
+} from "./versions.ts";

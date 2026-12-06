@@ -13,6 +13,7 @@ export type {
     WidgetTextRun,
     WidgetTheme,
     WidgetThread,
+    WidgetVersion,
 } from "./controller.ts";
 export {
     createDocSyncEditorClass,

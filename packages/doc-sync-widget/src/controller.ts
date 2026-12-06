@@ -75,6 +75,17 @@ export interface WidgetLease {
     expiresAt: number;
 }
 
+export interface WidgetVersion {
+    id: string;
+    roomId: string;
+    label: string;
+    text: string;
+    author: string;
+    isAgent: boolean;
+    proposalId: string | null;
+    createdAt: number;
+}
+
 export interface WidgetConfig {
     /** Base URL of the DocSync Cloud Server (optional when `features` includes `"offline-p2p"` or `transport` is provided). */
     serverUrl?: string;
@@ -113,6 +124,7 @@ export interface WidgetState {
     threads: WidgetThread[];
     proposals: WidgetProposal[];
     leases: WidgetLease[];
+    versions: WidgetVersion[];
     error: string | null;
 }
 
@@ -220,6 +232,7 @@ export class DocSyncWidgetController {
             threads: [],
             proposals: [],
             leases: [],
+            versions: [],
             error: null,
         };
     }
@@ -341,6 +354,7 @@ export class DocSyncWidgetController {
         if (this.serverUrl && this.features.has("proposals")) {
             void this.refreshProposals().catch(() => undefined);
             void this.refreshLeases().catch(() => undefined);
+            void this.refreshVersions().catch(() => undefined);
         }
         if (this.serverUrl && (this.features.has("threads") || this.features.has("proposals"))) {
             void this.startEventStream().catch(() => undefined);
@@ -649,6 +663,52 @@ export class DocSyncWidgetController {
         return data.proposal;
     }
 
+    /** Fetch named version snapshots for time-travel rollback. */
+    async refreshVersions(limit = 20): Promise<WidgetVersion[]> {
+        if (!this.serverUrl) return this.state.versions;
+        const headers = await this.buildAuthHeaders();
+        const res = await this.fetchImpl(
+            `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/versions?limit=${limit}`,
+            {headers},
+        );
+        if (!res.ok) throw new Error(`Failed to fetch versions (${res.status})`);
+        const data = (await res.json()) as {versions: WidgetVersion[]};
+        this.patchState({versions: data.versions});
+        return data.versions;
+    }
+
+    /** Save a named time-travel snapshot of the current CRDT document text. */
+    async createVersion(label?: string): Promise<WidgetVersion> {
+        if (!this.serverUrl) throw new Error("Versions API requires serverUrl");
+        const headers = await this.buildAuthHeaders(true);
+        const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/versions`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({label, text: this.state.text, author: this.actor}),
+        });
+        if (!res.ok) throw new Error(`Failed to save version snapshot (${res.status})`);
+        const data = (await res.json()) as {version: WidgetVersion};
+        const exists = this.state.versions.some(v => v.id === data.version.id);
+        this.patchState({versions: exists ? this.state.versions : [data.version, ...this.state.versions]});
+        return data.version;
+    }
+
+    /** Restore a saved version snapshot and atomically sync the restored text to all peers. */
+    async restoreVersion(versionId: string): Promise<WidgetVersion> {
+        if (!this.serverUrl) throw new Error("Versions API requires serverUrl");
+        const headers = await this.buildAuthHeaders(true);
+        const res = await this.fetchImpl(
+            `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/versions/${encodeURIComponent(versionId)}/restore`,
+            {method: "POST", headers, body: JSON.stringify({})},
+        );
+        if (!res.ok) throw new Error(`Failed to restore version (${res.status})`);
+        const data = (await res.json()) as {version: WidgetVersion; restoredText: string};
+        if (data.restoredText !== this.state.text) {
+            this.applyTextDiff(data.restoredText);
+        }
+        return data.version;
+    }
+
     disconnect(): void {
         this.stopEventStream();
         if (this.unsubscribeClient) {
@@ -710,6 +770,13 @@ export class DocSyncWidgetController {
                 return {...t, comments: [...t.comments, comment]};
             });
             this.patchState({threads: next});
+            return;
+        }
+        if (type === "version.created") {
+            const v = data.version as WidgetVersion | undefined;
+            if (!v?.id) return;
+            const exists = this.state.versions.some(item => item.id === v.id);
+            if (!exists) this.patchState({versions: [v, ...this.state.versions]});
         }
     }
 
@@ -729,6 +796,7 @@ export class DocSyncWidgetController {
             "thread.created",
             "comment.created",
             "thread.updated",
+            "version.created",
         ];
         for (const evType of eventTypes) {
             es.addEventListener(evType, raw => {
