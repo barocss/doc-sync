@@ -3,7 +3,7 @@ import type {Schema} from "@barocss/doc-sync";
 import {WebSocketTransport} from "@barocss/doc-sync/sync";
 import type {Presence, Transport} from "@barocss/doc-sync/sync";
 
-export type WidgetFeature = "presence" | "threads" | "offline-p2p";
+export type WidgetFeature = "presence" | "threads" | "proposals" | "offline-p2p";
 export type WidgetTheme = "light" | "dark" | "auto";
 export type WidgetStatus = "disconnected" | "connecting" | "synced" | "error";
 export type WidgetMode = "cloud" | "offline-p2p";
@@ -46,6 +46,33 @@ export interface WidgetPeer {
     actor: string;
     name: string;
     color: string;
+    isAgent?: boolean;
+}
+
+export interface WidgetProposal {
+    id: string;
+    roomId: string;
+    agentId: string;
+    model: string | null;
+    operation: "insert" | "replace" | "delete";
+    anchor: WidgetAnchorRange | null;
+    range: {from: number; to: number} | null;
+    originalText: string;
+    proposedText: string;
+    rationale: string;
+    confidence: number | null;
+    status: "pending" | "accepted" | "rejected" | "superseded";
+    createdAt: number;
+    reviewedBy: string | null;
+}
+
+export interface WidgetLease {
+    id: string;
+    roomId: string;
+    sectionId: string;
+    holder: string;
+    intent: string;
+    expiresAt: number;
 }
 
 export interface WidgetConfig {
@@ -84,6 +111,8 @@ export interface WidgetState {
     canRedo: boolean;
     peers: WidgetPeer[];
     threads: WidgetThread[];
+    proposals: WidgetProposal[];
+    leases: WidgetLease[];
     error: string | null;
 }
 
@@ -188,6 +217,8 @@ export class DocSyncWidgetController {
             canRedo: false,
             peers: [],
             threads: [],
+            proposals: [],
+            leases: [],
             error: null,
         };
     }
@@ -258,10 +289,12 @@ export class DocSyncWidgetController {
         const syncStateFromClient = () => {
             const peers: WidgetPeer[] = [];
             for (const p of client.presence() as Iterable<Presence>) {
+                const displayName = p.name || p.actor;
                 peers.push({
                     actor: p.actor,
-                    name: p.name || p.actor,
+                    name: displayName,
                     color: p.color || pickColor(p.actor),
+                    isAgent: p.actor.startsWith("agent-") || displayName.startsWith("[AI]"),
                 });
             }
             const runs = readClientRuns(client);
@@ -303,6 +336,10 @@ export class DocSyncWidgetController {
 
         if (this.serverUrl && this.features.has("threads")) {
             void this.refreshThreads().catch(() => undefined);
+        }
+        if (this.serverUrl && this.features.has("proposals")) {
+            void this.refreshProposals().catch(() => undefined);
+            void this.refreshLeases().catch(() => undefined);
         }
     }
 
@@ -481,6 +518,99 @@ export class DocSyncWidgetController {
         const updated = this.state.threads.map(t => (t.id === threadId ? data.thread : t));
         this.patchState({threads: updated});
         return data.thread;
+    }
+
+    /** Fetch AI edit proposals for this room. */
+    async refreshProposals(status?: "pending" | "accepted" | "rejected"): Promise<WidgetProposal[]> {
+        if (!this.serverUrl) return this.state.proposals;
+        const headers = await this.buildAuthHeaders();
+        const query = status ? `?status=${encodeURIComponent(status)}` : "";
+        const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/proposals${query}`, {
+            headers,
+        });
+        if (!res.ok) {
+            throw new Error(`Failed to fetch proposals (${res.status})`);
+        }
+        const data = (await res.json()) as {proposals: WidgetProposal[]};
+        this.patchState({proposals: data.proposals});
+        return data.proposals;
+    }
+
+    /** Fetch active cooperative AI section leases for this room. */
+    async refreshLeases(): Promise<WidgetLease[]> {
+        if (!this.serverUrl) return this.state.leases;
+        const headers = await this.buildAuthHeaders();
+        const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/leases`, {
+            headers,
+        });
+        if (!res.ok) {
+            throw new Error(`Failed to fetch leases (${res.status})`);
+        }
+        const data = (await res.json()) as {leases: WidgetLease[]};
+        this.patchState({leases: data.leases});
+        return data.leases;
+    }
+
+    /**
+     * Accept a pending AI proposal and atomically apply its diff to the live CRDT document.
+     */
+    async acceptProposal(proposalId: string, note?: string): Promise<WidgetProposal> {
+        if (!this.serverUrl) throw new Error("Proposals API requires serverUrl");
+        const headers = await this.buildAuthHeaders(true);
+        const res = await this.fetchImpl(
+            `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/proposals/${encodeURIComponent(proposalId)}/accept`,
+            {
+                method: "POST",
+                headers,
+                body: JSON.stringify({reviewer: this.actor, note}),
+            },
+        );
+        if (!res.ok) {
+            throw new Error(`Failed to accept proposal (${res.status})`);
+        }
+        const data = (await res.json()) as {proposal: WidgetProposal};
+        const p = data.proposal;
+
+        const current = this.state.text;
+        let nextText = current;
+        const resolved = this.resolveAnchorRange(p.anchor);
+        if (resolved && resolved.end >= resolved.start) {
+            nextText = current.slice(0, resolved.start) + p.proposedText + current.slice(resolved.end);
+        } else if (p.range && p.range.to >= p.range.from && p.range.from <= current.length) {
+            nextText = current.slice(0, p.range.from) + p.proposedText + current.slice(p.range.to);
+        } else if (p.originalText && current.includes(p.originalText)) {
+            nextText = current.replace(p.originalText, p.proposedText);
+        } else {
+            nextText = current ? `${current}\n${p.proposedText}` : p.proposedText;
+        }
+        if (nextText !== current) {
+            this.applyTextDiff(nextText);
+        }
+
+        const updated = this.state.proposals.map(item => (item.id === proposalId ? p : item));
+        this.patchState({proposals: updated});
+        return p;
+    }
+
+    /** Reject a pending AI proposal with an optional review note. */
+    async rejectProposal(proposalId: string, note?: string): Promise<WidgetProposal> {
+        if (!this.serverUrl) throw new Error("Proposals API requires serverUrl");
+        const headers = await this.buildAuthHeaders(true);
+        const res = await this.fetchImpl(
+            `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/proposals/${encodeURIComponent(proposalId)}/reject`,
+            {
+                method: "POST",
+                headers,
+                body: JSON.stringify({reviewer: this.actor, note}),
+            },
+        );
+        if (!res.ok) {
+            throw new Error(`Failed to reject proposal (${res.status})`);
+        }
+        const data = (await res.json()) as {proposal: WidgetProposal};
+        const updated = this.state.proposals.map(item => (item.id === proposalId ? data.proposal : item));
+        this.patchState({proposals: updated});
+        return data.proposal;
     }
 
     disconnect(): void {

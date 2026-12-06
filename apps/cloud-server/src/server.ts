@@ -1589,7 +1589,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         return;
     }
 
-    if (req.method === "POST" && (url.pathname === "/v1/demo/agent-stream" || url.pathname === "/v1/demo/agent-reply")) {
+    if (req.method === "POST" && (url.pathname === "/v1/demo/agent-stream" || url.pathname === "/v1/demo/agent-reply" || url.pathname === "/v1/demo/agent-propose")) {
         try {
             const token = extractBearerToken(req.headers.authorization);
             if (ctx.authEnabled && !token) {
@@ -1622,6 +1622,35 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     sendJson(res, 200, {roomId, inserted});
                 } finally {
                     agent.disconnect();
+                }
+                return;
+            }
+
+            if (url.pathname === "/v1/demo/agent-propose") {
+                const run = await agent.startRun({model: "gemini-2.5-pro", task: "Propose tracked clarity edit"});
+                const lease = await agent.acquireLease("lead-paragraph", {intent: "proposing clarity edit", ttlSec: 30});
+                try {
+                    const proposal = await agent.proposeEdit({
+                        originalText: typeof body.originalText === "string" ? body.originalText : "",
+                        proposedText: typeof body.proposedText === "string" && body.proposedText.trim()
+                            ? body.proposedText
+                            : "AI-native real-time collaboration with human-in-the-loop proposals and section leases.",
+                        rationale: typeof body.rationale === "string" && body.rationale.trim()
+                            ? body.rationale
+                            : "Tightens value proposition and highlights AI-native safety controls.",
+                        model: "gemini-2.5-pro",
+                        runId: run.id,
+                        confidence: 0.94,
+                    });
+                    await agent.updateRun(run.id, {
+                        status: "awaiting_review",
+                        promptTokens: 480,
+                        completionTokens: 145,
+                        costUsd: 0.0021,
+                    });
+                    sendJson(res, 201, {roomId, run, lease, proposal});
+                } finally {
+                    await agent.releaseLease(lease.id);
                 }
                 return;
             }

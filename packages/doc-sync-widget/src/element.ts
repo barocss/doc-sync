@@ -159,6 +159,17 @@ const WIDGET_STYLES = `
   color: var(--ds-muted);
   border: 1px solid var(--ds-border);
 }
+.btn-accept { background: #16a34a; color: #fff; }
+.btn-reject { background: transparent; color: #ef4444; border: 1px solid rgba(239,68,68,0.4); }
+.ai-pill { border-color: rgba(124,58,237,0.45); background: rgba(124,58,237,0.12); color: #7c3aed; font-weight: 600; }
+:host([theme="dark"]) .ai-pill { color: #c4b5fd; }
+.lease-banner { padding: 6px 14px; font-size: 11.5px; background: rgba(124,58,237,0.09); border-bottom: 1px solid var(--ds-border); color: var(--ds-muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.proposal-card { border: 1px solid rgba(124,58,237,0.35); border-radius: 8px; background: var(--ds-bg); padding: 8px 10px; font-size: 12px; margin-bottom: 8px; }
+.diff-del { display: block; color: #b91c1c; background: rgba(239,68,68,0.1); padding: 2px 5px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; margin-top: 4px; }
+.diff-add { display: block; color: #15803d; background: rgba(34,197,94,0.12); padding: 2px 5px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; margin-top: 3px; }
+:host([theme="dark"]) .diff-del { color: #fca5a5; }
+:host([theme="dark"]) .diff-add { color: #86efac; }
+.section-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ds-muted); display: flex; justify-content: space-between; align-items: center; }
 .error { padding: 8px 14px; font-size: 12px; color: #b91c1c; background: #fef2f2; border-bottom: 1px solid #fecaca; }
 `;
 
@@ -167,7 +178,7 @@ function parseFeatures(raw: string | null): WidgetFeature[] {
     return raw
         .split(",")
         .map(s => s.trim())
-        .filter((s): s is WidgetFeature => s === "presence" || s === "threads" || s === "offline-p2p");
+        .filter((s): s is WidgetFeature => s === "presence" || s === "threads" || s === "proposals" || s === "offline-p2p");
 }
 
 /**
@@ -221,7 +232,7 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
 
             const themeAttr = this.getAttribute("theme");
             const theme: WidgetTheme = themeAttr === "light" || themeAttr === "dark" ? themeAttr : "auto";
-            this.sidebarOpen = Boolean(serverUrl) && features.includes("threads");
+            this.sidebarOpen = Boolean(serverUrl) && (features.includes("threads") || features.includes("proposals"));
 
             this.controller = new DocSyncWidgetController({
                 serverUrl: serverUrl || undefined,
@@ -241,6 +252,8 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
             const root = this.shadowRoot;
             if (!root) return;
             const showThreads = Boolean(this.controller?.serverUrl) && (this.controller?.features.has("threads") ?? false);
+            const showProposals = Boolean(this.controller?.serverUrl) && (this.controller?.features.has("proposals") ?? false);
+            const showSidebar = showThreads || showProposals;
             root.innerHTML = `
                 <style>${WIDGET_STYLES}</style>
                 <div class="shell">
@@ -252,7 +265,7 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
                         </div>
                         <div class="bar-group">
                             <div id="peers" class="bar-group"></div>
-                            ${showThreads ? '<button id="toggleThreads" class="btn btn-ghost" type="button">Threads</button>' : ""}
+                            ${showSidebar ? `<button id="toggleThreads" class="btn btn-ghost" type="button">${showProposals ? "AI &amp; Threads" : "Threads"}</button>` : ""}
                         </div>
                     </div>
                     <div class="toolbar">
@@ -260,20 +273,26 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
                         <button id="italicBtn" class="btn btn-ghost" type="button" title="Toggle Italic"><em>I</em></button>
                         <button id="undoBtn" class="btn btn-ghost" type="button" title="Undo">Undo</button>
                         <button id="redoBtn" class="btn btn-ghost" type="button" title="Redo">Redo</button>
+                        ${showProposals ? '<button id="refreshProposalsBtn" class="btn btn-ghost" type="button" style="margin-left:auto;">Sync AI Proposals</button>' : ""}
                     </div>
+                    <div id="leaseBanner" class="lease-banner" hidden></div>
                     <div id="error" class="error" hidden></div>
-                    <div id="body" class="body ${showThreads && this.sidebarOpen ? "" : "no-threads"}">
+                    <div id="body" class="body ${showSidebar && this.sidebarOpen ? "" : "no-threads"}">
                         <div class="editor-pane">
                             <textarea id="editor" class="editor" placeholder="Start typing collaboratively..."></textarea>
                             <div id="preview" class="preview"></div>
                         </div>
-                        ${showThreads ? `
+                        ${showSidebar ? `
                             <aside id="sidebar" class="sidebar" ${this.sidebarOpen ? "" : "hidden"}>
-                                <div id="threadList"></div>
-                                <form id="newThreadForm" class="form">
-                                    <input id="newThreadInput" class="input" placeholder="Add comment..." />
-                                    <button class="btn" type="submit">Post</button>
-                                </form>
+                                ${showProposals ? '<div class="section-title"><span>AI Proposals</span><span id="proposalCount">0</span></div><div id="proposalList"></div>' : ""}
+                                ${showThreads ? `
+                                    <div class="section-title"><span>Threads</span></div>
+                                    <div id="threadList"></div>
+                                    <form id="newThreadForm" class="form">
+                                        <input id="newThreadInput" class="input" placeholder="Add comment..." />
+                                        <button class="btn" type="submit">Post</button>
+                                    </form>
+                                ` : ""}
                             </aside>
                         ` : ""}
                     </div>
@@ -300,6 +319,10 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
             });
             root.getElementById("redoBtn")?.addEventListener("click", () => {
                 this.controller?.redo();
+            });
+            root.getElementById("refreshProposalsBtn")?.addEventListener("click", () => {
+                void this.controller?.refreshProposals();
+                void this.controller?.refreshLeases();
             });
 
             const toggleBtn = root.getElementById("toggleThreads");
@@ -361,8 +384,54 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
             const peersEl = root.getElementById("peers");
             if (peersEl) {
                 peersEl.innerHTML = state.peers
-                    .map(p => `<span class="pill"><span class="dot" style="background:${escapeAttr(p.color)}"></span>${escapeAttr(p.name)}</span>`)
+                    .map(p => `<span class="pill${p.isAgent ? " ai-pill" : ""}"><span class="dot" style="background:${escapeAttr(p.color)}"></span>${escapeAttr(p.name)}</span>`)
                     .join("");
+            }
+
+            const leaseBanner = root.getElementById("leaseBanner");
+            if (leaseBanner) {
+                leaseBanner.hidden = state.leases.length === 0;
+                leaseBanner.innerHTML = state.leases
+                    .map(l => `<span class="pill ai-pill">Lease: ${escapeAttr(l.sectionId)} (${escapeAttr(l.holder)} · ${escapeAttr(l.intent)})</span>`)
+                    .join("");
+            }
+
+            const proposalList = root.getElementById("proposalList");
+            if (proposalList) {
+                const pending = state.proposals.filter(p => p.status === "pending");
+                const countEl = root.getElementById("proposalCount");
+                if (countEl) countEl.textContent = String(pending.length);
+                if (pending.length === 0) {
+                    proposalList.innerHTML = '<div class="muted" style="font-size:11.5px;">No pending AI proposals.</div>';
+                } else {
+                    proposalList.innerHTML = pending.map(p => `
+                        <div class="proposal-card">
+                            <div class="thread-head">
+                                <strong>${escapeAttr(p.agentId)}</strong>
+                                <span>${escapeAttr(p.model ?? "ai")}${p.confidence != null ? ` · ${Math.round(p.confidence * 100)}%` : ""}</span>
+                            </div>
+                            ${p.originalText ? `<span class="diff-del">- ${escapeAttr(p.originalText)}</span>` : ""}
+                            <span class="diff-add">+ ${escapeAttr(p.proposedText)}</span>
+                            ${p.rationale ? `<div class="muted" style="font-size:11px;margin:5px 0;">${escapeAttr(p.rationale)}</div>` : ""}
+                            <div class="bar-group" style="margin-top:6px;">
+                                <button class="btn btn-accept" data-accept-proposal="${escapeAttr(p.id)}" type="button">Accept</button>
+                                <button class="btn btn-reject" data-reject-proposal="${escapeAttr(p.id)}" type="button">Reject</button>
+                            </div>
+                        </div>
+                    `).join("");
+                    for (const btn of proposalList.querySelectorAll<HTMLButtonElement>("button[data-accept-proposal]")) {
+                        btn.addEventListener("click", () => {
+                            const id = btn.dataset.acceptProposal;
+                            if (id) void this.controller?.acceptProposal(id);
+                        });
+                    }
+                    for (const btn of proposalList.querySelectorAll<HTMLButtonElement>("button[data-reject-proposal]")) {
+                        btn.addEventListener("click", () => {
+                            const id = btn.dataset.rejectProposal;
+                            if (id) void this.controller?.rejectProposal(id);
+                        });
+                    }
+                }
             }
 
             const threadList = root.getElementById("threadList");
