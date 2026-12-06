@@ -19,6 +19,10 @@ export interface DeskOverview {
     liveConnections: number;
     tenant: DeskOverviewTenant | null;
     quota: QuotaStatus | null;
+    billing: {
+        portalConfigured: boolean;
+        portalUrl: string | null;
+    };
     activeRooms: ActiveRoomSummary[];
     usage: {
         buckets: UsageRollupBucket[];
@@ -35,12 +39,17 @@ export interface DeskOverview {
         deadLetters: number;
         recent: Array<{
             id: string;
+            subscriptionId: string;
+            url: string;
             eventType: string;
             roomId: string;
             status: string;
             attempts: number;
             lastStatusCode: number | null;
             lastError: string | null;
+            occurredAt: number;
+            deliveredAt: number | null;
+            payload: WebhookDeliveryRecord["event"];
         }>;
     };
 }
@@ -52,6 +61,7 @@ export function buildDeskOverview(params: {
     liveConnections: number;
     tenant: DeskOverviewTenant | null;
     quota?: QuotaStatus | null;
+    billingPortalUrl?: string | null;
     activeRooms?: ActiveRoomSummary[];
     buckets: UsageRollupBucket[];
     deliveries: WebhookDeliveryRecord[];
@@ -78,12 +88,17 @@ export function buildDeskOverview(params: {
 
     const recent = params.deliveries.slice(-20).reverse().map(d => ({
         id: d.id,
+        subscriptionId: d.subscriptionId,
+        url: d.url,
         eventType: d.event.type,
         roomId: d.event.roomId,
         status: d.status,
         attempts: d.attempts,
         lastStatusCode: d.lastStatusCode,
         lastError: d.lastError,
+        occurredAt: d.event.occurredAt,
+        deliveredAt: d.deliveredAt,
+        payload: d.event,
     }));
 
     return {
@@ -94,6 +109,10 @@ export function buildDeskOverview(params: {
         liveConnections: params.liveConnections,
         tenant: params.tenant,
         quota: params.quota ?? null,
+        billing: {
+            portalConfigured: Boolean(params.billingPortalUrl),
+            portalUrl: params.billingPortalUrl ?? null,
+        },
         activeRooms: params.activeRooms ?? [],
         usage: {
             buckets: params.buckets,
@@ -173,7 +192,7 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     .kpi-value { font-size: 24px; font-weight: 700; margin-top: 4px; }
     .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
     @media (max-width: 880px) { .cols { grid-template-columns: 1fr; } }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; min-width: 0; }
     pre { margin: 10px 0 0; padding: 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); overflow-x: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, monospace; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -188,6 +207,19 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     .comment:first-of-type { border-top: none; }
     .preview-box { margin-top: 12px; }
     a.nav-link { font-size: 13px; color: var(--accent); text-decoration: none; }
+    .plan-badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; background: rgba(37,99,235,0.14); color: var(--accent); border: 1px solid rgba(37,99,235,0.35); }
+    .quota-row { margin-bottom: 10px; }
+    .quota-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
+    .quota-bar { height: 7px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
+    .quota-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s ease; }
+    .chart-wrap { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .chart-legend { display: flex; gap: 14px; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+    .payload-panel { margin-top: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 12px; }
+    .payload-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 12px; }
+    .status-ok { color: #22c55e; font-weight: 600; }
+    .status-dlq { color: #ef4444; font-weight: 600; }
+    .status-pending { color: #f59e0b; font-weight: 600; }
   </style>
 </head>
 <body>
@@ -277,6 +309,37 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       </section>
     </div>
 
+    <div class="cols">
+      <section class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h2 style="margin:0;">Tenant Plan &amp; Billing</h2>
+          <span id="planBadge" class="plan-badge">unlimited</span>
+        </div>
+        <div id="quotaBars" class="muted" style="margin-bottom:12px;">No quota limits enforced on this instance.</div>
+        <div class="row" style="margin-bottom:0;">
+          <button id="stripePortalBtn" type="button">Manage Billing (Stripe Portal) &nearr;</button>
+          <span id="portalMsg" class="muted"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">Usage Time-Series</h2>
+          <select id="chartMetric" style="padding:4px 8px;font-size:12px;">
+            <option value="ops">Ops &amp; Peak Connections</option>
+            <option value="changes">Changes &amp; Active Rooms</option>
+          </select>
+        </div>
+        <div class="chart-legend" id="chartLegend">
+          <span><span class="legend-dot" style="background:#3b82f6;"></span>Ops Submitted</span>
+          <span><span class="legend-dot" style="background:#10b981;border-radius:999px;"></span>Peak Connections</span>
+        </div>
+        <div class="chart-wrap">
+          <svg id="usageChartSvg" viewBox="0 0 520 150" style="width:100%;height:150px;display:block;"></svg>
+        </div>
+      </section>
+    </div>
+
     <section class="card">
       <h2>Tenant Usage Buckets</h2>
       <table>
@@ -319,6 +382,17 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         </thead>
         <tbody id="webhookBody"><tr><td colspan="7" class="muted">No webhook deliveries recorded yet.</td></tr></tbody>
       </table>
+      <div id="deliveryInspector" class="payload-panel" hidden>
+        <div class="payload-meta">
+          <strong id="insDeliveryTitle">Delivery Payload</strong>
+          <span id="insDeliveryMeta" class="muted"></span>
+          <div style="margin-left:auto;display:flex;gap:6px;">
+            <button id="copyDeliveryBtn" class="ghost sm" type="button">Copy JSON</button>
+            <button id="closeDeliveryBtn" class="ghost sm" type="button">Close</button>
+          </div>
+        </div>
+        <pre id="insDeliveryJson" style="margin-top:0;max-height:240px;overflow:auto;"></pre>
+      </div>
     </section>
 
     <div class="cols">
@@ -357,6 +431,128 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     let widgetRegistered = false;
     let previewVisible = false;
     let activeInboxToken = "";
+    let lastBuckets = [];
+    let lastDeliveries = [];
+
+    function renderUsageChart(buckets) {
+      const svg = document.getElementById("usageChartSvg");
+      const mode = document.getElementById("chartMetric").value;
+      const legend = document.getElementById("chartLegend");
+      if (mode === "ops") {
+        legend.innerHTML = '<span><span class="legend-dot" style="background:#3b82f6;"></span>Ops Submitted</span><span><span class="legend-dot" style="background:#10b981;border-radius:999px;"></span>Peak Connections</span>';
+      } else {
+        legend.innerHTML = '<span><span class="legend-dot" style="background:#8b5cf6;"></span>Changes Submitted</span><span><span class="legend-dot" style="background:#f59e0b;border-radius:999px;"></span>Active Rooms</span>';
+      }
+      if (!buckets || !buckets.length) {
+        svg.innerHTML = '<text x="260" y="78" text-anchor="middle" fill="#64748b" font-size="12">No usage buckets recorded yet — connect a client or edit a room to populate telemetry.</text>';
+        return;
+      }
+      const series = buckets.slice(-16);
+      const barVals = series.map(b => mode === "ops" ? b.opsSubmitted : b.changesSubmitted);
+      const lineVals = series.map(b => mode === "ops" ? b.peakConnections : b.activeRooms);
+      const maxBar = Math.max(1, ...barVals);
+      const maxLine = Math.max(1, ...lineVals);
+      const padL = 32, padR = 20, padT = 14, padB = 24;
+      const w = 520 - padL - padR;
+      const h = 150 - padT - padB;
+      const step = w / Math.max(1, series.length);
+      const barW = Math.min(24, Math.max(8, step * 0.52));
+      const barColor = mode === "ops" ? "#3b82f6" : "#8b5cf6";
+      const lineColor = mode === "ops" ? "#10b981" : "#f59e0b";
+
+      let out = "";
+      for (let g = 0; g <= 2; g++) {
+        const y = padT + (h * g) / 2;
+        const val = Math.round(maxBar * (1 - g / 2));
+        out += '<line x1="' + padL + '" y1="' + y + '" x2="' + (padL + w) + '" y2="' + y + '" stroke="rgba(148,163,184,0.22)" stroke-dasharray="3 3" />';
+        out += '<text x="' + (padL - 5) + '" y="' + (y + 3) + '" text-anchor="end" fill="#94a3b8" font-size="10">' + val + '</text>';
+      }
+
+      const pts = [];
+      for (let i = 0; i < series.length; i++) {
+        const cx = padL + step * i + step / 2;
+        const bh = (barVals[i] / maxBar) * h;
+        const by = padT + h - bh;
+        out += '<rect x="' + (cx - barW / 2).toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(2, bh).toFixed(1) + '" rx="3" fill="' + barColor + '" opacity="0.82"><title>' + barVals[i] + '</title></rect>';
+        const ly = padT + h - (lineVals[i] / maxLine) * h;
+        pts.push(cx.toFixed(1) + "," + ly.toFixed(1));
+        if (i === 0 || i === series.length - 1 || series.length <= 6 || i % Math.ceil(series.length / 4) === 0) {
+          const t = new Date(series[i].bucketMinute);
+          const lbl = String(t.getHours()).padStart(2, "0") + ":" + String(t.getMinutes()).padStart(2, "0");
+          out += '<text x="' + cx.toFixed(1) + '" y="' + (padT + h + 16) + '" text-anchor="middle" fill="#94a3b8" font-size="10">' + lbl + '</text>';
+        }
+      }
+      if (pts.length > 1) {
+        out += '<polyline fill="none" stroke="' + lineColor + '" stroke-width="2" points="' + pts.join(" ") + '" />';
+      }
+      for (let i = 0; i < pts.length; i++) {
+        const [px, py] = pts[i].split(",");
+        out += '<circle cx="' + px + '" cy="' + py + '" r="3.5" fill="' + lineColor + '" stroke="#0f172a" stroke-width="1"><title>' + lineVals[i] + '</title></circle>';
+      }
+      svg.innerHTML = out;
+    }
+
+    function renderQuotaCard(quota, billing) {
+      const badge = document.getElementById("planBadge");
+      const bars = document.getElementById("quotaBars");
+      const portalBtn = document.getElementById("stripePortalBtn");
+      const portalMsg = document.getElementById("portalMsg");
+      if (!quota) {
+        badge.textContent = "unlimited";
+        bars.innerHTML = '<div class="muted">No quota limits enforced on this instance.</div>';
+      } else {
+        badge.textContent = quota.plan + " plan";
+        const rows = [
+          {label: "Live Connections", used: quota.usage.liveConnections ?? 0, max: quota.limits.maxConcurrentConnections},
+          {label: "Active Rooms (Monthly)", used: quota.usage.activeRooms ?? 0, max: quota.limits.maxMonthlyRooms},
+          {label: "Webhook Limit", used: 0, max: quota.limits.maxWebhooks, limitOnly: true},
+        ];
+        bars.innerHTML = rows.map(r => {
+          const cap = r.max == null ? "∞" : String(r.max);
+          const pct = r.max && r.max > 0 ? Math.min(100, Math.max(4, Math.round((r.used / r.max) * 100))) : 8;
+          const right = r.limitOnly ? ("up to " + cap) : (r.used + " / " + cap);
+          return '<div class="quota-row">' +
+            '<div class="quota-head"><span>' + esc(r.label) + '</span><span>' + right + '</span></div>' +
+            '<div class="quota-bar"><div class="quota-fill" style="width:' + pct + '%;"></div></div>' +
+          '</div>';
+        }).join("");
+      }
+      if (billing && billing.portalConfigured) {
+        portalBtn.disabled = false;
+        portalMsg.textContent = "Stripe Customer Portal connected";
+      } else {
+        portalBtn.disabled = false;
+        portalMsg.textContent = "Set STRIPE_PORTAL_URL to enable self-serve billing";
+      }
+    }
+
+    async function openStripePortal() {
+      const portalMsg = document.getElementById("portalMsg");
+      const res = await fetch("/v1/billing/portal-session", {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        portalMsg.textContent = data.message || ("HTTP " + res.status);
+        return;
+      }
+      portalMsg.innerHTML = 'Portal ready: <a class="nav-link" href="' + esc(data.url) + '" target="_blank" rel="noreferrer">' + esc(data.url) + '</a>';
+      window.open(data.url, "_blank", "noopener,noreferrer");
+    }
+
+    function showDeliveryInspector(delivery) {
+      const panel = document.getElementById("deliveryInspector");
+      panel.hidden = false;
+      document.getElementById("insDeliveryTitle").textContent = "Delivery " + delivery.id + " (" + (delivery.eventType || delivery.event?.type || "event") + ")";
+      document.getElementById("insDeliveryMeta").textContent =
+        "POST " + (delivery.url || "-") + " · status: " + delivery.status + " · attempts: " + delivery.attempts +
+        (delivery.lastStatusCode ? (" · HTTP " + delivery.lastStatusCode) : "") +
+        (delivery.lastError ? (" · error: " + delivery.lastError) : "");
+      const payload = delivery.payload || delivery.event || delivery;
+      document.getElementById("insDeliveryJson").textContent = JSON.stringify(payload, null, 2);
+    }
 
     function authHeaders(json = false) {
       const h = {};
@@ -451,6 +647,11 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
           }
         }
 
+        lastBuckets = data.usage.buckets || [];
+        lastDeliveries = data.webhooks.recent || [];
+        renderQuotaCard(data.quota, data.billing);
+        renderUsageChart(lastBuckets);
+
         const usageBody = document.getElementById("usageBody");
         if (!data.usage.buckets.length) {
           usageBody.innerHTML = '<tr><td colspan="6" class="muted">No usage buckets recorded yet.</td></tr>';
@@ -465,13 +666,27 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         if (!data.webhooks.recent.length) {
           webhookBody.innerHTML = '<tr><td colspan="7" class="muted">No webhook deliveries recorded yet.</td></tr>';
         } else {
-          webhookBody.innerHTML = data.webhooks.recent.map(w =>
-            "<tr><td>" + esc(w.id) + "</td><td>" + esc(w.eventType) + "</td><td>" + esc(w.roomId) +
-            "</td><td>" + esc(w.status) + "</td><td>" + w.attempts + "</td><td>" +
-            esc(w.lastStatusCode ?? w.lastError ?? "-") + "</td><td>" +
-            (w.status !== "delivered" ? '<button class="ghost sm" data-retry="' + esc(w.id) + '" type="button">Retry</button>' : "-") +
-            "</td></tr>"
-          ).join("");
+          webhookBody.innerHTML = data.webhooks.recent.map(w => {
+            const cls = w.status === "delivered" ? "status-ok" : (w.status === "dead_letter" ? "status-dlq" : "status-pending");
+            return "<tr><td><code>" + esc(w.id) + "</code></td><td>" + esc(w.eventType) + "</td><td>" + esc(w.roomId) +
+              '</td><td><span class="' + cls + '">' + esc(w.status) + "</span></td><td>" + w.attempts + "</td><td>" +
+              esc(w.lastStatusCode ?? w.lastError ?? "-") + "</td><td>" +
+              '<button class="ghost sm" data-inspect-delivery="' + esc(w.id) + '" type="button">Inspect</button> ' +
+              (w.status !== "delivered" ? '<button class="ghost sm" data-retry="' + esc(w.id) + '" type="button">Retry</button>' : "") +
+              "</td></tr>";
+          }).join("");
+          for (const btn of webhookBody.querySelectorAll("button[data-inspect-delivery]")) {
+            btn.addEventListener("click", async () => {
+              const id = btn.dataset.inspectDelivery;
+              const local = lastDeliveries.find(d => d.id === id);
+              if (local) showDeliveryInspector(local);
+              const r = await fetch("/v1/webhooks/deliveries/" + encodeURIComponent(id), {headers: authHeaders()});
+              if (r.ok) {
+                const detail = await r.json();
+                if (detail.delivery) showDeliveryInspector(detail.delivery);
+              }
+            });
+          }
           for (const btn of webhookBody.querySelectorAll("button[data-retry]")) {
             btn.addEventListener("click", async () => {
               const id = btn.dataset.retry;
@@ -786,6 +1001,14 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
     document.getElementById("signOutBtn").addEventListener("click", () => { void signOut(); });
     document.getElementById("createKeyBtn").addEventListener("click", () => { void createKey(); });
     document.getElementById("addWebhookBtn").addEventListener("click", () => { void addWebhook(); });
+    document.getElementById("stripePortalBtn").addEventListener("click", () => { void openStripePortal(); });
+    document.getElementById("chartMetric").addEventListener("change", () => { renderUsageChart(lastBuckets); });
+    document.getElementById("copyDeliveryBtn").addEventListener("click", () => {
+      void navigator.clipboard?.writeText(document.getElementById("insDeliveryJson").textContent || "");
+    });
+    document.getElementById("closeDeliveryBtn").addEventListener("click", () => {
+      document.getElementById("deliveryInspector").hidden = true;
+    });
     document.getElementById("refreshBtn").addEventListener("click", refreshDesk);
     document.getElementById("mintBtn").addEventListener("click", loadInbox);
     document.getElementById("insStatusFilter").addEventListener("change", loadInbox);

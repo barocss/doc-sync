@@ -106,6 +106,8 @@ export interface CloudServerOptions {
     stripeWebhookSecret?: string;
     /** Optional mapping from Stripe Price IDs to DocSync `PlanTier` values for automatic plan upgrades. */
     stripePriceToPlan?: Readonly<Record<string, PlanTier>>;
+    /** Optional Stripe Customer Portal URL exposed via Channel Desk and `POST /v1/billing/portal-session`. */
+    stripePortalUrl?: string;
     /** Automatic checkpoint compaction interval (default: 64). */
     compactEvery?: number;
     /** Schema applied to rooms opened by this server. */
@@ -392,6 +394,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             meter,
             quota,
             billing,
+            stripePortalUrl: options.stripePortalUrl,
             threads,
             webhooks,
             webhookOutbox,
@@ -465,6 +468,7 @@ interface HttpContext {
     meter: UsageMeter;
     quota?: QuotaEnforcer;
     billing?: StripeBillingHandler;
+    stripePortalUrl?: string;
     threads: ThreadStore;
     webhooks: WebhookDispatcher;
     webhookOutbox?: PostgresWebhookOutbox;
@@ -709,8 +713,9 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     const webhookIdMatch = /^\/v1\/webhooks\/([^/]+)$/.exec(url.pathname);
     const webhookTestMatch = /^\/v1\/webhooks\/([^/]+)\/test$/.exec(url.pathname);
+    const webhookDeliveryMatch = /^\/v1\/webhooks\/deliveries\/([^/]+)$/.exec(url.pathname);
     const webhookRetryMatch = /^\/v1\/webhooks\/deliveries\/([^/]+)\/retry$/.exec(url.pathname);
-    if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch || webhookRetryMatch) {
+    if (url.pathname === "/v1/webhooks" || webhookIdMatch || webhookTestMatch || webhookDeliveryMatch || webhookRetryMatch) {
         try {
             let matchedKey: ApiKeyRecord | null = null;
             if (await ctx.apiKeyStore.hasKeys()) {
@@ -841,6 +846,18 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     targetId: id,
                 });
                 sendJson(res, 200, {deliveries: matched});
+                return;
+            }
+
+            if (webhookDeliveryMatch && req.method === "GET") {
+                const deliveryId = decodeURIComponent(webhookDeliveryMatch[1]);
+                const existing = ctx.webhooks
+                    .listDeliveries(isAdmin ? undefined : {tenantId})
+                    .find(d => d.id === deliveryId);
+                if (!existing) {
+                    throw new HttpError(404, "delivery_not_found", `Webhook delivery "${deliveryId}" not found`);
+                }
+                sendJson(res, 200, {delivery: existing});
                 return;
             }
 
@@ -984,6 +1001,47 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             limit: Number.isFinite(limit) ? limit : 50,
         });
         sendJson(res, 200, {entries});
+        return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/v1/billing/portal-session") {
+        try {
+            let matchedKey: ApiKeyRecord | null = null;
+            if (await ctx.apiKeyStore.hasKeys()) {
+                matchedKey = await authenticateControlPlane(req, ctx);
+                if (!matchedKey) {
+                    throw new HttpError(401, "unauthorized", "Valid tenant API key required");
+                }
+            }
+            if (!ctx.stripePortalUrl) {
+                throw new HttpError(503, "stripe_portal_not_configured", "STRIPE_PORTAL_URL is not configured on this server");
+            }
+            const tenantId = matchedKey ? matchedKey.tenantId : "default";
+            const projectId = matchedKey ? matchedKey.projectId : "default";
+            const raw = await readJsonBody(req);
+            const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+            const portalUrl = new URL(ctx.stripePortalUrl);
+            if (typeof body.prefilledEmail === "string" && body.prefilledEmail.trim()) {
+                portalUrl.searchParams.set("prefilled_email", body.prefilledEmail.trim());
+            }
+            portalUrl.searchParams.set("client_reference_id", `${tenantId}:${projectId}`);
+            const plan = ctx.quota ? ctx.quota.getQuota(tenantId).plan : "unlimited";
+            await ctx.auditLog.record({
+                tenantId,
+                projectId,
+                actor: matchedKey?.id ?? "open",
+                action: "billing.portal_opened",
+                targetId: tenantId,
+                metadata: {plan},
+            });
+            sendJson(res, 200, {url: portalUrl.toString(), tenantId, projectId, plan});
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
         return;
     }
 
@@ -1153,7 +1211,8 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             uptimeSec: Math.floor((Date.now() - ctx.startedAt) / 1000),
             liveConnections,
             tenant: matchedKey ? {tenantId: matchedKey.tenantId, projectId: matchedKey.projectId, admin: Boolean(matchedKey.admin)} : null,
-            quota: ctx.quota && matchedKey ? ctx.quota.status(matchedKey.tenantId, matchedKey.projectId) : null,
+            quota: ctx.quota && matchedKey ? ctx.quota.status(matchedKey.tenantId, matchedKey.projectId) : (ctx.quota ? ctx.quota.status("default", "default") : null),
+            billingPortalUrl: ctx.stripePortalUrl ?? null,
             activeRooms,
             buckets,
             deliveries,
