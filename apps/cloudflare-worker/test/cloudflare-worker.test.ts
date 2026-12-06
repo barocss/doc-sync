@@ -316,3 +316,153 @@ test("Cloudflare Worker edge parity mints Room JWTs and enforces thread quotas i
     );
     assert.equal(resolveRes.status, 200);
 });
+
+test("Cloudflare Durable Objects provide full AI parity: proposals, leases, agentPolicy, runs Kill-Switch, and versions", async () => {
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/ai-edge/proposals")), "ai-edge");
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/ai-edge/leases")), "ai-edge");
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/ai-edge/agent-runs")), "ai-edge");
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/ai-edge/versions")), "ai-edge");
+
+    const rooms = new Map<string, DocSyncRoomDurableObject>();
+    const env: CfWorkerEnv = {
+        DOC_SYNC_JWT_SECRET: "edge-ai-parity-secret",
+        DOC_SYNC_API_KEYS: JSON.stringify([{key: "sk_edge_ai", tenantId: "acme", projectId: "edge"}]),
+        DOC_SYNC_ROOMS: {
+            idFromName(name: string) {
+                return {toString: () => `do:${name}`, name};
+            },
+            get(id) {
+                let room = rooms.get(id.toString());
+                if (!room) {
+                    room = new DocSyncRoomDurableObject({id, storage: new InMemoryCfStorage()}, env);
+                    rooms.set(id.toString(), room);
+                }
+                return {fetch: (req: Request) => room!.fetch(req)};
+            },
+        },
+    };
+
+    const mint = async (actor: string, agentPolicy?: {mode?: "propose_only" | "direct_edit"; allowedSections?: string[]}) => {
+        const res = await worker.fetch(
+            new Request("https://edge.example/v1/rooms/ai-edge/authorize", {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: "Bearer sk_edge_ai"},
+                body: JSON.stringify({actor, roles: ["read", "write"], agentPolicy}),
+            }),
+            env,
+        );
+        assert.equal(res.status, 200);
+        return ((await res.json()) as {token: string}).token;
+    };
+
+    const agent1 = await mint("agent-edge-1", {mode: "propose_only", allowedSections: ["intro"]});
+    const agent2 = await mint("agent-edge-2");
+
+    // 1. Leases with agentPolicy.allowedSections + 409 conflict
+    const okLease = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/ai-edge/leases", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent1}`},
+            body: JSON.stringify({sectionId: "intro", intent: "edge polish"}),
+        }),
+        env,
+    );
+    assert.equal(okLease.status, 201);
+
+    const forbiddenLease = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/ai-edge/leases", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent1}`},
+            body: JSON.stringify({sectionId: "pricing"}),
+        }),
+        env,
+    );
+    assert.equal(forbiddenLease.status, 403);
+
+    const conflictLease = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/ai-edge/leases", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent2}`},
+            body: JSON.stringify({sectionId: "intro"}),
+        }),
+        env,
+    );
+    assert.equal(conflictLease.status, 409);
+
+    // 2. Proposals: create -> accept -> revert
+    const propRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/ai-edge/proposals", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent1}`},
+            body: JSON.stringify({originalText: "edge v1", proposedText: "edge AI v2", rationale: "Edge clarity"}),
+        }),
+        env,
+    );
+    assert.equal(propRes.status, 201);
+    const {proposal} = (await propRes.json()) as {proposal: {id: string}};
+
+    const acceptRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/ai-edge/proposals/${proposal.id}/accept`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent2}`},
+            body: JSON.stringify({}),
+        }),
+        env,
+    );
+    assert.equal(acceptRes.status, 200);
+
+    const revertRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/ai-edge/proposals/${proposal.id}/revert`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent2}`},
+            body: JSON.stringify({}),
+        }),
+        env,
+    );
+    assert.equal(revertRes.status, 200);
+    assert.equal(((await revertRes.json()) as {proposal: {status: string}}).proposal.status, "reverted");
+
+    // 3. Agent Runs & Kill-Switch cancel
+    const runRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/ai-edge/agent-runs", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent1}`},
+            body: JSON.stringify({model: "gemini-2.5-flash", task: "Edge draft"}),
+        }),
+        env,
+    );
+    assert.equal(runRes.status, 201);
+    const {run} = (await runRes.json()) as {run: {id: string}};
+
+    const cancelRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/ai-edge/agent-runs/${run.id}/cancel`, {
+            method: "POST",
+            headers: {authorization: `Bearer ${agent2}`},
+        }),
+        env,
+    );
+    assert.equal(cancelRes.status, 200);
+    assert.equal(((await cancelRes.json()) as {run: {status: string}}).run.status, "cancelled");
+
+    // 4. Version snapshot & restore
+    const verRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/ai-edge/versions", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agent2}`},
+            body: JSON.stringify({label: "Edge v1", text: "Restorable edge text"}),
+        }),
+        env,
+    );
+    assert.equal(verRes.status, 201);
+    const {version} = (await verRes.json()) as {version: {id: string}};
+
+    const restoreRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/ai-edge/versions/${version.id}/restore`, {
+            method: "POST",
+            headers: {authorization: `Bearer ${agent2}`},
+        }),
+        env,
+    );
+    assert.equal(restoreRes.status, 200);
+    assert.equal(((await restoreRes.json()) as {restoredText: string}).restoredText, "Restorable edge text");
+});
