@@ -20,6 +20,7 @@ import {
     PostgresApiKeyStore,
     PostgresAuditLogStore,
     PostgresProposalStore,
+    PostgresRoomEventBridge,
     PostgresStorageAdapter,
     PostgresThreadStore,
     PostgresWebhookOutbox,
@@ -53,6 +54,7 @@ import type {
     Authenticator,
     DocumentRole,
     LlmProvider,
+    PgNotifyClient,
     PlanTier,
     ProposalOperation,
     ProposalStatus,
@@ -266,7 +268,12 @@ async function authenticateRoomHttp(
 }
 
 /** Dynamically connect to Postgres using `pg` only when `DATABASE_URL` is configured. */
-async function createPostgresExecutor(databaseUrl: string): Promise<{sql: SqlExecutor; close: () => Promise<void>}> {
+async function createPostgresExecutor(databaseUrl: string): Promise<{
+    sql: SqlExecutor;
+    connectListener: () => Promise<PgNotifyClient>;
+    notifyQuery: (text: string, params?: unknown[]) => Promise<unknown>;
+    close: () => Promise<void>;
+}> {
     let pgModule: unknown;
     try {
         const pkgName = "pg";
@@ -312,6 +319,8 @@ async function createPostgresExecutor(databaseUrl: string): Promise<{sql: SqlExe
 
     return {
         sql,
+        connectListener: async () => (await pool.connect()) as unknown as PgNotifyClient,
+        notifyQuery: (text: string, params?: unknown[]) => pool.query(text, params),
         close: () => pool.end(),
     };
 }
@@ -392,6 +401,13 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         await webhookOutbox.ensureSchema();
         for (const persisted of await webhookOutbox.listSubscriptions()) {
             webhooks.addSubscription(persisted);
+        }
+        if (!options.roomEvents) {
+            const listenClient = await pg.connectListener();
+            await roomEvents.attachBridge(new PostgresRoomEventBridge({
+                listenClient,
+                notifyQuery: pg.notifyQuery,
+            }));
         }
     } else {
         storage = new MemoryStorageAdapter();
@@ -522,6 +538,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
                 try { clientRes.end(); } catch { /* ignore */ }
             }
             sseClients.clear();
+            await roomEvents.close();
             await new Promise<void>(resolveClose => server.close(() => resolveClose()));
             if (closePool) await closePool();
         },
