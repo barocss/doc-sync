@@ -273,7 +273,13 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
                         <button id="italicBtn" class="btn btn-ghost" type="button" title="Toggle Italic"><em>I</em></button>
                         <button id="undoBtn" class="btn btn-ghost" type="button" title="Undo">Undo</button>
                         <button id="redoBtn" class="btn btn-ghost" type="button" title="Redo">Redo</button>
-                        ${showProposals ? '<button id="refreshProposalsBtn" class="btn btn-ghost" type="button" style="margin-left:auto;">Sync AI Proposals</button>' : ""}
+                        ${showProposals ? `
+                            <form id="askAiForm" class="bar-group" style="flex:1;min-width:180px;margin-left:6px;">
+                                <input id="askAiInput" class="input" placeholder="Ask AI to edit or draft..." style="min-width:120px;" />
+                                <button id="askAiBtn" class="btn" type="submit" style="background:#7c3aed;">Ask AI</button>
+                            </form>
+                            <button id="refreshProposalsBtn" class="btn btn-ghost" type="button">Sync</button>
+                        ` : ""}
                     </div>
                     <div id="leaseBanner" class="lease-banner" hidden></div>
                     <div id="error" class="error" hidden></div>
@@ -323,6 +329,28 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
             root.getElementById("refreshProposalsBtn")?.addEventListener("click", () => {
                 void this.controller?.refreshProposals();
                 void this.controller?.refreshLeases();
+            });
+
+            const askAiForm = root.getElementById("askAiForm") as HTMLFormElement | null;
+            const askAiInput = root.getElementById("askAiInput") as HTMLInputElement | null;
+            const askAiBtn = root.getElementById("askAiBtn") as HTMLButtonElement | null;
+            askAiForm?.addEventListener("submit", event => {
+                event.preventDefault();
+                const prompt = askAiInput?.value.trim();
+                if (!prompt || !this.controller) return;
+                const start = editor?.selectionStart ?? 0;
+                const end = editor?.selectionEnd ?? start;
+                const originalText = editor && end > start ? editor.value.slice(start, end) : "";
+                const anchor = end > start ? this.controller.captureAnchorRange(start, end) : null;
+                if (askAiBtn) askAiBtn.disabled = true;
+                void this.controller
+                    .askAi(prompt, {originalText, anchor, range: end > start ? {from: start, to: end} : null})
+                    .then(() => {
+                        if (askAiInput) askAiInput.value = "";
+                    })
+                    .finally(() => {
+                        if (askAiBtn) askAiBtn.disabled = false;
+                    });
             });
 
             const toggleBtn = root.getElementById("toggleThreads");

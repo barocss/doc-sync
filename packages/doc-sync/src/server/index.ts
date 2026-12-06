@@ -209,3 +209,11 @@ export type {
 export type {AgentPresenceStatus, AgentStructuredContext} from "./agent-participant.ts";
 export {RoomEventBus} from "./room-events.ts";
 export type {RoomEvent, RoomEventListener, RoomEventType} from "./room-events.ts";
+export {
+    createAnthropicProvider,
+    createGeminiProvider,
+    createLlmProviderFromEnv,
+    createLocalFallbackProvider,
+    createOpenAiProvider,
+} from "./llm-provider.ts";
+export type {LlmGenerateInput, LlmGenerateResult, LlmProvider} from "./llm-provider.ts";

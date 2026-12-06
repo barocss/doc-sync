@@ -33,6 +33,7 @@ import {
     assertRole,
     createAgentParticipant,
     createJwtAuthenticator,
+    createLocalFallbackProvider,
     createStaticTokenAuthenticator,
     extractBearerToken,
     parseCookieHeader,
@@ -50,6 +51,7 @@ import type {
     AuditLogStore,
     Authenticator,
     DocumentRole,
+    LlmProvider,
     PlanTier,
     ProposalOperation,
     ProposalStatus,
@@ -115,6 +117,8 @@ export interface CloudServerOptions {
     agentRuns?: AgentRunStore;
     /** Optional RoomEventBus for live SSE room event streaming (`GET /v1/rooms/:id/events`). */
     roomEvents?: RoomEventBus;
+    /** Optional LLM provider for autonomous `POST /v1/rooms/:id/ask-ai` (defaults to local fallback). */
+    llmProvider?: LlmProvider;
     /** Optional WebhookDispatcher for room/thread events (defaults to an in-memory WebhookDispatcher). */
     webhooks?: WebhookDispatcher;
     /** Optional initial webhook subscriptions when `webhooks` is not provided. */
@@ -339,6 +343,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const leases = options.leases ?? new LeaseManager();
     let agentRuns: AgentRunStore = options.agentRuns ?? new MemoryAgentRunStore();
     const roomEvents = options.roomEvents ?? new RoomEventBus();
+    const llmProvider = options.llmProvider ?? createLocalFallbackProvider();
     const sseClients = new Set<ServerResponse>();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
     let webhookOutbox: PostgresWebhookOutbox | undefined;
@@ -444,6 +449,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             leases,
             agentRuns,
             roomEvents,
+            llmProvider,
             sseClients,
             webhooks,
             webhookOutbox,
@@ -531,6 +537,7 @@ interface HttpContext {
     leases: LeaseManager;
     agentRuns: AgentRunStore;
     roomEvents: RoomEventBus;
+    llmProvider: LlmProvider;
     sseClients: Set<ServerResponse>;
     webhooks: WebhookDispatcher;
     webhookOutbox?: PostgresWebhookOutbox;
@@ -671,6 +678,130 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             : ctx.handler.connectionCount;
 
         sendJson(res, 200, {buckets, liveConnections});
+        return;
+    }
+
+    const askAiMatch = /^\/v1\/rooms\/([^/]+)\/ask-ai$/.exec(url.pathname);
+    if (askAiMatch && req.method === "POST") {
+        const roomId = decodeURIComponent(askAiMatch[1]);
+        try {
+            const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+            const raw = await readJsonBody(req, 64 * 1024);
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                throw new HttpError(400, "invalid_body", "Ask AI payload must be a JSON object");
+            }
+            const body = raw as Record<string, unknown>;
+            const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+            if (!prompt) {
+                throw new HttpError(400, "invalid_prompt", "prompt must be a non-empty string");
+            }
+            const originalText = typeof body.originalText === "string" ? body.originalText : "";
+            const docText = typeof body.documentText === "string" ? body.documentText : "";
+            const agentId = typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "agent-copilot";
+            const sectionId = typeof body.sectionId === "string" && body.sectionId.trim() ? body.sectionId.trim() : "ask-ai-selection";
+
+            const run = await ctx.agentRuns.startRun({
+                roomId: resolved.scopedRoomId,
+                tenantId: resolved.tenantId,
+                projectId: resolved.projectId,
+                agentId,
+                model: ctx.llmProvider.model,
+                task: prompt.slice(0, 160),
+                status: "thinking",
+            });
+            ctx.roomEvents.publish(resolved.scopedRoomId, "agent.run.started", {run});
+
+            const lease = ctx.leases.acquire({
+                roomId: resolved.scopedRoomId,
+                tenantId: resolved.tenantId,
+                projectId: resolved.projectId,
+                sectionId,
+                holder: agentId,
+                intent: `ask-ai: ${prompt.slice(0, 60)}`,
+                ttlSec: 30,
+            });
+            ctx.roomEvents.publish(resolved.scopedRoomId, "lease.acquired", {lease});
+
+            try {
+                const openThreads = await ctx.threads.listThreads(resolved.scopedRoomId, {status: "open"});
+                const systemPrompt =
+                    "You are DocSync AI Copilot embedded in a live collaborative CRDT document. " +
+                    "Return ONLY the concise replacement or inserted text without markdown fences or preamble.";
+                const userPrompt = [
+                    `Instruction: ${prompt}`,
+                    originalText ? `Selected text to replace:\n${originalText}` : "",
+                    docText ? `Document context:\n${docText.slice(0, 2000)}` : "",
+                    openThreads.length ? `Open review threads: ${openThreads.length}` : "",
+                ].filter(Boolean).join("\n\n");
+
+                const generated = await ctx.llmProvider.generate({systemPrompt, userPrompt});
+                const proposal = await ctx.proposals.createProposal({
+                    roomId: resolved.scopedRoomId,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    agentId,
+                    model: generated.model,
+                    runId: run.id,
+                    operation: originalText ? "replace" : "insert",
+                    anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
+                    range: body.range && typeof body.range === "object" && !Array.isArray(body.range)
+                        ? {
+                            from: Number((body.range as Record<string, unknown>).from ?? 0),
+                            to: Number((body.range as Record<string, unknown>).to ?? 0),
+                        }
+                        : null,
+                    originalText,
+                    proposedText: generated.text,
+                    rationale: `Ask AI (${generated.provider}/${generated.model}): ${prompt.slice(0, 120)}`,
+                    confidence: 0.92,
+                });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "proposal.created", {proposal});
+
+                const finishedRun = await ctx.agentRuns.updateRun(resolved.scopedRoomId, run.id, {
+                    status: "awaiting_review",
+                    promptTokens: generated.promptTokens,
+                    completionTokens: generated.completionTokens,
+                    costUsd: generated.costUsd,
+                });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "agent.run.updated", {run: finishedRun});
+
+                await ctx.auditLog.record({
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    actor: resolved.actor ?? agentId,
+                    action: "agent.ask_ai",
+                    targetId: proposal.id,
+                    metadata: {roomId, provider: generated.provider, model: generated.model, costUsd: generated.costUsd},
+                });
+                sendJson(res, 201, {
+                    proposal,
+                    run: finishedRun,
+                    provider: generated.provider,
+                    model: generated.model,
+                });
+            } catch (err) {
+                const failedRun = await ctx.agentRuns.updateRun(resolved.scopedRoomId, run.id, {
+                    status: "failed",
+                    error: err instanceof Error ? err.message : String(err),
+                });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "agent.run.updated", {run: failedRun});
+                throw err;
+            } finally {
+                if (ctx.leases.release(resolved.scopedRoomId, lease.id, agentId)) {
+                    ctx.roomEvents.publish(resolved.scopedRoomId, "lease.released", {leaseId: lease.id});
+                }
+            }
+        } catch (error) {
+            if (error instanceof LeaseConflictError) {
+                sendJson(res, 409, {error: error.code, message: error.message, existingLease: error.existingLease});
+            } else if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
         return;
     }
 

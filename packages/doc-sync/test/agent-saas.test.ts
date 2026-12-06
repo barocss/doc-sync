@@ -7,6 +7,10 @@ import {
     PostgresProposalStore,
     WebhookDispatcher,
     createAgentParticipant,
+    createAnthropicProvider,
+    createGeminiProvider,
+    createLlmProviderFromEnv,
+    createOpenAiProvider,
 } from "../src/server/index.ts";
 import type {SqlExecutor} from "../src/server/index.ts";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
@@ -504,6 +508,97 @@ test("GET /v1/rooms/:id/events streams real-time SSE proposal, lease, and thread
         assert.equal(buffer.includes("Instant SSE proposal!"), true);
     } finally {
         ac.abort();
+        await app.close();
+    }
+});
+
+test("Zero-dep LLM adapters (Gemini, OpenAI, Anthropic, env auto-select) and POST /v1/rooms/:id/ask-ai work end-to-end", async () => {
+    const gemini = createGeminiProvider({
+        apiKey: "gm-test",
+        fetchImpl: async () =>
+            new Response(
+                JSON.stringify({
+                    candidates: [{content: {parts: [{text: "Gemini refined copy"}]}}],
+                    usageMetadata: {promptTokenCount: 120, candidatesTokenCount: 30},
+                }),
+                {status: 200},
+            ),
+    });
+    const gRes = await gemini.generate({systemPrompt: "sys", userPrompt: "hello"});
+    assert.equal(gRes.text, "Gemini refined copy");
+    assert.equal(gRes.promptTokens, 120);
+
+    const openai = createOpenAiProvider({
+        apiKey: "oa-test",
+        fetchImpl: async () =>
+            new Response(
+                JSON.stringify({
+                    choices: [{message: {content: "OpenAI refined copy"}}],
+                    usage: {prompt_tokens: 90, completion_tokens: 25},
+                }),
+                {status: 200},
+            ),
+    });
+    const oRes = await openai.generate({systemPrompt: "sys", userPrompt: "hello"});
+    assert.equal(oRes.text, "OpenAI refined copy");
+
+    const anthropic = createAnthropicProvider({
+        apiKey: "an-test",
+        fetchImpl: async () =>
+            new Response(
+                JSON.stringify({
+                    content: [{type: "text", text: "Claude refined copy"}],
+                    usage: {input_tokens: 110, output_tokens: 28},
+                }),
+                {status: 200},
+            ),
+    });
+    const aRes = await anthropic.generate({systemPrompt: "sys", userPrompt: "hello"});
+    assert.equal(aRes.text, "Claude refined copy");
+
+    const fallback = createLlmProviderFromEnv({});
+    assert.equal(fallback.provider, "local");
+
+    // End-to-end /v1/rooms/:id/ask-ai with custom Gemini provider
+    const app = await createCloudServer({
+        jwtSecret: "ask-ai-test-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+        llmProvider: gemini,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        const authRes = await fetch(`${bound.url}/v1/rooms/ask-room/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+        });
+        const {token} = (await authRes.json()) as {token: string};
+
+        const askRes = await fetch(`${bound.url}/v1/rooms/ask-room/ask-ai`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${token}`},
+            body: JSON.stringify({
+                prompt: "Make this headline punchier",
+                originalText: "Old headline",
+                documentText: "Old headline\nMore details.",
+            }),
+        });
+        assert.equal(askRes.status, 201);
+        const data = (await askRes.json()) as {
+            proposal: {proposedText: string; originalText: string; status: string};
+            run: {status: string; promptTokens: number; completionTokens: number};
+            provider: string;
+        };
+        assert.equal(data.provider, "gemini");
+        assert.equal(data.proposal.proposedText, "Gemini refined copy");
+        assert.equal(data.proposal.originalText, "Old headline");
+        assert.equal(data.proposal.status, "pending");
+        assert.equal(data.run.status, "awaiting_review");
+        assert.equal(data.run.promptTokens, 120);
+        // Lease was automatically released after completion
+        assert.equal(app.leases.list().length, 0);
+    } finally {
         await app.close();
     }
 });
