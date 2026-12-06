@@ -617,6 +617,38 @@ export class DocSyncWidgetController {
         return data.proposal;
     }
 
+    /** Invoke server-side autonomous Ask AI (`POST /v1/rooms/:id/ask-ai`) to generate a Track-Changes proposal. */
+    async askAi(
+        prompt: string,
+        options: {originalText?: string; anchor?: WidgetAnchorRange | null; range?: {from: number; to: number} | null} = {},
+    ): Promise<WidgetProposal> {
+        if (!this.serverUrl) throw new Error("Ask AI requires serverUrl");
+        const headers = await this.buildAuthHeaders(true);
+        const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/ask-ai`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+                prompt,
+                originalText: options.originalText ?? "",
+                documentText: this.state.text,
+                anchor: options.anchor ?? null,
+                range: options.range ?? null,
+            }),
+        });
+        if (!res.ok) {
+            const err = (await res.json().catch(() => ({}))) as {message?: string};
+            throw new Error(err.message ?? `Ask AI failed (${res.status})`);
+        }
+        const data = (await res.json()) as {proposal: WidgetProposal};
+        const exists = this.state.proposals.some(p => p.id === data.proposal.id);
+        this.patchState({
+            proposals: exists
+                ? this.state.proposals.map(p => (p.id === data.proposal.id ? data.proposal : p))
+                : [data.proposal, ...this.state.proposals],
+        });
+        return data.proposal;
+    }
+
     disconnect(): void {
         this.stopEventStream();
         if (this.unsubscribeClient) {

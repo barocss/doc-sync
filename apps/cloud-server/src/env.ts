@@ -1,4 +1,4 @@
-import {QuotaEnforcer} from "../../../packages/doc-sync/src/server/index.ts";
+import {QuotaEnforcer, createLlmProviderFromEnv} from "../../../packages/doc-sync/src/server/index.ts";
 import type {PlanTier, StaticTokenGrant} from "../../../packages/doc-sync/src/server/index.ts";
 import type {CloudServerOptions, TenantApiKeyConfig} from "./server.ts";
 
@@ -50,6 +50,7 @@ export function parseCloudServerEnv(env: Readonly<Record<string, string | undefi
     const stripeWebhookSecret = env.STRIPE_WEBHOOK_SECRET?.trim() || undefined;
     const stripePriceToPlan = parsePriceMap(env.STRIPE_PRICE_MAP);
     const stripePortalUrl = env.STRIPE_PORTAL_URL?.trim() || undefined;
+    const llmProvider = createLlmProviderFromEnv(env);
     const defaultPlanRaw = env.DOC_SYNC_DEFAULT_PLAN?.trim();
     const compactEvery = env.COMPACT_EVERY ? Number(env.COMPACT_EVERY) : 64;
 
@@ -75,6 +76,7 @@ export function parseCloudServerEnv(env: Readonly<Record<string, string | undefi
             stripeWebhookSecret,
             stripePriceToPlan,
             stripePortalUrl,
+            llmProvider,
             compactEvery,
         },
     };
