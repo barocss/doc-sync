@@ -38,6 +38,8 @@ test(
         let revokedKeyRaw = "";
         let createdThreadId = "";
         let createdSubId = "";
+        let createdProposalId = "";
+        let createdRunId = "";
 
         // ---- Phase 1: Boot first cloud-server instance against real Postgres 16 ----
         const app1 = await createCloudServer({
@@ -158,6 +160,34 @@ test(
                 headers: {cookie: sessionCookie},
             });
             assert.equal(revokeRes.status, 200);
+
+            // 7. Create durable AI proposal and AI agent run in Postgres 16
+            const propRes = await fetch(`${bound1.url}/v1/rooms/${encodeURIComponent(roomId)}/proposals`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: `Bearer ${roomJwt}`},
+                body: JSON.stringify({
+                    model: "gemini-2.5-pro",
+                    originalText: "PostgreSQL 16!",
+                    proposedText: "PostgreSQL 16 (Durable AI SaaS)!",
+                    rationale: "Persist AI proposals across restart",
+                    confidence: 0.95,
+                }),
+            });
+            assert.equal(propRes.status, 201);
+            createdProposalId = ((await propRes.json()) as {proposal: {id: string}}).proposal.id;
+
+            const runRes = await fetch(`${bound1.url}/v1/rooms/${encodeURIComponent(roomId)}/agent-runs`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: `Bearer ${roomJwt}`},
+                body: JSON.stringify({model: "gemini-2.5-pro", task: "PG16 durability check"}),
+            });
+            assert.equal(runRes.status, 201);
+            createdRunId = ((await runRes.json()) as {run: {id: string}}).run.id;
+            await fetch(`${bound1.url}/v1/rooms/${encodeURIComponent(roomId)}/agent-runs/${encodeURIComponent(createdRunId)}`, {
+                method: "PATCH",
+                headers: {"content-type": "application/json", authorization: `Bearer ${roomJwt}`},
+                body: JSON.stringify({status: "completed", promptTokens: 512, completionTokens: 128, costUsd: 0.0025}),
+            });
         } finally {
             await app1.close();
         }
@@ -232,7 +262,28 @@ test(
             assert.equal(recoveredThread.comments[1].body, "Verified across restart!");
             assert.deepEqual(recoveredThread.anchor, {anchor: "sel:0", focus: "sel:9"});
 
-            // 6. Audit logs survived restart
+            // 6. AI proposals and AI agent runs survived cold server restart in Postgres 16
+            const propsAfterRes = await fetch(`${bound2.url}/v1/rooms/${encodeURIComponent(roomId)}/proposals`, {
+                headers: {authorization: `Bearer ${roomJwt2}`},
+            });
+            assert.equal(propsAfterRes.status, 200);
+            const {proposals} = (await propsAfterRes.json()) as {proposals: Array<{id: string; proposedText: string; status: string}>};
+            const recoveredProposal = proposals.find(p => p.id === createdProposalId);
+            assert.ok(recoveredProposal, "AI proposal should survive restart in Postgres");
+            assert.equal(recoveredProposal.proposedText, "PostgreSQL 16 (Durable AI SaaS)!");
+            assert.equal(recoveredProposal.status, "pending");
+
+            const runsAfterRes = await fetch(`${bound2.url}/v1/rooms/${encodeURIComponent(roomId)}/agent-runs`, {
+                headers: {authorization: `Bearer ${roomJwt2}`},
+            });
+            assert.equal(runsAfterRes.status, 200);
+            const {runs} = (await runsAfterRes.json()) as {runs: Array<{id: string; promptTokens: number; status: string}>};
+            const recoveredRun = runs.find(r => r.id === createdRunId);
+            assert.ok(recoveredRun, "AI agent run should survive restart in Postgres");
+            assert.equal(recoveredRun.promptTokens, 512);
+            assert.equal(recoveredRun.status, "completed");
+
+            // 7. Audit logs survived restart
             const auditRes = await fetch(`${bound2.url}/v1/audit-logs?limit=50`, {headers: {cookie: sessionCookie}});
             assert.equal(auditRes.status, 200);
             const {entries} = (await auditRes.json()) as {entries: Array<{action: string}>};
