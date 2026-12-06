@@ -16,6 +16,7 @@ import {
     MemoryProposalStore,
     MemoryStorageAdapter,
     MemoryThreadStore,
+    MemoryVersionStore,
     PostgresAgentRunStore,
     PostgresApiKeyStore,
     PostgresAuditLogStore,
@@ -23,6 +24,7 @@ import {
     PostgresRoomEventBridge,
     PostgresStorageAdapter,
     PostgresThreadStore,
+    PostgresVersionStore,
     PostgresWebhookOutbox,
     QuotaEnforcer,
     RoomEventBus,
@@ -64,6 +66,7 @@ import type {
     StorageAdapter,
     ThreadStatus,
     ThreadStore,
+    VersionStore,
     WebhookEventType,
     WebhookSubscription,
 } from "../../../packages/doc-sync/src/server/index.ts";
@@ -118,6 +121,8 @@ export interface CloudServerOptions {
     leases?: LeaseManager;
     /** Optional AgentRunStore for AI run telemetry & Kill-Switch cancellation. */
     agentRuns?: AgentRunStore;
+    /** Optional VersionStore for named time-travel snapshots (defaults to PostgresVersionStore when databaseUrl is set). */
+    versions?: VersionStore;
     /** Optional RoomEventBus for live SSE room event streaming (`GET /v1/rooms/:id/events`). */
     roomEvents?: RoomEventBus;
     /** Optional LLM provider for autonomous `POST /v1/rooms/:id/ask-ai` (defaults to local fallback). */
@@ -153,6 +158,7 @@ export interface CloudServerHandle {
     readonly proposals: ProposalStore;
     readonly leases: LeaseManager;
     readonly agentRuns: AgentRunStore;
+    readonly versions: VersionStore;
     readonly roomEvents: RoomEventBus;
     readonly webhooks: WebhookDispatcher;
     readonly apiKeyStore: ApiKeyStore;
@@ -353,6 +359,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     let proposals: ProposalStore = options.proposals ?? new MemoryProposalStore();
     const leases = options.leases ?? new LeaseManager();
     let agentRuns: AgentRunStore = options.agentRuns ?? new MemoryAgentRunStore();
+    let versions: VersionStore = options.versions ?? new MemoryVersionStore();
     const roomEvents = options.roomEvents ?? new RoomEventBus();
     const llmProvider = options.llmProvider ?? createLocalFallbackProvider();
     const sseClients = new Set<ServerResponse>();
@@ -386,6 +393,11 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             const pgRuns = new PostgresAgentRunStore({sql: pg.sql});
             await pgRuns.ensureSchema();
             agentRuns = pgRuns;
+        }
+        if (!options.versions) {
+            const pgVersions = new PostgresVersionStore({sql: pg.sql});
+            await pgVersions.ensureSchema();
+            versions = pgVersions;
         }
         if (!options.apiKeyStore) {
             const pgKeys = new PostgresApiKeyStore({sql: pg.sql});
@@ -466,6 +478,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             proposals,
             leases,
             agentRuns,
+            versions,
             roomEvents,
             llmProvider,
             sseClients,
@@ -508,6 +521,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         proposals,
         leases,
         agentRuns,
+        versions,
         roomEvents,
         webhooks,
         apiKeyStore,
@@ -555,6 +569,7 @@ interface HttpContext {
     proposals: ProposalStore;
     leases: LeaseManager;
     agentRuns: AgentRunStore;
+    versions: VersionStore;
     roomEvents: RoomEventBus;
     llmProvider: LlmProvider;
     sseClients: Set<ServerResponse>;
@@ -702,6 +717,84 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
         sendJson(res, 200, {buckets, liveConnections});
         return;
+    }
+
+    const versionsListMatch = /^\/v1\/rooms\/([^/]+)\/versions$/.exec(url.pathname);
+    const versionRestoreMatch = /^\/v1\/rooms\/([^/]+)\/versions\/([^/]+)\/restore$/.exec(url.pathname);
+    if (versionsListMatch || versionRestoreMatch) {
+        const roomId = decodeURIComponent((versionsListMatch ?? versionRestoreMatch)![1]);
+        try {
+            const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+
+            if (versionsListMatch && req.method === "GET") {
+                const limitParam = url.searchParams.get("limit");
+                const limit = limitParam ? Number(limitParam) : 30;
+                const list = await ctx.versions.listVersions(resolved.scopedRoomId, {
+                    limit: Number.isFinite(limit) ? limit : 30,
+                });
+                sendJson(res, 200, {versions: list});
+                return;
+            }
+
+            if (versionsListMatch && req.method === "POST") {
+                const raw = await readJsonBody(req, 128 * 1024);
+                if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                    throw new HttpError(400, "invalid_body", "Version snapshot payload must be a JSON object");
+                }
+                const body = raw as Record<string, unknown>;
+                const author = resolved.actor ?? (typeof body.author === "string" && body.author.trim() ? body.author.trim() : "anonymous");
+                const version = await ctx.versions.createVersion({
+                    roomId: resolved.scopedRoomId,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    label: typeof body.label === "string" ? body.label : undefined,
+                    text: typeof body.text === "string" ? body.text : "",
+                    author,
+                    isAgent: typeof body.isAgent === "boolean" ? body.isAgent : author.startsWith("agent-"),
+                    proposalId: typeof body.proposalId === "string" ? body.proposalId : null,
+                });
+                await ctx.auditLog.record({
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    actor: author,
+                    action: "version.created",
+                    targetId: version.id,
+                    metadata: {roomId, label: version.label},
+                });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "version.created", {version});
+                sendJson(res, 201, {version});
+                return;
+            }
+
+            if (versionRestoreMatch && req.method === "POST") {
+                const versionId = decodeURIComponent(versionRestoreMatch[2]);
+                const version = await ctx.versions.getVersion(resolved.scopedRoomId, versionId);
+                if (!version) {
+                    throw new HttpError(404, "version_not_found", `Version "${versionId}" not found in room "${roomId}"`);
+                }
+                const actor = resolved.actor ?? "reviewer";
+                await ctx.auditLog.record({
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    actor,
+                    action: "version.restored",
+                    targetId: version.id,
+                    metadata: {roomId, label: version.label},
+                });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "version.restored", {version, restoredBy: actor});
+                sendJson(res, 200, {version, restoredText: version.text});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+            return;
+        }
     }
 
     const askAiMatch = /^\/v1\/rooms\/([^/]+)\/ask-ai$/.exec(url.pathname);
