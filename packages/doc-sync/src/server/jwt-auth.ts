@@ -1,5 +1,5 @@
 import {extractBearerToken} from "./guard.ts";
-import type {AuthContext, AuthRequest, Authenticator, DocumentRole} from "./guard.ts";
+import type {AgentPolicy, AuthContext, AuthRequest, Authenticator, DocumentRole} from "./guard.ts";
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder();
@@ -29,6 +29,8 @@ export interface RoomJwtClaims {
     exp: number;
     /** Optional unique token identifier. */
     jti?: string;
+    /** Optional AI agent least-privilege guardrail policy. */
+    agentPolicy?: AgentPolicy;
 }
 
 export interface SignRoomJwtOptions {
@@ -54,6 +56,8 @@ export interface SignRoomJwtOptions {
     nowSec?: number;
     /** Optional unique token identifier (`jti`). */
     jti?: string;
+    /** Optional AI agent least-privilege guardrail policy embedded in the Room JWT. */
+    agentPolicy?: AgentPolicy;
 }
 
 export interface VerifyRoomJwtOptions {
@@ -147,6 +151,7 @@ export async function signRoomJwt(options: SignRoomJwtOptions): Promise<{
         iat,
         exp,
         ...(options.jti ? {jti: options.jti} : {}),
+        ...(options.agentPolicy ? {agentPolicy: options.agentPolicy} : {}),
     };
 
     const encodedHeader = bytesToBase64Url(UTF8_ENCODER.encode(JSON.stringify(header)));
@@ -235,6 +240,9 @@ export async function verifyRoomJwt(token: string, options: VerifyRoomJwtOptions
         iat: p.iat,
         exp: p.exp,
         ...(typeof p.jti === "string" ? {jti: p.jti} : {}),
+        ...(p.agentPolicy && typeof p.agentPolicy === "object" && !Array.isArray(p.agentPolicy)
+            ? {agentPolicy: p.agentPolicy as AgentPolicy}
+            : {}),
     };
 }
 
@@ -257,13 +265,18 @@ export function createJwtAuthenticator(options: VerifyRoomJwtOptions): Authentic
 
             if (claims.rid !== "*" && claims.rid !== req.docId) return null;
 
+            const effectiveRoles = claims.agentPolicy?.mode === "propose_only"
+                ? new Set<DocumentRole>(claims.roles.filter(r => r !== "write" && r !== "admin"))
+                : new Set<DocumentRole>(claims.roles);
+            if (effectiveRoles.size === 0) effectiveRoles.add("read");
             return {
                 actor: claims.sub,
                 docId: req.docId,
-                roles: new Set<DocumentRole>(claims.roles),
+                roles: effectiveRoles,
                 tenantId: claims.tid,
                 projectId: claims.pid,
                 scopedDocId: formatScopedDocId(claims.tid, claims.pid, req.docId),
+                ...(claims.agentPolicy ? {agentPolicy: claims.agentPolicy} : {}),
             };
         },
     };

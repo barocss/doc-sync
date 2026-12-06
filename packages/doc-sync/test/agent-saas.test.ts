@@ -5,10 +5,12 @@ import {
     LeaseManager,
     MemoryProposalStore,
     PostgresProposalStore,
+    QuotaEnforcer,
     WebhookDispatcher,
     createAgentParticipant,
     createAnthropicProvider,
     createGeminiProvider,
+    createJwtAuthenticator,
     createLlmProviderFromEnv,
     createOpenAiProvider,
 } from "../src/server/index.ts";
@@ -598,6 +600,100 @@ test("Zero-dep LLM adapters (Gemini, OpenAI, Anthropic, env auto-select) and POS
         assert.equal(data.run.promptTokens, 120);
         // Lease was automatically released after completion
         assert.equal(app.leases.list().length, 0);
+    } finally {
+        await app.close();
+    }
+});
+
+test("AI guardrails enforce propose_only JWT policy, allowedSections, per-tenant AI USD budget cap (402), and 1-click proposal revert", async () => {
+    const quota = new QuotaEnforcer({
+        defaultPlan: "free",
+        plans: {acme: {plan: "free", maxMonthlyAiCostUsd: 0.005}},
+    });
+    const app = await createCloudServer({
+        jwtSecret: "guardrail-jwt-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+        quota,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        // 1. Mint propose_only + allowedSections Room JWT for an AI agent
+        const authRes = await fetch(`${bound.url}/v1/rooms/policy-doc/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({
+                actor: "agent-sandboxed",
+                roles: ["read", "write"],
+                agentPolicy: {mode: "propose_only", allowedSections: ["summary"]},
+            }),
+        });
+        assert.equal(authRes.status, 200);
+        const {token: agentToken} = (await authRes.json()) as {token: string};
+
+        // Authenticator strips direct write role when mode === "propose_only"
+        const verifier = createJwtAuthenticator({secret: "guardrail-jwt-secret", issuer: "doc-sync-cloud"});
+        const authCtx = await verifier.authenticate({authorization: `Bearer ${agentToken}`, docId: "policy-doc"});
+        assert.equal(authCtx?.roles.has("write"), false);
+        assert.equal(authCtx?.roles.has("read"), true);
+
+        // Lease allowed on "summary", blocked (403) on "legal-terms"
+        const okLease = await fetch(`${bound.url}/v1/rooms/policy-doc/leases`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agentToken}`},
+            body: JSON.stringify({sectionId: "summary"}),
+        });
+        assert.equal(okLease.status, 201);
+
+        const blockedLease = await fetch(`${bound.url}/v1/rooms/policy-doc/leases`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agentToken}`},
+            body: JSON.stringify({sectionId: "legal-terms"}),
+        });
+        assert.equal(blockedLease.status, 403);
+
+        // 2. Agent submits proposal -> human accepts -> human 1-click reverts
+        const propRes = await fetch(`${bound.url}/v1/rooms/policy-doc/proposals`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agentToken}`},
+            body: JSON.stringify({originalText: "v1 clause", proposedText: "v2 AI clause", rationale: "Tighten clause"}),
+        });
+        assert.equal(propRes.status, 201);
+        const {proposal} = (await propRes.json()) as {proposal: {id: string}};
+
+        const acceptRes = await fetch(`${bound.url}/v1/rooms/policy-doc/proposals/${encodeURIComponent(proposal.id)}/accept`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agentToken}`},
+            body: JSON.stringify({reviewer: "alice"}),
+        });
+        assert.equal(acceptRes.status, 200);
+
+        const revertRes = await fetch(`${bound.url}/v1/rooms/policy-doc/proposals/${encodeURIComponent(proposal.id)}/revert`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agentToken}`},
+            body: JSON.stringify({reviewer: "alice", note: "Restore original wording"}),
+        });
+        assert.equal(revertRes.status, 200);
+        const reverted = (await revertRes.json()) as {
+            proposal: {status: string};
+            revertPatch: {removeText: string; restoreText: string};
+        };
+        assert.equal(reverted.proposal.status, "reverted");
+        assert.equal(reverted.revertPatch.removeText, "v2 AI clause");
+        assert.equal(reverted.revertPatch.restoreText, "v1 clause");
+
+        // 3. Per-tenant AI USD budget cap triggers 402 ai_budget_exceeded once spent >= $0.005
+        const run1 = await app.agentRuns.startRun({roomId: "acme:docs:policy-doc", tenantId: "acme", projectId: "docs", agentId: "agent-sandboxed"});
+        await app.agentRuns.updateRun("acme:docs:policy-doc", run1.id, {status: "completed", costUsd: 0.006});
+
+        const overBudgetAsk = await fetch(`${bound.url}/v1/rooms/policy-doc/ask-ai`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${agentToken}`},
+            body: JSON.stringify({prompt: "Draft another section"}),
+        });
+        assert.equal(overBudgetAsk.status, 402);
+        const overBody = (await overBudgetAsk.json()) as {error: string};
+        assert.equal(overBody.error, "ai_budget_exceeded");
     } finally {
         await app.close();
     }
