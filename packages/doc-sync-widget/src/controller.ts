@@ -183,6 +183,7 @@ export class DocSyncWidgetController {
 
     private client: Client | null = null;
     private unsubscribeClient: (() => void) | null = null;
+    private eventSource: {close(): void} | null = null;
     private activeToken: string | undefined;
     private state: WidgetState;
     private readonly listeners = new Set<(state: WidgetState) => void>();
@@ -340,6 +341,9 @@ export class DocSyncWidgetController {
         if (this.serverUrl && this.features.has("proposals")) {
             void this.refreshProposals().catch(() => undefined);
             void this.refreshLeases().catch(() => undefined);
+        }
+        if (this.serverUrl && (this.features.has("threads") || this.features.has("proposals"))) {
+            void this.startEventStream().catch(() => undefined);
         }
     }
 
@@ -614,6 +618,7 @@ export class DocSyncWidgetController {
     }
 
     disconnect(): void {
+        this.stopEventStream();
         if (this.unsubscribeClient) {
             this.unsubscribeClient();
             this.unsubscribeClient = null;
@@ -623,6 +628,94 @@ export class DocSyncWidgetController {
             this.client = null;
         }
         this.patchState({status: "disconnected", peers: []});
+    }
+
+    /** Apply a room-scoped SSE event (`proposal.*`, `lease.*`, `thread.*`) directly into widget state. */
+    handleRoomEvent(type: string, data: Record<string, unknown>): void {
+        if (type === "proposal.created" || type === "proposal.accepted" || type === "proposal.rejected" || type === "proposal.reverted") {
+            const p = data.proposal as WidgetProposal | undefined;
+            if (!p?.id) return;
+            const exists = this.state.proposals.some(item => item.id === p.id);
+            const next = exists
+                ? this.state.proposals.map(item => (item.id === p.id ? p : item))
+                : [p, ...this.state.proposals];
+            this.patchState({proposals: next});
+            return;
+        }
+        if (type === "lease.acquired") {
+            const l = data.lease as WidgetLease | undefined;
+            if (!l?.id) return;
+            const exists = this.state.leases.some(item => item.id === l.id);
+            const next = exists
+                ? this.state.leases.map(item => (item.id === l.id ? l : item))
+                : [...this.state.leases, l];
+            this.patchState({leases: next});
+            return;
+        }
+        if (type === "lease.released") {
+            const leaseId = typeof data.leaseId === "string" ? data.leaseId : "";
+            if (!leaseId) return;
+            this.patchState({leases: this.state.leases.filter(item => item.id !== leaseId)});
+            return;
+        }
+        if (type === "thread.created" || type === "thread.updated") {
+            const t = data.thread as WidgetThread | undefined;
+            if (!t?.id) return;
+            const exists = this.state.threads.some(item => item.id === t.id);
+            const next = exists
+                ? this.state.threads.map(item => (item.id === t.id ? t : item))
+                : [...this.state.threads, t];
+            this.patchState({threads: next});
+            return;
+        }
+        if (type === "comment.created") {
+            const threadId = typeof data.threadId === "string" ? data.threadId : "";
+            const comment = data.comment as WidgetComment | undefined;
+            if (!threadId || !comment?.id) return;
+            const next = this.state.threads.map(t => {
+                if (t.id !== threadId) return t;
+                if (t.comments.some(c => c.id === comment.id)) return t;
+                return {...t, comments: [...t.comments, comment]};
+            });
+            this.patchState({threads: next});
+        }
+    }
+
+    private async startEventStream(): Promise<void> {
+        if (typeof EventSource === "undefined" || !this.serverUrl) return;
+        this.stopEventStream();
+        const token = this.activeToken || (this.authEndpoint || this.staticToken ? await this.resolveToken().catch(() => "") : "");
+        const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+        const es = new EventSource(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/events${qs}`);
+        const eventTypes = [
+            "proposal.created",
+            "proposal.accepted",
+            "proposal.rejected",
+            "proposal.reverted",
+            "lease.acquired",
+            "lease.released",
+            "thread.created",
+            "comment.created",
+            "thread.updated",
+        ];
+        for (const evType of eventTypes) {
+            es.addEventListener(evType, raw => {
+                try {
+                    const parsed = JSON.parse((raw as MessageEvent).data) as {data?: Record<string, unknown>};
+                    if (parsed.data) this.handleRoomEvent(evType, parsed.data);
+                } catch {
+                    // Ignore malformed event payloads.
+                }
+            });
+        }
+        this.eventSource = es;
+    }
+
+    private stopEventStream(): void {
+        if (this.eventSource) {
+            this.eventSource.close();
+            this.eventSource = null;
+        }
     }
 
     private async buildAuthHeaders(json = false): Promise<Record<string, string>> {
