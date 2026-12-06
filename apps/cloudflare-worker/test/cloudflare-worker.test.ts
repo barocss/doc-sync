@@ -11,6 +11,7 @@ import type {
     CfDurableObjectStorageListOptions,
     CfDurableObjectTransaction,
     CfWebSocket,
+    CfWorkerEnv,
 } from "../src/cf-types.ts";
 import {DurableObjectStorageAdapter} from "../src/do-storage.ts";
 import worker, {DEFAULT_WORKER_SCHEMA, DocSyncRoomDurableObject, resolveRoomIdFromUrl} from "../src/index.ts";

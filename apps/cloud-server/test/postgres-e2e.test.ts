@@ -85,7 +85,6 @@ test(
             const alice = new Client({
                 schema: DEFAULT_CLOUD_SCHEMA,
                 actor: "alice",
-                docId: roomId,
                 transport: transport1,
             });
             alice.connect();
@@ -237,7 +236,6 @@ test(
             const bob = new Client({
                 schema: DEFAULT_CLOUD_SCHEMA,
                 actor: "bob",
-                docId: roomId,
                 transport: transport2,
             });
             bob.connect();
