@@ -9,6 +9,8 @@ export interface PlanQuota {
     maxMonthlyRooms: number;
     maxWebhooks: number;
     maxThreadsPerRoom: number;
+    /** Monthly AI Agent LLM spend cap in USD (Infinity for enterprise). */
+    maxMonthlyAiCostUsd: number;
 }
 
 export const PLAN_QUOTAS: Readonly<Record<PlanTier, Readonly<PlanQuota>>> = Object.freeze({
@@ -18,6 +20,7 @@ export const PLAN_QUOTAS: Readonly<Record<PlanTier, Readonly<PlanQuota>>> = Obje
         maxMonthlyRooms: 50,
         maxWebhooks: 1,
         maxThreadsPerRoom: 50,
+        maxMonthlyAiCostUsd: 1,
     }),
     starter: Object.freeze({
         plan: "starter",
@@ -25,6 +28,7 @@ export const PLAN_QUOTAS: Readonly<Record<PlanTier, Readonly<PlanQuota>>> = Obje
         maxMonthlyRooms: 500,
         maxWebhooks: 5,
         maxThreadsPerRoom: 500,
+        maxMonthlyAiCostUsd: 25,
     }),
     pro: Object.freeze({
         plan: "pro",
@@ -32,6 +36,7 @@ export const PLAN_QUOTAS: Readonly<Record<PlanTier, Readonly<PlanQuota>>> = Obje
         maxMonthlyRooms: 5_000,
         maxWebhooks: 25,
         maxThreadsPerRoom: 5_000,
+        maxMonthlyAiCostUsd: 250,
     }),
     enterprise: Object.freeze({
         plan: "enterprise",
@@ -39,6 +44,7 @@ export const PLAN_QUOTAS: Readonly<Record<PlanTier, Readonly<PlanQuota>>> = Obje
         maxMonthlyRooms: Number.POSITIVE_INFINITY,
         maxWebhooks: Number.POSITIVE_INFINITY,
         maxThreadsPerRoom: Number.POSITIVE_INFINITY,
+        maxMonthlyAiCostUsd: Number.POSITIVE_INFINITY,
     }),
 });
 
@@ -49,6 +55,7 @@ export interface QuotaStatus {
         maxMonthlyRooms: number | null;
         maxWebhooks: number | null;
         maxThreadsPerRoom: number | null;
+        maxMonthlyAiCostUsd: number | null;
     };
     usage: {
         liveConnections: number;
@@ -84,6 +91,7 @@ function resolveQuota(entry: PlanTier | Partial<PlanQuota>, fallbackTier: PlanTi
         maxMonthlyRooms: entry.maxMonthlyRooms ?? base.maxMonthlyRooms,
         maxWebhooks: entry.maxWebhooks ?? base.maxWebhooks,
         maxThreadsPerRoom: entry.maxThreadsPerRoom ?? base.maxThreadsPerRoom,
+        maxMonthlyAiCostUsd: entry.maxMonthlyAiCostUsd ?? base.maxMonthlyAiCostUsd,
     };
 }
 
@@ -164,6 +172,18 @@ export class QuotaEnforcer {
         }
     }
 
+    /** Throw `GuardError(402, "ai_budget_exceeded")` when tenant monthly AI LLM spend reaches its plan cap. */
+    assertAiBudgetAllowed(tenantId: string, currentSpentUsd: number): void {
+        const quota = this.getQuota(tenantId);
+        if (Number.isFinite(quota.maxMonthlyAiCostUsd) && currentSpentUsd >= quota.maxMonthlyAiCostUsd) {
+            throw new GuardError(
+                402,
+                "ai_budget_exceeded",
+                `Tenant "${tenantId}" (${quota.plan}) reached monthly AI budget cap ($${quota.maxMonthlyAiCostUsd.toFixed(2)})`,
+            );
+        }
+    }
+
     /** Compute JSON-serializable quota usage and remaining capacity for Channel Desk. */
     status(tenantId: string, projectId: string): QuotaStatus {
         const quota = this.getQuota(tenantId);
@@ -182,6 +202,7 @@ export class QuotaEnforcer {
                 maxMonthlyRooms: maxRooms,
                 maxWebhooks: normalizeLimit(quota.maxWebhooks),
                 maxThreadsPerRoom: normalizeLimit(quota.maxThreadsPerRoom),
+                maxMonthlyAiCostUsd: normalizeLimit(quota.maxMonthlyAiCostUsd),
             },
             usage: {
                 liveConnections,

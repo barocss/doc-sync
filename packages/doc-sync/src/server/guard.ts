@@ -3,6 +3,13 @@ import type {Ack, Change, Presence} from "../sync/protocol.ts";
 /** Document-level authorization roles for server endpoints. */
 export type DocumentRole = "read" | "write" | "admin";
 
+export type AgentPolicy = {
+    /** `"propose_only"` restricts direct CRDT edits and forces Track-Changes proposals. */
+    mode?: "propose_only" | "direct_edit";
+    /** Optional allowlist of section IDs this agent may acquire leases on. */
+    allowedSections?: readonly string[];
+};
+
 export type AuthContext = {
     actor: string;
     docId: string;
@@ -13,6 +20,8 @@ export type AuthContext = {
     projectId?: string;
     /** Optional tenant-scoped storage/hub key (`tenantId:projectId:docId`). */
     scopedDocId?: string;
+    /** Optional AI agent least-privilege guardrail policy. */
+    agentPolicy?: AgentPolicy;
 };
 
 export type AuthRequest = {
@@ -33,7 +42,7 @@ export type StaticTokenGrant = {
     roles: readonly DocumentRole[];
 };
 
-export type GuardStatus = 400 | 401 | 403 | 413 | 429;
+export type GuardStatus = 400 | 401 | 402 | 403 | 413 | 429;
 
 export class GuardError extends Error {
     readonly status: GuardStatus;

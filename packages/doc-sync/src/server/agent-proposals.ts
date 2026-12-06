@@ -1,7 +1,7 @@
 import type {SqlExecutor} from "./postgres-storage.ts";
 import type {AnchorRange} from "./threads.ts";
 
-export type ProposalStatus = "pending" | "accepted" | "rejected" | "superseded";
+export type ProposalStatus = "pending" | "accepted" | "rejected" | "superseded" | "reverted";
 export type ProposalOperation = "insert" | "replace" | "delete";
 
 export interface ProposalRecord {
@@ -66,6 +66,11 @@ export interface ProposalStore {
         roomId: string,
         proposalId: string,
         decision: "accepted" | "rejected",
+        input: ReviewProposalInput,
+    ): Promise<ProposalRecord>;
+    revertProposal(
+        roomId: string,
+        proposalId: string,
         input: ReviewProposalInput,
     ): Promise<ProposalRecord>;
 }
@@ -163,6 +168,22 @@ export class MemoryProposalStore implements ProposalStore {
         existing.reviewedBy = input.reviewer.trim() || "reviewer";
         existing.reviewedAt = now;
         existing.reviewNote = input.note?.trim() || null;
+        return cloneProposal(existing);
+    }
+
+    async revertProposal(roomId: string, proposalId: string, input: ReviewProposalInput): Promise<ProposalRecord> {
+        const key = `${roomId}::${proposalId}`;
+        const existing = this.proposals.get(key);
+        if (!existing) throw new Error(`Proposal "${proposalId}" not found in room "${roomId}"`);
+        if (existing.status !== "accepted") {
+            throw new Error(`Only accepted proposals can be reverted (current status: ${existing.status})`);
+        }
+        const now = this.now();
+        existing.status = "reverted";
+        existing.updatedAt = now;
+        existing.reviewedBy = input.reviewer.trim() || "reviewer";
+        existing.reviewedAt = now;
+        existing.reviewNote = input.note?.trim() || "Reverted accepted AI edit";
         return cloneProposal(existing);
     }
 }
@@ -342,6 +363,28 @@ export class PostgresProposalStore implements ProposalStore {
         );
         if (!res.rows[0]) {
             throw new Error(`Proposal "${proposalId}" could not be transitioned from pending`);
+        }
+        return rowToProposal(res.rows[0]);
+    }
+
+    async revertProposal(roomId: string, proposalId: string, input: ReviewProposalInput): Promise<ProposalRecord> {
+        const existing = await this.getProposal(roomId, proposalId);
+        if (!existing) throw new Error(`Proposal "${proposalId}" not found in room "${roomId}"`);
+        if (existing.status !== "accepted") {
+            throw new Error(`Only accepted proposals can be reverted (current status: ${existing.status})`);
+        }
+        const now = this.now();
+        const reviewer = input.reviewer.trim() || "reviewer";
+        const note = input.note?.trim() || "Reverted accepted AI edit";
+        const res = await this.sql.query<ProposalRow>(
+            `UPDATE ${this.table}
+             SET status = 'reverted', updated_at = $3, reviewed_by = $4, reviewed_at = $3, review_note = $5
+             WHERE room_id = $1 AND id = $2 AND status = 'accepted'
+             RETURNING *`,
+            [roomId, proposalId, now, reviewer, note],
+        );
+        if (!res.rows[0]) {
+            throw new Error(`Proposal "${proposalId}" could not be reverted`);
         }
         return rowToProposal(res.rows[0]);
     }
