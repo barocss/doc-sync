@@ -406,7 +406,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     } else if (options.databaseUrl) {
         const pg = await createPostgresExecutor(options.databaseUrl);
         closePool = pg.close;
-        const pgAdapter = new PostgresStorageAdapter({sql: pg.sql});
+        const pgAdapter = new PostgresStorageAdapter({sql: pg.sql, advisoryLocks: true});
         await pgAdapter.ensureSchema();
         storage = pgAdapter;
         storageKind = "postgres";
