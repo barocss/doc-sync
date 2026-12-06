@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
     LeaseConflictError,
     LeaseManager,
+    MemoryAgentRunStore,
+    MemoryAuditLogStore,
     MemoryProposalStore,
+    MemoryThreadStore,
     PostgresProposalStore,
     PostgresRoomEventBridge,
     QuotaEnforcer,
@@ -15,8 +18,10 @@ import {
     createJwtAuthenticator,
     createLlmProviderFromEnv,
     createOpenAiProvider,
+    formatAuditLogsCsv,
+    runAgentPipeline,
 } from "../src/server/index.ts";
-import type {PgNotifyClient, SqlExecutor} from "../src/server/index.ts";
+import type {LlmProvider, PgNotifyClient, SqlExecutor} from "../src/server/index.ts";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
 
 test("MemoryProposalStore manages AI track-changes proposals and prevents double-review", async () => {
@@ -735,7 +740,14 @@ test("PostgresRoomEventBridge fans out events across sibling pods and deduplicat
 });
 
 test("SaaS load benchmark harness verifies concurrent humans + streaming AI agents, lease exclusivity, and SSE throughput", async () => {
-    const {runSaasLoadBenchmark} = await import("../../../scripts/bench-saas-load.mjs");
+    const benchPath: string = "../../../scripts/bench-saas-load.mjs";
+    const {runSaasLoadBenchmark} = (await import(benchPath)) as {
+        runSaasLoadBenchmark: (opts: Record<string, number>) => Promise<{
+            crdt: {convergence100Pct: boolean};
+            leases: {strictExclusivity: boolean; totalWinners: number; totalConflicts: number};
+            proposalsAndSse: {count: number};
+        }>;
+    };
     const report = await runSaasLoadBenchmark({
         humanCount: 12,
         agentCount: 3,
@@ -748,4 +760,138 @@ test("SaaS load benchmark harness verifies concurrent humans + streaming AI agen
     assert.equal(report.leases.totalWinners, 5);
     assert.equal(report.leases.totalConflicts, 20);
     assert.equal(report.proposalsAndSse.count, 25);
+});
+
+test("runAgentPipeline chains Writer -> Reviewer -> Refiner stages and halts cleanly on Kill-Switch", async () => {
+    const proposals = new MemoryProposalStore();
+    const leases = new LeaseManager();
+    const agentRuns = new MemoryAgentRunStore();
+    const threads = new MemoryThreadStore();
+    const auditLog = new MemoryAuditLogStore();
+    const roomEvents = new RoomEventBus();
+    const seenEvents: string[] = [];
+    roomEvents.subscribe("acme:docs:pipe-1", ev => seenEvents.push(ev.type));
+
+    let call = 0;
+    const mockLlm: LlmProvider = {
+        provider: "mock",
+        model: "mock-v1",
+        async generate() {
+            call += 1;
+            if (call === 1) {
+                return {text: "Initial SLA draft with vague target.", provider: "mock", model: "mock-v1", promptTokens: 40, completionTokens: 20, costUsd: 0.001};
+            }
+            if (call === 2) {
+                return {text: "NEEDS_REVISION: Specify exact 99.95% uptime SLA target.", provider: "mock", model: "mock-v1", promptTokens: 50, completionTokens: 18, costUsd: 0.001};
+            }
+            return {text: "Enterprise SLA guarantees 99.95% uptime with 24/7 incident response.", provider: "mock", model: "mock-v1", promptTokens: 60, completionTokens: 24, costUsd: 0.0012};
+        },
+    };
+
+    const result = await runAgentPipeline({
+        roomId: "acme:docs:pipe-1",
+        tenantId: "acme",
+        projectId: "docs",
+        prompt: "Add enterprise SLA commitment",
+        refineOnCritique: true,
+        llmProvider: mockLlm,
+        proposals,
+        leases,
+        agentRuns,
+        threads,
+        roomEvents,
+        auditLog,
+    });
+
+    assert.equal(result.haltedByKillSwitch, false);
+    assert.equal(result.verdict, "approved_for_human");
+    assert.equal(result.stages.length, 3);
+    assert.deepEqual(result.stages.map(s => s.role), ["writer", "reviewer", "refiner"]);
+    assert.match(result.proposal.proposedText, /99\.95%/);
+    assert.ok(result.reviewThread);
+    assert.equal(leases.list({roomId: "acme:docs:pipe-1"}).length, 0);
+    assert.ok(seenEvents.includes("proposal.created"));
+    assert.ok(seenEvents.includes("thread.created"));
+    assert.ok(seenEvents.includes("proposal.rejected"));
+    assert.equal(auditLog.list({action: "agent.pipeline.completed"}).length, 1);
+
+    // Kill-Switch halting between Writer and Reviewer
+    const killLlm: LlmProvider = {
+        provider: "mock",
+        model: "mock-v1",
+        async generate() {
+            const runs = await agentRuns.listRuns({roomId: "acme:docs:pipe-kill"});
+            for (const r of runs) {
+                await agentRuns.cancelRun("acme:docs:pipe-kill", r.id, "operator-kill-switch");
+            }
+            return {text: "Draft cancelled mid-flight", provider: "mock", model: "mock-v1", promptTokens: 10, completionTokens: 10, costUsd: 0.0005};
+        },
+    };
+    const halted = await runAgentPipeline({
+        roomId: "acme:docs:pipe-kill",
+        tenantId: "acme",
+        projectId: "docs",
+        prompt: "Draft section",
+        llmProvider: killLlm,
+        proposals,
+        leases,
+        agentRuns,
+        threads,
+        auditLog,
+    });
+    assert.equal(halted.haltedByKillSwitch, true);
+    assert.equal(halted.verdict, "halted");
+    assert.equal(halted.stages.length, 1);
+    assert.equal(halted.reviewThread, null);
+});
+
+test("Cloud server POST /v1/rooms/:id/agent-pipeline & GET /v1/audit-logs?format=csv export work end-to-end", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "pipeline-jwt-secret",
+        apiKeys: [{key: "sk_live_pipe_admin", tenantId: "acme", projectId: "docs", admin: true}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+    try {
+        const authRes = await fetch(`${bound.url}/v1/rooms/spec-pipe/authorize`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_pipe_admin"},
+            body: JSON.stringify({actor: "alice", role: "write"}),
+        });
+        assert.equal(authRes.status, 200);
+        const {token} = (await authRes.json()) as {token: string};
+
+        const {createDocSyncAiClient} = await import("../../doc-sync-widget/src/ai-client.ts");
+        const ai = createDocSyncAiClient({serverUrl: bound.url, roomId: "spec-pipe", token, actor: "alice"});
+        const pipe = await ai.runAgentPipeline("Draft Q4 compliance summary", {
+            originalText: "Compliance section pending.",
+            refineOnCritique: true,
+        });
+        assert.ok(pipe.pipelineId.startsWith("pipe_"));
+        assert.equal(pipe.stages.length, 2);
+        assert.ok(pipe.proposal.id);
+        assert.ok(pipe.reviewThread?.id);
+
+        const csvRes = await fetch(`${bound.url}/v1/audit-logs?format=csv&action=agent.pipeline.completed`, {
+            headers: {authorization: "Bearer sk_live_pipe_admin"},
+        });
+        assert.equal(csvRes.status, 200);
+        assert.match(csvRes.headers.get("content-type") ?? "", /text\/csv/);
+        const csv = await csvRes.text();
+        assert.match(csv, /^id,occurredAt,tenantId,projectId,actor,action,targetId,metadata\n/);
+        assert.match(csv, /agent\.pipeline\.completed/);
+
+        const escaped = formatAuditLogsCsv([{
+            id: "aud_1",
+            tenantId: "acme",
+            projectId: "docs",
+            actor: 'alice "admin", ops',
+            action: "agent.pipeline.completed",
+            targetId: "prop_1",
+            metadata: {note: "hello, \"world\""},
+            occurredAt: Date.UTC(2026, 0, 1),
+        }]);
+        assert.match(escaped, /"alice ""admin"", ops"/);
+    } finally {
+        await app.close();
+    }
 });

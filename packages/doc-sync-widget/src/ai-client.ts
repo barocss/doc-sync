@@ -92,6 +92,34 @@ export class DocSyncAiClient {
         });
     }
 
+    async runAgentPipeline(
+        prompt: string,
+        options: {
+            originalText?: string;
+            documentText?: string;
+            anchor?: WidgetAnchorRange | null;
+            range?: {from: number; to: number} | null;
+            sectionId?: string;
+            writerAgentId?: string;
+            reviewerAgentId?: string;
+            reviewCriteria?: string[];
+            refineOnCritique?: boolean;
+        } = {},
+    ): Promise<{
+        pipelineId: string;
+        verdict: "approved_for_human" | "needs_revision" | "halted";
+        haltedByKillSwitch: boolean;
+        proposal: WidgetProposal;
+        reviewThread: {id: string; body: string} | null;
+        stages: Array<{role: string; agentId: string; run: DocSyncAiRun; summary: string}>;
+        totalCostUsd: number;
+    }> {
+        return this.request(`/v1/rooms/${encodeURIComponent(this.roomId)}/agent-pipeline`, {
+            method: "POST",
+            body: {prompt, ...options},
+        });
+    }
+
     async listProposals(status?: "pending" | "accepted" | "rejected" | "reverted"): Promise<WidgetProposal[]> {
         const qs = status ? `?status=${encodeURIComponent(status)}` : "";
         const data = await this.request<{proposals: WidgetProposal[]}>(

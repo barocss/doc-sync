@@ -57,7 +57,35 @@ export interface RecordAuditInput {
 export interface AuditLogFilter {
     tenantId?: string;
     action?: string;
+    actor?: string;
+    targetId?: string;
+    since?: number;
     limit?: number;
+}
+
+function escapeCsvCell(value: string): string {
+    if (/[",\r\n]/.test(value)) {
+        return `"${value.replace(/"/g, "\"\"")}"`;
+    }
+    return value;
+}
+
+/**
+ * Serialize audit log entries to RFC 4180 CSV for enterprise compliance exports.
+ */
+export function formatAuditLogsCsv(entries: readonly AuditLogEntry[]): string {
+    const header = "id,occurredAt,tenantId,projectId,actor,action,targetId,metadata";
+    const rows = entries.map(entry => [
+        entry.id,
+        new Date(entry.occurredAt).toISOString(),
+        entry.tenantId,
+        entry.projectId,
+        entry.actor,
+        entry.action,
+        entry.targetId ?? "",
+        JSON.stringify(entry.metadata ?? {}),
+    ].map(cell => escapeCsvCell(String(cell))).join(","));
+    return [header, ...rows].join("\n") + "\n";
 }
 
 export interface ApiKeyStore {
@@ -254,13 +282,16 @@ export class MemoryAuditLogStore implements AuditLogStore {
         return structuredClone(entry);
     }
 
-    list(filter?: {tenantId?: string; action?: string; limit?: number}): AuditLogEntry[] {
-        const limit = Math.max(1, Math.min(filter?.limit ?? 50, 200));
+    list(filter?: AuditLogFilter): AuditLogEntry[] {
+        const limit = Math.max(1, Math.min(filter?.limit ?? 50, 1000));
         const out: AuditLogEntry[] = [];
         for (let i = this.entries.length - 1; i >= 0 && out.length < limit; i -= 1) {
             const entry = this.entries[i];
             if (filter?.tenantId && entry.tenantId !== filter.tenantId) continue;
             if (filter?.action && entry.action !== filter.action) continue;
+            if (filter?.actor && entry.actor !== filter.actor) continue;
+            if (filter?.targetId && entry.targetId !== filter.targetId) continue;
+            if (filter?.since !== undefined && entry.occurredAt < filter.since) continue;
             out.push(structuredClone(entry));
         }
         return out;

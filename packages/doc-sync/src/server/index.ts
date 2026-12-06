@@ -133,6 +133,7 @@ export {
     DESK_SESSION_COOKIE,
     MemoryApiKeyStore,
     MemoryAuditLogStore,
+    formatAuditLogsCsv,
     parseCookieHeader,
     signDeskSessionToken,
     verifyDeskSessionToken,
@@ -233,3 +234,11 @@ export type {
     VersionRecord,
     VersionStore,
 } from "./versions.ts";
+export {runAgentPipeline} from "./agent-pipeline.ts";
+export type {
+    AgentPipelineResult,
+    AgentPipelineStageResult,
+    AgentPipelineStageRole,
+    AgentPipelineVerdict,
+    RunAgentPipelineInput,
+} from "./agent-pipeline.ts";

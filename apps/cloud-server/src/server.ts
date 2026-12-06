@@ -39,7 +39,9 @@ import {
     createLocalFallbackProvider,
     createStaticTokenAuthenticator,
     extractBearerToken,
+    formatAuditLogsCsv,
     parseCookieHeader,
+    runAgentPipeline,
     signDeskSessionToken,
     signRoomJwt,
     summarizeAgentRuns,
@@ -925,6 +927,71 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         return;
     }
 
+    const agentPipelineMatch = /^\/v1\/rooms\/([^/]+)\/agent-pipeline$/.exec(url.pathname);
+    if (agentPipelineMatch && req.method === "POST") {
+        const roomId = decodeURIComponent(agentPipelineMatch[1]);
+        try {
+            const resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+            if (ctx.quota) {
+                const priorRuns = await ctx.agentRuns.listRuns({tenantId: resolved.tenantId});
+                ctx.quota.assertAiBudgetAllowed(resolved.tenantId, summarizeAgentRuns(priorRuns).totalCostUsd);
+            }
+            const raw = await readJsonBody(req, 64 * 1024);
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                throw new HttpError(400, "invalid_body", "Agent pipeline payload must be a JSON object");
+            }
+            const body = raw as Record<string, unknown>;
+            const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+            if (!prompt) {
+                throw new HttpError(400, "invalid_prompt", "prompt must be a non-empty string");
+            }
+            const reviewCriteria = Array.isArray(body.reviewCriteria)
+                ? body.reviewCriteria.filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+                : undefined;
+            const range = body.range && typeof body.range === "object" && !Array.isArray(body.range)
+                ? {
+                    from: Number((body.range as Record<string, unknown>).from ?? 0),
+                    to: Number((body.range as Record<string, unknown>).to ?? 0),
+                }
+                : null;
+            const result = await runAgentPipeline({
+                roomId: resolved.scopedRoomId,
+                tenantId: resolved.tenantId,
+                projectId: resolved.projectId,
+                prompt,
+                originalText: typeof body.originalText === "string" ? body.originalText : "",
+                documentText: typeof body.documentText === "string" ? body.documentText : "",
+                sectionId: typeof body.sectionId === "string" ? body.sectionId : undefined,
+                anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
+                range,
+                writerAgentId: typeof body.writerAgentId === "string" ? body.writerAgentId : undefined,
+                reviewerAgentId: typeof body.reviewerAgentId === "string" ? body.reviewerAgentId : undefined,
+                reviewCriteria,
+                refineOnCritique: Boolean(body.refineOnCritique),
+                requestedBy: resolved.actor ?? "pipeline-caller",
+                llmProvider: ctx.llmProvider,
+                proposals: ctx.proposals,
+                leases: ctx.leases,
+                agentRuns: ctx.agentRuns,
+                threads: ctx.threads,
+                roomEvents: ctx.roomEvents,
+                auditLog: ctx.auditLog,
+            });
+            sendJson(res, 201, result);
+        } catch (error) {
+            if (error instanceof LeaseConflictError) {
+                sendJson(res, 409, {error: error.code, message: error.message, existingLease: error.existingLease});
+            } else if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
+        return;
+    }
+
     const roomEventsMatch = /^\/v1\/rooms\/([^/]+)\/events$/.exec(url.pathname);
     if (roomEventsMatch && req.method === "GET") {
         const roomId = decodeURIComponent(roomEventsMatch[1]);
@@ -1703,14 +1770,32 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             }
         }
         const isAdmin = Boolean(matchedKey?.admin);
-        const action = url.searchParams.get("action") ?? undefined;
+        const action = url.searchParams.get("action")?.trim() || undefined;
+        const actor = url.searchParams.get("actor")?.trim() || undefined;
+        const targetId = url.searchParams.get("targetId")?.trim() || undefined;
+        const sinceParam = url.searchParams.get("since");
+        const since = sinceParam && Number.isFinite(Number(sinceParam)) ? Number(sinceParam) : undefined;
+        const format = (url.searchParams.get("format") ?? "json").toLowerCase();
         const limitParam = url.searchParams.get("limit");
-        const limit = limitParam ? Number(limitParam) : 50;
+        const limit = limitParam ? Number(limitParam) : (format === "csv" ? 500 : 50);
         const entries = await ctx.auditLog.list({
             tenantId: matchedKey && !isAdmin ? matchedKey.tenantId : undefined,
             action,
+            actor,
+            targetId,
+            since,
             limit: Number.isFinite(limit) ? limit : 50,
         });
+        if (format === "csv") {
+            const csv = formatAuditLogsCsv(entries);
+            res.writeHead(200, {
+                "content-type": "text/csv; charset=utf-8",
+                "content-disposition": 'attachment; filename="docsync-audit-logs.csv"',
+                "cache-control": "no-store",
+            });
+            res.end(csv);
+            return;
+        }
         sendJson(res, 200, {entries});
         return;
     }

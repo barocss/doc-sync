@@ -370,6 +370,12 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
           <span class="pill">MCP: POST /v1/mcp</span>
         </div>
       </div>
+      <div class="row" style="margin-bottom:10px;padding:10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;">
+        <input id="pipeRoom" value="desk-demo" placeholder="Room ID" style="width:140px;" />
+        <input id="pipePrompt" value="Summarize Q4 security readiness and highlight SLA commitments" placeholder="Writer -> Reviewer pipeline goal" style="flex:1;min-width:220px;" />
+        <button id="runPipelineBtn" type="button">Run Writer &rarr; Reviewer Pipeline</button>
+        <span id="pipeStatus" class="muted" style="font-size:12px;">Chains writer proposal + reviewer thread + audit log</span>
+      </div>
       <table>
         <thead>
           <tr><th>Run ID</th><th>Agent / Model</th><th>Room</th><th>Task</th><th>Status</th><th>Tokens</th><th>Cost</th><th>Kill-Switch</th></tr>
@@ -450,8 +456,16 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       </section>
 
       <section class="card">
-        <h2>Audit Log</h2>
-        <div class="muted" style="margin-bottom:8px;">Recent Control Plane mutations (API keys, webhooks, room authorizations).</div>
+        <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+          <h2 style="margin:0;">Enterprise Audit Log</h2>
+          <div class="row" style="margin:0;gap:6px;">
+            <input id="auditActionFilter" placeholder="Filter action (e.g. agent.pipeline.completed)" style="width:210px;" />
+            <button id="auditFilterBtn" class="secondary" type="button">Filter</button>
+            <button id="exportAuditCsvBtn" type="button">Export CSV</button>
+            <button id="exportAuditJsonBtn" class="secondary" type="button">JSON</button>
+          </div>
+        </div>
+        <div class="muted" style="margin-bottom:8px;">Tamper-evident record of AI pipelines, proposals, leases, API keys, webhooks, and room authorizations.</div>
         <table>
           <thead>
             <tr><th>Time</th><th>Action</th><th>Actor</th><th>Target</th></tr>
@@ -991,10 +1005,69 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       }
     }
 
+    async function runMultiAgentPipeline() {
+      const roomId = (document.getElementById("pipeRoom").value || "desk-demo").trim();
+      const prompt = (document.getElementById("pipePrompt").value || "").trim();
+      const statusEl = document.getElementById("pipeStatus");
+      if (!prompt) return;
+      statusEl.textContent = "Running Writer -> Reviewer pipeline...";
+      try {
+        const authRes = await fetch("/v1/rooms/" + encodeURIComponent(roomId) + "/authorize", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {"content-type": "application/json", ...authHeaders()},
+          body: JSON.stringify({actor: "desk-operator", roles: ["read", "write"]}),
+        });
+        const authData = await authRes.json().catch(() => ({}));
+        const roomHeaders = {"content-type": "application/json"};
+        if (authData.token) roomHeaders.authorization = "Bearer " + authData.token;
+        const pipeRes = await fetch("/v1/rooms/" + encodeURIComponent(roomId) + "/agent-pipeline", {
+          method: "POST",
+          headers: roomHeaders,
+          body: JSON.stringify({prompt, refineOnCritique: true}),
+        });
+        const pipeData = await pipeRes.json().catch(() => ({}));
+        if (!pipeRes.ok) {
+          statusEl.textContent = "Pipeline error: " + (pipeData.message || ("HTTP " + pipeRes.status));
+          return;
+        }
+        statusEl.textContent = "Done (" + pipeData.pipelineId + ") · verdict=" + pipeData.verdict + " · " + (pipeData.stages?.length || 0) + " stages · $" + Number(pipeData.totalCostUsd || 0).toFixed(5);
+        void refreshDesk();
+      } catch (err) {
+        statusEl.textContent = "Pipeline failed: " + String(err);
+      }
+    }
+
+    function buildAuditQuery(format) {
+      const action = (document.getElementById("auditActionFilter")?.value || "").trim();
+      const qs = new URLSearchParams();
+      qs.set("limit", format === "csv" ? "500" : "25");
+      if (action) qs.set("action", action);
+      if (format) qs.set("format", format);
+      return "/v1/audit-logs?" + qs.toString();
+    }
+
+    async function exportAudit(format) {
+      try {
+        const res = await fetch(buildAuditQuery(format), {credentials: "same-origin", headers: authHeaders()});
+        if (!res.ok) return;
+        const text = await res.text();
+        const blob = new Blob([text], {type: format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8"});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = format === "csv" ? "docsync-audit-logs.csv" : "docsync-audit-logs.json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } catch { /* ignore */ }
+    }
+
     async function loadAuditLogs() {
       const body = document.getElementById("auditBody");
       try {
-        const res = await fetch("/v1/audit-logs?limit=15", {headers: authHeaders()});
+        const res = await fetch(buildAuditQuery("json"), {credentials: "same-origin", headers: authHeaders()});
         if (!res.ok) return;
         const data = await res.json();
         if (!data.entries.length) {
@@ -1087,6 +1160,10 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       document.getElementById("deliveryInspector").hidden = true;
     });
     document.getElementById("refreshBtn").addEventListener("click", refreshDesk);
+    document.getElementById("runPipelineBtn").addEventListener("click", () => { void runMultiAgentPipeline(); });
+    document.getElementById("auditFilterBtn").addEventListener("click", () => { void loadAuditLogs(); });
+    document.getElementById("exportAuditCsvBtn").addEventListener("click", () => { void exportAudit("csv"); });
+    document.getElementById("exportAuditJsonBtn").addEventListener("click", () => { void exportAudit("json"); });
     document.getElementById("mintBtn").addEventListener("click", loadInbox);
     document.getElementById("insStatusFilter").addEventListener("change", loadInbox);
 

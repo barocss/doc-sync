@@ -390,7 +390,7 @@ export class PostgresAuditLogStore implements AuditLogStore {
     }
 
     async list(filter?: AuditLogFilter): Promise<AuditLogEntry[]> {
-        const limit = Math.max(1, Math.min(filter?.limit ?? 50, 200));
+        const limit = Math.max(1, Math.min(filter?.limit ?? 50, 1000));
         const clauses: string[] = [];
         const params: unknown[] = [];
         if (filter?.tenantId) {
@@ -400,6 +400,18 @@ export class PostgresAuditLogStore implements AuditLogStore {
         if (filter?.action) {
             params.push(filter.action);
             clauses.push(`action = $${params.length}`);
+        }
+        if (filter?.actor) {
+            params.push(filter.actor);
+            clauses.push(`actor = $${params.length}`);
+        }
+        if (filter?.targetId) {
+            params.push(filter.targetId);
+            clauses.push(`target_id = $${params.length}`);
+        }
+        if (filter?.since !== undefined && Number.isFinite(filter.since)) {
+            params.push(Math.floor(filter.since));
+            clauses.push(`occurred_at >= $${params.length}`);
         }
         params.push(limit);
         const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
