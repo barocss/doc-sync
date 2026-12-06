@@ -278,6 +278,7 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
                                 <input id="askAiInput" class="input" placeholder="Ask AI to edit or draft..." style="min-width:120px;" />
                                 <button id="askAiBtn" class="btn" type="submit" style="background:#7c3aed;">Ask AI</button>
                             </form>
+                            <button id="saveVersionBtn" class="btn btn-ghost" type="button" title="Save Snapshot">Snapshot</button>
                             <button id="refreshProposalsBtn" class="btn btn-ghost" type="button">Sync</button>
                         ` : ""}
                     </div>
@@ -290,7 +291,7 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
                         </div>
                         ${showSidebar ? `
                             <aside id="sidebar" class="sidebar" ${this.sidebarOpen ? "" : "hidden"}>
-                                ${showProposals ? '<div class="section-title"><span>AI Proposals</span><span id="proposalCount">0</span></div><div id="proposalList"></div>' : ""}
+                                ${showProposals ? '<div class="section-title"><span>AI Proposals</span><span id="proposalCount">0</span></div><div id="proposalList"></div><div class="section-title"><span>Versions</span><span id="versionCount">0</span></div><div id="versionList"></div>' : ""}
                                 ${showThreads ? `
                                     <div class="section-title"><span>Threads</span></div>
                                     <div id="threadList"></div>
@@ -329,6 +330,10 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
             root.getElementById("refreshProposalsBtn")?.addEventListener("click", () => {
                 void this.controller?.refreshProposals();
                 void this.controller?.refreshLeases();
+                void this.controller?.refreshVersions();
+            });
+            root.getElementById("saveVersionBtn")?.addEventListener("click", () => {
+                void this.controller?.createVersion(`Snapshot ${new Date().toLocaleTimeString()}`);
             });
 
             const askAiForm = root.getElementById("askAiForm") as HTMLFormElement | null;
@@ -457,6 +462,31 @@ export function createDocSyncEditorClass(): typeof HTMLElement {
                         btn.addEventListener("click", () => {
                             const id = btn.dataset.rejectProposal;
                             if (id) void this.controller?.rejectProposal(id);
+                        });
+                    }
+                }
+            }
+
+            const versionList = root.getElementById("versionList");
+            if (versionList) {
+                const vCount = root.getElementById("versionCount");
+                if (vCount) vCount.textContent = String(state.versions.length);
+                if (state.versions.length === 0) {
+                    versionList.innerHTML = '<div class="muted" style="font-size:11.5px;">No snapshots yet.</div>';
+                } else {
+                    versionList.innerHTML = state.versions.slice(0, 5).map(v => `
+                        <div class="thread-card" style="margin-bottom:6px;">
+                            <div class="thread-head" style="margin-bottom:2px;">
+                                <strong>${escapeAttr(v.label)}</strong>
+                                <button class="btn btn-ghost" data-restore-version="${escapeAttr(v.id)}" type="button">Restore</button>
+                            </div>
+                            <div class="muted" style="font-size:11px;">${escapeAttr(v.author)}${v.isAgent ? " (AI)" : ""} · ${v.text.length} chars</div>
+                        </div>
+                    `).join("");
+                    for (const btn of versionList.querySelectorAll<HTMLButtonElement>("button[data-restore-version]")) {
+                        btn.addEventListener("click", () => {
+                            const id = btn.dataset.restoreVersion;
+                            if (id) void this.controller?.restoreVersion(id);
                         });
                     }
                 }

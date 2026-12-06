@@ -216,6 +216,15 @@ test("DocSyncWidgetController reviews AI proposals and syncs accepted Track-Chan
         const accepted = await alice.acceptProposal(proposal.id, "Ship it!");
         assert.equal(accepted.status, "accepted");
         await waitFor(() => bob.getState().text === "Our AI-native CRDT engine works.");
+
+        // Alice saves a named snapshot, modifies the doc, then 1-click restores -> Bob time-travels too!
+        const snap = await alice.createVersion("Before major rewrite");
+        assert.equal(snap.label, "Before major rewrite");
+        alice.applyTextDiff("Experimental broken rewrite");
+        await waitFor(() => bob.getState().text === "Experimental broken rewrite");
+
+        await alice.restoreVersion(snap.id);
+        await waitFor(() => bob.getState().text === "Our AI-native CRDT engine works.");
     } finally {
         alice.disconnect();
         bob.disconnect();
