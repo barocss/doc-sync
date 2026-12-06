@@ -89,3 +89,26 @@ Optional add-ons per channel: **AI Authoring Bot** (per-proposal / token pack) a
    - Seamless portability across **Cloudflare Durable Objects** (`apps/cloudflare-worker`), **Docker + Postgres VPC** (`apps/cloud-server`), and **Offline/LAN WebRTC P2P** (`LocalPeerHost`) with zero frontend embed changes.
 4. **Channel App Marketplace**
    - One-click integrations toggled per channel: Slack/Teams mention alerts, PDF/DOCX export, Google Drive/Notion sync, e-signature & approval workflows, and custom block plugins (charts, code, math, issue embeds).
+
+---
+
+## 6. AI-Agent-Native Collaborative SaaS Roadmap (Live Status)
+
+### Phase 1 — Multi-Tenant SaaS & AI-Agent Core (Completed: PR #69–#75)
+- [x] **Official Framework Host Starters**: Next.js App Router, React 19 + Vite, and Vue 3 + Vite starters with server-side `/api/docsync-token` Room JWT delegation (`examples/`).
+- [x] **Channel Desk Console Upgrade**: Zero-dependency inline SVG usage time-series charts, Webhook Delivery JSON payload inspector, Stripe Customer Portal link (`POST /v1/billing/portal-session`), and live AI Operations & Kill-Switch panel.
+- [x] **AI Track-Changes Proposals & Cooperative Section Leases**: Durable `PostgresProposalStore` (`/v1/rooms/:id/proposals` + `accept`/`reject`) and TTL soft-locks (`LeaseManager`, `409 lease_conflict`).
+- [x] **AI Agent Runs, Metering & Mid-Stream Kill-Switch**: `PostgresAgentRunStore` tracking status, tokens, USD cost, and `POST /v1/rooms/:id/agent-runs/:runId/cancel` halting `AgentParticipant.streamInsert()` mid-stream.
+- [x] **Hosted HTTP MCP Gateway (`POST /v1/mcp`)**: Zero-dependency JSON-RPC 2.0 MCP server exposing `docsync_read_context`, `docsync_propose_edit`, `docsync_acquire_lease`, `docsync_release_lease`, `docsync_create_thread`, and `docsync_list_runs`.
+- [x] **Real PostgreSQL 16 Cold-Restart E2E & CI**: `.github/workflows/saas-ci.yml` verifying all 7 PostgreSQL stores across cold server restarts.
+
+### Phase 2 — Real-Time Push, Autonomous LLM Runtime & Enterprise AI Guardrails (Completed: PR #76–#78)
+- [x] **Real-Time Room Event Stream (SSE)**: `RoomEventBus` + `GET /v1/rooms/:id/events` pushing `proposal.*`, `lease.*`, `thread.*`, and `agent.run.*` updates directly to `<doc-sync-editor>` with zero polling.
+- [x] **Zero-Dependency Multi-Provider LLM Runtime**: `createGeminiProvider`, `createOpenAiProvider`, `createAnthropicProvider`, and `createLocalFallbackProvider` powering `POST /v1/rooms/:id/ask-ai` and the inline **Ask AI** bar inside `<doc-sync-editor>`.
+- [x] **Enterprise AI Guardrails & Governance**: Room JWT `agentPolicy` (`propose_only` stripping direct CRDT writes + `allowedSections` lease allowlist), per-tenant monthly AI USD budget caps (`402 ai_budget_exceeded`), and 1-click proposal revert (`POST /v1/rooms/:id/proposals/:id/revert`).
+
+### Phase 3 — Edge Scale & Multi-Modal Expansion (Next)
+- [ ] **Cloudflare Durable Objects AI Parity**: Mirror Proposals, Leases, Agent Runs, SSE, and `/v1/mcp` in `apps/cloudflare-worker`.
+- [ ] **Multi-Modal Embeddable Widgets**: Extend `<doc-sync-editor>` architecture to collaborative whiteboard/canvas (`graphic`) and spreadsheet (`SparseSheet`) widgets.
+- [ ] **Public npm Publishing for `@barocss/doc-sync-widget`**: Enable OIDC Trusted Publishing and CDN bundle distribution.
+- [ ] **Multi-Region Postgres / Read-Replica & Redis Pub/Sub Bridge**: Horizontal fan-out for `RoomEventBus` and `WsRoomHandler` across multiple cloud-server pods.
