@@ -6,6 +6,7 @@ import {
     MemoryProposalStore,
     PostgresProposalStore,
     WebhookDispatcher,
+    createAgentParticipant,
 } from "../src/server/index.ts";
 import type {SqlExecutor} from "../src/server/index.ts";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
@@ -257,6 +258,104 @@ test("cloud server exposes room-scoped AI proposals and cooperative section leas
         assert.equal(deliveredEvents.includes("proposal.created"), true);
         assert.equal(deliveredEvents.includes("proposal.accepted"), true);
     } finally {
+        await app.close();
+    }
+});
+
+test("AgentParticipant SDK v2 tracks runs, reads structured context, proposes edits, and respects Kill-Switch mid-stream", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "agent-sdk-v2-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const authRes = await fetch(`${bound.url}/v1/rooms/ai-room/authorize`, {
+        method: "POST",
+        headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+        body: JSON.stringify({actor: "agent-copilot", roles: ["read", "write"]}),
+    });
+    const {token} = (await authRes.json()) as {token: string};
+
+    const agent = createAgentParticipant({
+        serverUrl: bound.url,
+        roomId: "ai-room",
+        agentId: "agent-copilot",
+        name: "DocSync Copilot",
+        token,
+    });
+
+    try {
+        agent.connect();
+        await new Promise(resolve => setTimeout(resolve, 60));
+
+        // 1. Start run, acquire lease, propose edit, read structured context, complete run
+        const run1 = await agent.startRun({model: "gemini-2.5-pro", task: "Draft executive summary"});
+        const lease = await agent.acquireLease("exec-summary", {intent: "drafting", ttlSec: 30});
+        const proposal = await agent.proposeEdit({
+            originalText: "",
+            proposedText: "DocSync is an AI-native collaborative editing SaaS.",
+            rationale: "Initial summary draft",
+            model: "gemini-2.5-pro",
+            runId: run1.id,
+            confidence: 0.96,
+        });
+        const ctx = await agent.readStructuredContext();
+        assert.equal(ctx.pendingProposals.length, 1);
+        assert.equal(ctx.pendingProposals[0].id, proposal.id);
+        assert.equal(ctx.activeLeases.length, 1);
+        assert.equal(ctx.activeLeases[0].id, lease.id);
+
+        const completed = await agent.updateRun(run1.id, {
+            status: "completed",
+            promptTokens: 820,
+            completionTokens: 210,
+            costUsd: 0.0042,
+        });
+        assert.equal(completed.status, "completed");
+        assert.equal(completed.promptTokens, 820);
+
+        // Desk overview aggregates AI telemetry
+        const overviewRes = await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        const overview = (await overviewRes.json()) as {
+            agentTelemetry: {
+                totalRuns: number;
+                promptTokens: number;
+                completionTokens: number;
+                totalCostUsd: number;
+                pendingProposals: number;
+                activeLeases: number;
+            };
+        };
+        assert.equal(overview.agentTelemetry.totalRuns, 1);
+        assert.equal(overview.agentTelemetry.promptTokens, 820);
+        assert.equal(overview.agentTelemetry.completionTokens, 210);
+        assert.equal(overview.agentTelemetry.totalCostUsd, 0.0042);
+        assert.equal(overview.agentTelemetry.pendingProposals, 1);
+        assert.equal(overview.agentTelemetry.activeLeases, 1);
+
+        await agent.releaseLease(lease.id);
+
+        // 2. Kill-Switch halts streamInsert mid-stream
+        const run2 = await agent.startRun({model: "gemini-2.5-flash", task: "Long streaming draft"});
+        const streamPromise = agent.streamInsert(
+            ["Chunk1 ", "Chunk2 ", "Chunk3 ", "Chunk4 ", "Chunk5"],
+            {delayMs: 30, runId: run2.id},
+        );
+        await new Promise(resolve => setTimeout(resolve, 40));
+        const cancelRes = await fetch(`${bound.url}/v1/rooms/ai-room/agent-runs/${encodeURIComponent(run2.id)}/cancel`, {
+            method: "POST",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(cancelRes.status, 200);
+        const inserted = await streamPromise;
+        assert.equal(inserted.includes("Chunk5"), false);
+
+        const cancelledRun = await agent.getRun(run2.id);
+        assert.equal(cancelledRun?.status, "cancelled");
+    } finally {
+        agent.disconnect();
         await app.close();
     }
 });
