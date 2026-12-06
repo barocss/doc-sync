@@ -191,3 +191,19 @@ export type {
     AcquireLeaseInput,
     SectionLease,
 } from "./agent-leases.ts";
+export {
+    MemoryAgentRunStore,
+    PostgresAgentRunStore,
+    summarizeAgentRuns,
+} from "./agent-runs.ts";
+export type {
+    AgentRunRecord,
+    AgentRunStatus,
+    AgentRunStore,
+    AgentRunSummary,
+    ListAgentRunsOptions,
+    PostgresAgentRunStoreOptions,
+    StartAgentRunInput,
+    UpdateAgentRunInput,
+} from "./agent-runs.ts";
+export type {AgentPresenceStatus, AgentStructuredContext} from "./agent-participant.ts";

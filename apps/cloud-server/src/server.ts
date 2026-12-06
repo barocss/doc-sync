@@ -10,11 +10,13 @@ import {
     GuardError,
     LeaseConflictError,
     LeaseManager,
+    MemoryAgentRunStore,
     MemoryApiKeyStore,
     MemoryAuditLogStore,
     MemoryProposalStore,
     MemoryStorageAdapter,
     MemoryThreadStore,
+    PostgresAgentRunStore,
     PostgresApiKeyStore,
     PostgresAuditLogStore,
     PostgresProposalStore,
@@ -35,9 +37,12 @@ import {
     parseCookieHeader,
     signDeskSessionToken,
     signRoomJwt,
+    summarizeAgentRuns,
     verifyDeskSessionToken,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
+    AgentRunStatus,
+    AgentRunStore,
     AnchorRange,
     ApiKeyRecord,
     ApiKeyStore,
@@ -105,6 +110,8 @@ export interface CloudServerOptions {
     proposals?: ProposalStore;
     /** Optional LeaseManager for cooperative AI section soft-locks. */
     leases?: LeaseManager;
+    /** Optional AgentRunStore for AI run telemetry & Kill-Switch cancellation. */
+    agentRuns?: AgentRunStore;
     /** Optional WebhookDispatcher for room/thread events (defaults to an in-memory WebhookDispatcher). */
     webhooks?: WebhookDispatcher;
     /** Optional initial webhook subscriptions when `webhooks` is not provided. */
@@ -135,6 +142,7 @@ export interface CloudServerHandle {
     readonly threads: ThreadStore;
     readonly proposals: ProposalStore;
     readonly leases: LeaseManager;
+    readonly agentRuns: AgentRunStore;
     readonly webhooks: WebhookDispatcher;
     readonly apiKeyStore: ApiKeyStore;
     readonly auditLog: AuditLogStore;
@@ -325,6 +333,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     let threads: ThreadStore = options.threads ?? new MemoryThreadStore();
     let proposals: ProposalStore = options.proposals ?? new MemoryProposalStore();
     const leases = options.leases ?? new LeaseManager();
+    let agentRuns: AgentRunStore = options.agentRuns ?? new MemoryAgentRunStore();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
     let webhookOutbox: PostgresWebhookOutbox | undefined;
     let storage: StorageAdapter;
@@ -350,6 +359,11 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             const pgProposals = new PostgresProposalStore({sql: pg.sql});
             await pgProposals.ensureSchema();
             proposals = pgProposals;
+        }
+        if (!options.agentRuns) {
+            const pgRuns = new PostgresAgentRunStore({sql: pg.sql});
+            await pgRuns.ensureSchema();
+            agentRuns = pgRuns;
         }
         if (!options.apiKeyStore) {
             const pgKeys = new PostgresApiKeyStore({sql: pg.sql});
@@ -422,6 +436,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             threads,
             proposals,
             leases,
+            agentRuns,
             webhooks,
             webhookOutbox,
             authenticator,
@@ -460,6 +475,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         threads,
         proposals,
         leases,
+        agentRuns,
         webhooks,
         apiKeyStore,
         auditLog,
@@ -500,6 +516,7 @@ interface HttpContext {
     threads: ThreadStore;
     proposals: ProposalStore;
     leases: LeaseManager;
+    agentRuns: AgentRunStore;
     webhooks: WebhookDispatcher;
     webhookOutbox?: PostgresWebhookOutbox;
     authenticator?: Authenticator;
@@ -919,6 +936,123 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 sendJson(res, error.status, {error: error.code, message: error.message});
             } else {
                 sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+            return;
+        }
+    }
+
+    const agentRunsListMatch = /^\/v1\/rooms\/([^/]+)\/agent-runs$/.exec(url.pathname);
+    const agentRunIdMatch = /^\/v1\/rooms\/([^/]+)\/agent-runs\/([^/]+)$/.exec(url.pathname);
+    const agentRunCancelMatch = /^\/v1\/rooms\/([^/]+)\/agent-runs\/([^/]+)\/cancel$/.exec(url.pathname);
+    if (agentRunsListMatch || agentRunIdMatch || agentRunCancelMatch) {
+        const roomId = decodeURIComponent((agentRunsListMatch ?? agentRunIdMatch ?? agentRunCancelMatch)![1]);
+        try {
+            let resolved: {actor: string | null; scopedRoomId: string; tenantId: string; projectId: string};
+            if (agentRunCancelMatch && req.method === "POST") {
+                // Kill-switch supports EITHER Room JWT OR Control Plane API key / Desk session cookie.
+                const cpKey = await authenticateControlPlane(req, ctx);
+                if (cpKey) {
+                    const scopedRoomId = ctx.authMode === "jwt" ? `${cpKey.tenantId}:${cpKey.projectId}:${roomId}` : roomId;
+                    resolved = {actor: cpKey.id, scopedRoomId, tenantId: cpKey.tenantId, projectId: cpKey.projectId};
+                } else {
+                    resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+                }
+            } else {
+                resolved = await authenticateRoomHttp(req, roomId, ctx.authenticator);
+            }
+
+            if (agentRunsListMatch && req.method === "GET") {
+                const statusParam = url.searchParams.get("status") as AgentRunStatus | null;
+                const runs = await ctx.agentRuns.listRuns({
+                    roomId: resolved.scopedRoomId,
+                    status: statusParam ?? undefined,
+                });
+                sendJson(res, 200, {runs, summary: summarizeAgentRuns(runs)});
+                return;
+            }
+
+            if (agentRunsListMatch && req.method === "POST") {
+                const raw = await readJsonBody(req);
+                const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+                const agentId = resolved.actor ?? (typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "ai-agent");
+                const run = await ctx.agentRuns.startRun({
+                    roomId: resolved.scopedRoomId,
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    agentId,
+                    model: typeof body.model === "string" ? body.model : "default-llm",
+                    task: typeof body.task === "string" ? body.task : "",
+                    status: typeof body.status === "string" ? (body.status as AgentRunStatus) : "thinking",
+                });
+                sendJson(res, 201, {run});
+                return;
+            }
+
+            if (agentRunIdMatch && req.method === "GET") {
+                const runId = decodeURIComponent(agentRunIdMatch[2]);
+                const run = await ctx.agentRuns.getRun(resolved.scopedRoomId, runId);
+                if (!run) throw new HttpError(404, "run_not_found", `Agent run "${runId}" not found`);
+                sendJson(res, 200, {run});
+                return;
+            }
+
+            if (agentRunIdMatch && req.method === "PATCH") {
+                const runId = decodeURIComponent(agentRunIdMatch[2]);
+                const raw = await readJsonBody(req);
+                const body = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+                const run = await ctx.agentRuns.updateRun(resolved.scopedRoomId, runId, {
+                    status: typeof body.status === "string" ? (body.status as AgentRunStatus) : undefined,
+                    promptTokens: typeof body.promptTokens === "number" ? body.promptTokens : undefined,
+                    completionTokens: typeof body.completionTokens === "number" ? body.completionTokens : undefined,
+                    costUsd: typeof body.costUsd === "number" ? body.costUsd : undefined,
+                    error: body.error === null || typeof body.error === "string" ? body.error : undefined,
+                });
+                if (run.status === "completed") {
+                    ctx.webhooks.enqueue({
+                        id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                        type: "agent.run.completed",
+                        tenantId: resolved.tenantId,
+                        projectId: resolved.projectId,
+                        roomId,
+                        occurredAt: Date.now(),
+                        data: {
+                            runId: run.id,
+                            agentId: run.agentId,
+                            model: run.model,
+                            promptTokens: run.promptTokens,
+                            completionTokens: run.completionTokens,
+                            costUsd: run.costUsd,
+                        },
+                    });
+                    void ctx.webhooks.deliverDue().catch(() => undefined);
+                }
+                sendJson(res, 200, {run});
+                return;
+            }
+
+            if (agentRunCancelMatch && req.method === "POST") {
+                const runId = decodeURIComponent(agentRunCancelMatch[2]);
+                const cancelledBy = resolved.actor ?? "admin";
+                const run = await ctx.agentRuns.cancelRun(resolved.scopedRoomId, runId, cancelledBy);
+                await ctx.auditLog.record({
+                    tenantId: resolved.tenantId,
+                    projectId: resolved.projectId,
+                    actor: cancelledBy,
+                    action: "agent.run.cancelled",
+                    targetId: run.id,
+                    metadata: {roomId, agentId: run.agentId, model: run.model},
+                });
+                sendJson(res, 200, {run});
+                return;
+            }
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                const msg = error instanceof Error ? error.message : String(error);
+                sendJson(res, msg.includes("not found") ? 404 : 400, {error: msg.includes("not found") ? "run_not_found" : "bad_request", message: msg});
             }
             return;
         }
@@ -1417,6 +1551,12 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             : ctx.handler.connectionCount;
         const deliveries = ctx.webhooks.listDeliveries(filterTenant ? {tenantId: filterTenant.tenantId} : undefined);
         const activeRooms = ctx.handler.listActiveRooms(filterTenant ?? undefined);
+        const tenantRuns = await ctx.agentRuns.listRuns(filterTenant ? {tenantId: filterTenant.tenantId} : undefined);
+        const pendingProposalsList = await ctx.proposals.listProposals(undefined, {
+            tenantId: filterTenant?.tenantId,
+            status: "pending",
+        });
+        const activeLeasesList = ctx.leases.list(filterTenant ? {tenantId: filterTenant.tenantId} : undefined);
 
         sendJson(res, 200, buildDeskOverview({
             storage: ctx.storageKind,
@@ -1426,6 +1566,10 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             tenant: matchedKey ? {tenantId: matchedKey.tenantId, projectId: matchedKey.projectId, admin: Boolean(matchedKey.admin)} : null,
             quota: ctx.quota && matchedKey ? ctx.quota.status(matchedKey.tenantId, matchedKey.projectId) : (ctx.quota ? ctx.quota.status("default", "default") : null),
             billingPortalUrl: ctx.stripePortalUrl ?? null,
+            agentSummary: summarizeAgentRuns(tenantRuns),
+            recentRuns: tenantRuns.slice(0, 15),
+            pendingProposals: pendingProposalsList.length,
+            activeLeases: activeLeasesList.length,
             activeRooms,
             buckets,
             deliveries,

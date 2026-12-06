@@ -1,5 +1,7 @@
 import type {
     ActiveRoomSummary,
+    AgentRunRecord,
+    AgentRunSummary,
     QuotaStatus,
     UsageRollupBucket,
     WebhookDeliveryRecord,
@@ -22,6 +24,11 @@ export interface DeskOverview {
     billing: {
         portalConfigured: boolean;
         portalUrl: string | null;
+    };
+    agentTelemetry: AgentRunSummary & {
+        pendingProposals: number;
+        activeLeases: number;
+        recentRuns: AgentRunRecord[];
     };
     activeRooms: ActiveRoomSummary[];
     usage: {
@@ -62,6 +69,10 @@ export function buildDeskOverview(params: {
     tenant: DeskOverviewTenant | null;
     quota?: QuotaStatus | null;
     billingPortalUrl?: string | null;
+    agentSummary?: AgentRunSummary;
+    recentRuns?: AgentRunRecord[];
+    pendingProposals?: number;
+    activeLeases?: number;
     activeRooms?: ActiveRoomSummary[];
     buckets: UsageRollupBucket[];
     deliveries: WebhookDeliveryRecord[];
@@ -112,6 +123,12 @@ export function buildDeskOverview(params: {
         billing: {
             portalConfigured: Boolean(params.billingPortalUrl),
             portalUrl: params.billingPortalUrl ?? null,
+        },
+        agentTelemetry: {
+            ...(params.agentSummary ?? {totalRuns: 0, activeRuns: 0, promptTokens: 0, completionTokens: 0, totalCostUsd: 0}),
+            pendingProposals: params.pendingProposals ?? 0,
+            activeLeases: params.activeLeases ?? 0,
+            recentRuns: (params.recentRuns ?? []).slice(0, 15),
         },
         activeRooms: params.activeRooms ?? [],
         usage: {
