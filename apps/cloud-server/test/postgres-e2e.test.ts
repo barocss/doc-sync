@@ -1,0 +1,256 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {Client} from "../../../packages/doc-sync/src/client/index.ts";
+import {WebSocketTransport} from "../../../packages/doc-sync/src/sync/index.ts";
+import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../src/server.ts";
+
+const DATABASE_URL = process.env.DATABASE_URL?.trim();
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000): Promise<void> {
+    const start = Date.now();
+    while (!predicate()) {
+        if (Date.now() - start > timeoutMs) {
+            throw new Error("Timed out waiting for condition");
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+    }
+}
+
+function readDocText(client: Client): string {
+    const run = client.model().children?.[0]?.runs?.[0];
+    return run && "text" in run ? run.text : "";
+}
+
+test(
+    "PostgreSQL 16 E2E: persists CRDT rooms, threads, webhooks, API keys, audit logs, and Desk sessions across server restarts",
+    {skip: !DATABASE_URL ? "DATABASE_URL is not set; skipping live PostgreSQL 16 E2E test" : false},
+    async () => {
+        const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const roomId = `pg-e2e-room-${suffix}`;
+        const tenantId = `tenant_${suffix}`;
+        const projectId = "e2e";
+        const seedKey = `sk_live_pg_${suffix}`;
+        const jwtSecret = `pg-e2e-jwt-secret-${suffix}`;
+        const sessionSecret = `pg-e2e-session-secret-${suffix}`;
+
+        let sessionCookie = "";
+        let persistedKeyRaw = "";
+        let revokedKeyRaw = "";
+        let createdThreadId = "";
+        let createdSubId = "";
+
+        // ---- Phase 1: Boot first cloud-server instance against real Postgres 16 ----
+        const app1 = await createCloudServer({
+            databaseUrl: DATABASE_URL,
+            jwtSecret,
+            sessionSecret,
+            apiKeys: [{key: seedKey, tenantId, projectId}],
+            compactEvery: 2,
+        });
+        assert.equal(app1.storageKind, "postgres");
+        const bound1 = await app1.listen(0, "127.0.0.1");
+
+        try {
+            // 1. Health check confirms postgres storage
+            const health = (await (await fetch(`${bound1.url}/healthz`)).json()) as {status: string; storage: string};
+            assert.equal(health.status, "ok");
+            assert.equal(health.storage, "postgres");
+
+            // 2. Channel Desk HttpOnly session login
+            const loginRes = await fetch(`${bound1.url}/v1/desk/login`, {
+                method: "POST",
+                headers: {"content-type": "application/json"},
+                body: JSON.stringify({apiKey: seedKey}),
+            });
+            assert.equal(loginRes.status, 200);
+            const setCookie = loginRes.headers.get("set-cookie") ?? "";
+            assert.equal(setCookie.includes("HttpOnly"), true);
+            sessionCookie = setCookie.split(";")[0];
+
+            const overview1 = await fetch(`${bound1.url}/v1/desk/overview`, {headers: {cookie: sessionCookie}});
+            assert.equal(overview1.status, 200);
+
+            // 3. Mint Room JWT and persist CRDT edits over live WebSocket
+            const authRes = await fetch(`${bound1.url}/v1/rooms/${encodeURIComponent(roomId)}/authorize`, {
+                method: "POST",
+                headers: {"content-type": "application/json", cookie: sessionCookie},
+                body: JSON.stringify({actor: "alice", roles: ["read", "write"], ttlSec: 300}),
+            });
+            assert.equal(authRes.status, 200);
+            const {token: roomJwt} = (await authRes.json()) as {token: string};
+
+            const transport1 = new WebSocketTransport({url: bound1.wsUrl, docId: roomId, actor: "alice", token: roomJwt});
+            const alice = new Client({
+                schema: DEFAULT_CLOUD_SCHEMA,
+                actor: "alice",
+                docId: roomId,
+                transport: transport1,
+            });
+            alice.connect();
+            try {
+                await waitFor(() => app1.handler.connectionCount === 1);
+                await new Promise(resolve => setTimeout(resolve, 40));
+                alice.edit([{op: "insert", at: [0, 0], content: "Persisted in PostgreSQL 16!"}]);
+                // Allow WAL/checkpoint flush to Postgres
+                await new Promise(resolve => setTimeout(resolve, 120));
+            } finally {
+                alice.disconnect();
+            }
+
+            // 4. Create anchor-bound thread + comment
+            const threadRes = await fetch(`${bound1.url}/v1/rooms/${encodeURIComponent(roomId)}/threads`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: `Bearer ${roomJwt}`},
+                body: JSON.stringify({
+                    body: "Review Postgres durability @bob",
+                    anchor: {anchor: "sel:0", focus: "sel:9"},
+                }),
+            });
+            assert.equal(threadRes.status, 201);
+            const {thread} = (await threadRes.json()) as {thread: {id: string}};
+            createdThreadId = thread.id;
+
+            const commentRes = await fetch(
+                `${bound1.url}/v1/rooms/${encodeURIComponent(roomId)}/threads/${encodeURIComponent(createdThreadId)}/comments`,
+                {
+                    method: "POST",
+                    headers: {"content-type": "application/json", authorization: `Bearer ${roomJwt}`},
+                    body: JSON.stringify({body: "Verified across restart!"}),
+                },
+            );
+            assert.equal(commentRes.status, 201);
+
+            // 5. Register webhook subscription persisted in PostgresWebhookOutbox
+            const whRes = await fetch(`${bound1.url}/v1/webhooks`, {
+                method: "POST",
+                headers: {"content-type": "application/json", cookie: sessionCookie},
+                body: JSON.stringify({
+                    url: "https://pg-e2e.example/hooks/docsync",
+                    secret: "whsec_pg_e2e_secret",
+                    events: ["thread.created", "comment.created"],
+                }),
+            });
+            assert.equal(whRes.status, 201);
+            const {subscription} = (await whRes.json()) as {subscription: {id: string}};
+            createdSubId = subscription.id;
+
+            // 6. Create, rotate, and revoke API keys
+            const key1Res = await fetch(`${bound1.url}/v1/keys`, {
+                method: "POST",
+                headers: {"content-type": "application/json", cookie: sessionCookie},
+                body: JSON.stringify({name: "pg-durable-key"}),
+            });
+            assert.equal(key1Res.status, 201);
+            const key1 = (await key1Res.json()) as {key: {id: string}; rawKey: string};
+            persistedKeyRaw = key1.rawKey;
+
+            const key2Res = await fetch(`${bound1.url}/v1/keys`, {
+                method: "POST",
+                headers: {"content-type": "application/json", cookie: sessionCookie},
+                body: JSON.stringify({name: "pg-revoked-key"}),
+            });
+            assert.equal(key2Res.status, 201);
+            const key2 = (await key2Res.json()) as {key: {id: string}; rawKey: string};
+            revokedKeyRaw = key2.rawKey;
+
+            const revokeRes = await fetch(`${bound1.url}/v1/keys/${encodeURIComponent(key2.key.id)}`, {
+                method: "DELETE",
+                headers: {cookie: sessionCookie},
+            });
+            assert.equal(revokeRes.status, 200);
+        } finally {
+            await app1.close();
+        }
+
+        // ---- Phase 2: Boot brand-new cloud-server instance on the SAME Postgres 16 DB ----
+        const app2 = await createCloudServer({
+            databaseUrl: DATABASE_URL,
+            jwtSecret,
+            sessionSecret,
+            // Intentionally do NOT pass apiKeys here — keys must load from Postgres!
+        });
+        assert.equal(app2.storageKind, "postgres");
+        const bound2 = await app2.listen(0, "127.0.0.1");
+
+        try {
+            // 1. Pre-restart Desk HttpOnly session cookie still authenticates after reboot
+            const overview2 = await fetch(`${bound2.url}/v1/desk/overview`, {headers: {cookie: sessionCookie}});
+            assert.equal(overview2.status, 200);
+
+            // 2. Persisted API key still works; revoked API key is still rejected
+            const validKeyCheck = await fetch(`${bound2.url}/v1/keys`, {
+                headers: {authorization: `Bearer ${persistedKeyRaw}`},
+            });
+            assert.equal(validKeyCheck.status, 200);
+
+            const revokedKeyCheck = await fetch(`${bound2.url}/v1/keys`, {
+                headers: {authorization: `Bearer ${revokedKeyRaw}`},
+            });
+            assert.equal(revokedKeyCheck.status, 401);
+
+            // 3. Webhook subscription automatically reloaded from Postgres on startup
+            const whListRes = await fetch(`${bound2.url}/v1/webhooks`, {headers: {cookie: sessionCookie}});
+            assert.equal(whListRes.status, 200);
+            const whList = (await whListRes.json()) as {subscriptions: Array<{id: string; url: string}>};
+            assert.equal(whList.subscriptions.some(s => s.id === createdSubId && s.url === "https://pg-e2e.example/hooks/docsync"), true);
+
+            // 4. CRDT room document recovers exact text from Postgres WAL/checkpoint
+            const authRes2 = await fetch(`${bound2.url}/v1/rooms/${encodeURIComponent(roomId)}/authorize`, {
+                method: "POST",
+                headers: {"content-type": "application/json", cookie: sessionCookie},
+                body: JSON.stringify({actor: "bob", roles: ["read", "write"], ttlSec: 300}),
+            });
+            assert.equal(authRes2.status, 200);
+            const {token: roomJwt2} = (await authRes2.json()) as {token: string};
+
+            const transport2 = new WebSocketTransport({url: bound2.wsUrl, docId: roomId, actor: "bob", token: roomJwt2});
+            const bob = new Client({
+                schema: DEFAULT_CLOUD_SCHEMA,
+                actor: "bob",
+                docId: roomId,
+                transport: transport2,
+            });
+            bob.connect();
+            try {
+                await waitFor(() => readDocText(bob) === "Persisted in PostgreSQL 16!");
+                assert.equal(readDocText(bob), "Persisted in PostgreSQL 16!");
+            } finally {
+                bob.disconnect();
+            }
+
+            // 5. Anchor-bound threads and comments survived restart
+            const threadsAfterRes = await fetch(`${bound2.url}/v1/rooms/${encodeURIComponent(roomId)}/threads`, {
+                headers: {authorization: `Bearer ${roomJwt2}`},
+            });
+            assert.equal(threadsAfterRes.status, 200);
+            const {threads} = (await threadsAfterRes.json()) as {
+                threads: Array<{id: string; comments: Array<{body: string}>; anchor: {anchor: string; focus: string} | null}>;
+            };
+            const recoveredThread = threads.find(t => t.id === createdThreadId);
+            assert.ok(recoveredThread, "Thread should survive server restart in Postgres");
+            assert.equal(recoveredThread.comments.length, 2);
+            assert.equal(recoveredThread.comments[1].body, "Verified across restart!");
+            assert.deepEqual(recoveredThread.anchor, {anchor: "sel:0", focus: "sel:9"});
+
+            // 6. Audit logs survived restart
+            const auditRes = await fetch(`${bound2.url}/v1/audit-logs?limit=50`, {headers: {cookie: sessionCookie}});
+            assert.equal(auditRes.status, 200);
+            const {entries} = (await auditRes.json()) as {entries: Array<{action: string}>};
+            const actions = new Set(entries.map(e => e.action));
+            assert.equal(actions.has("desk.login"), true);
+            assert.equal(actions.has("webhook.created"), true);
+            assert.equal(actions.has("api_key.created"), true);
+            assert.equal(actions.has("api_key.revoked"), true);
+
+            // 7. Logout clears cookie cleanly
+            const logoutRes = await fetch(`${bound2.url}/v1/desk/logout`, {
+                method: "POST",
+                headers: {cookie: sessionCookie},
+            });
+            assert.equal(logoutRes.status, 200);
+            assert.equal((logoutRes.headers.get("set-cookie") ?? "").includes("Max-Age=0"), true);
+        } finally {
+            await app2.close();
+        }
+    },
+);
