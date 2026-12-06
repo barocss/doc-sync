@@ -785,7 +785,7 @@ test("Channel Desk login/logout issues HttpOnly session cookies, authenticates C
     }
 });
 
-test("parseCloudServerEnv parses SESSION_SECRET, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_MAP, and DOC_SYNC_DEFAULT_PLAN", () => {
+test("parseCloudServerEnv parses SESSION_SECRET, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_MAP, STRIPE_PORTAL_URL, and DOC_SYNC_DEFAULT_PLAN", () => {
     const parsed = parseCloudServerEnv({
         PORT: "9090",
         HOST: "127.0.0.1",
@@ -793,6 +793,7 @@ test("parseCloudServerEnv parses SESSION_SECRET, STRIPE_WEBHOOK_SECRET, STRIPE_P
         DOC_SYNC_SESSION_SECRET: "session-secret",
         STRIPE_WEBHOOK_SECRET: "whsec_env_test",
         STRIPE_PRICE_MAP: JSON.stringify({price_starter: "starter", price_pro: "pro"}),
+        STRIPE_PORTAL_URL: "https://billing.stripe.com/p/login/test_portal",
         DOC_SYNC_DEFAULT_PLAN: "starter",
         DOC_SYNC_API_KEYS: JSON.stringify([{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}]),
         COMPACT_EVERY: "32",
@@ -802,6 +803,7 @@ test("parseCloudServerEnv parses SESSION_SECRET, STRIPE_WEBHOOK_SECRET, STRIPE_P
     assert.equal(parsed.options.sessionSecret, "session-secret");
     assert.equal(parsed.options.stripeWebhookSecret, "whsec_env_test");
     assert.deepEqual(parsed.options.stripePriceToPlan, {price_starter: "starter", price_pro: "pro"});
+    assert.equal(parsed.options.stripePortalUrl, "https://billing.stripe.com/p/login/test_portal");
     assert.equal(parsed.options.quota?.getQuota("any-tenant").plan, "starter");
     assert.equal(parsed.options.compactEvery, 32);
 
@@ -809,4 +811,100 @@ test("parseCloudServerEnv parses SESSION_SECRET, STRIPE_WEBHOOK_SECRET, STRIPE_P
         () => parseCloudServerEnv({STRIPE_PRICE_MAP: JSON.stringify({price_bad: "platinum"})}),
         /free\|starter\|pro\|enterprise/,
     );
+});
+
+test("Channel Desk exposes usage time-series, webhook delivery payload inspector, and Stripe Customer Portal session", async () => {
+    const webhooks = new WebhookDispatcher({
+        fetchImpl: async () => ({ok: true, status: 200}),
+    });
+    const app = await createCloudServer({
+        jwtSecret: "desk-upgrade-secret",
+        apiKeys: [
+            {key: "sk_live_acme", tenantId: "acme", projectId: "docs"},
+            {key: "sk_live_globex", tenantId: "globex", projectId: "docs"},
+        ],
+        quota: new QuotaEnforcer({defaultPlan: "starter"}),
+        stripePortalUrl: "https://billing.stripe.com/p/login/acme_portal",
+        webhooks,
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    try {
+        // Desk HTML renders SVG chart, webhook payload inspector, and Stripe Portal CTA.
+        const html = await (await fetch(`${bound.url}/desk`)).text();
+        assert.equal(html.includes('id="usageChartSvg"'), true);
+        assert.equal(html.includes('id="deliveryInspector"'), true);
+        assert.equal(html.includes('id="stripePortalBtn"'), true);
+
+        // Create and test a webhook subscription to generate a delivery with payload.
+        const createSub = await fetch(`${bound.url}/v1/webhooks`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({
+                url: "https://acme.example/hooks/docsync",
+                secret: "whsec_acme_test",
+                events: ["thread.created"],
+            }),
+        });
+        assert.equal(createSub.status, 201);
+        const {subscription} = (await createSub.json()) as {subscription: {id: string}};
+
+        const testRes = await fetch(`${bound.url}/v1/webhooks/${encodeURIComponent(subscription.id)}/test`, {
+            method: "POST",
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(testRes.status, 200);
+
+        // Overview surfaces billing portal config and enriched delivery payload.
+        const overviewRes = await fetch(`${bound.url}/v1/desk/overview`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(overviewRes.status, 200);
+        const overview = (await overviewRes.json()) as {
+            billing: {portalConfigured: boolean; portalUrl: string | null};
+            webhooks: {recent: Array<{id: string; url: string; payload: {type: string; data: {test?: boolean}}}>};
+        };
+        assert.equal(overview.billing.portalConfigured, true);
+        assert.equal(overview.billing.portalUrl, "https://billing.stripe.com/p/login/acme_portal");
+        assert.equal(overview.webhooks.recent.length, 1);
+        assert.equal(overview.webhooks.recent[0].url, "https://acme.example/hooks/docsync");
+        assert.equal(overview.webhooks.recent[0].payload.data.test, true);
+
+        // Delivery detail endpoint is tenant-scoped.
+        const deliveryId = overview.webhooks.recent[0].id;
+        const detailOk = await fetch(`${bound.url}/v1/webhooks/deliveries/${encodeURIComponent(deliveryId)}`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        assert.equal(detailOk.status, 200);
+        const detailBody = (await detailOk.json()) as {delivery: {id: string; event: {tenantId: string}}};
+        assert.equal(detailBody.delivery.id, deliveryId);
+        assert.equal(detailBody.delivery.event.tenantId, "acme");
+
+        const detailForbidden = await fetch(`${bound.url}/v1/webhooks/deliveries/${encodeURIComponent(deliveryId)}`, {
+            headers: {authorization: "Bearer sk_live_globex"},
+        });
+        assert.equal(detailForbidden.status, 404);
+
+        // Stripe Customer Portal session appends tenant client_reference_id & records audit log.
+        const portalRes = await fetch(`${bound.url}/v1/billing/portal-session`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+            body: JSON.stringify({prefilledEmail: "billing@acme.example"}),
+        });
+        assert.equal(portalRes.status, 200);
+        const portal = (await portalRes.json()) as {url: string; tenantId: string; plan: string};
+        assert.equal(portal.tenantId, "acme");
+        assert.equal(portal.plan, "starter");
+        assert.equal(portal.url.includes("client_reference_id=acme%3Adocs"), true);
+        assert.equal(portal.url.includes("prefilled_email=billing%40acme.example"), true);
+
+        const auditRes = await fetch(`${bound.url}/v1/audit-logs?action=billing.portal_opened`, {
+            headers: {authorization: "Bearer sk_live_acme"},
+        });
+        const auditData = (await auditRes.json()) as {entries: Array<{action: string}>};
+        assert.equal(auditData.entries.length, 1);
+        assert.equal(auditData.entries[0].action, "billing.portal_opened");
+    } finally {
+        await app.close();
+    }
 });
