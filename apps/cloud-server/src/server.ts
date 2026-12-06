@@ -4,6 +4,7 @@ import {readFile} from "node:fs/promises";
 import {extname, normalize, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
+import {BUILTIN_GRAPHIC_SCHEMA} from "../../../packages/doc-sync/src/graphic/schema.ts";
 import {
     DESK_SESSION_COOKIE,
     DurableHubStore,
@@ -84,6 +85,34 @@ export const DEFAULT_CLOUD_SCHEMA: Schema = {
         paragraph: {shape: "text"},
     },
 };
+
+export const DEFAULT_SHEET_SCHEMA: Schema = {
+    root: "sheet",
+    marks: [],
+    nodes: {
+        sheet: {shape: "flow", children: ["note", "cell"], default: "note"},
+        note: {shape: "text"},
+        cell: {
+            shape: "atom",
+            attrs: {
+                row: {default: 0, min: 0, max: 1000},
+                col: {default: 0, min: 0, max: 100},
+                value: {default: ""},
+                formula: {default: ""},
+                fill: {default: ""},
+                bold: {default: false, values: [true, false]},
+            },
+        },
+    },
+};
+
+/** Resolve multi-modal CRDT schema per room prefix (`canvas-*` / `board-*` -> Graphic, `sheet-*` / `grid-*` -> Sheet). */
+export function resolveCloudRoomSchema(docId: string, fallback: Schema = DEFAULT_CLOUD_SCHEMA): Schema {
+    const logical = docId.includes(":") ? docId.slice(docId.lastIndexOf(":") + 1) : docId;
+    if (logical.startsWith("canvas-") || logical.startsWith("board-")) return BUILTIN_GRAPHIC_SCHEMA;
+    if (logical.startsWith("sheet-") || logical.startsWith("grid-")) return DEFAULT_SHEET_SCHEMA;
+    return fallback;
+}
 
 /** Server-side tenant API key authorized to mint short-lived Room JWTs and read project usage. */
 export interface TenantApiKeyConfig {
@@ -462,7 +491,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const handler = new WsRoomHandler({
         store,
         authenticator,
-        hubOptions: () => ({schema}),
+        hubOptions: docId => ({schema: resolveCloudRoomSchema(docId, schema)}),
         changeLimiter: new TokenBucketRateLimiter({capacity: 120, refillPerSec: 40}),
         presenceLimiter: new TokenBucketRateLimiter({capacity: 60, refillPerSec: 30}),
         meter,
