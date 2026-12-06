@@ -177,7 +177,7 @@ export class DocSyncWidgetController {
         this.features = features;
         this.mode = isOffline || Boolean(config.transport && features.has("offline-p2p")) ? "offline-p2p" : "cloud";
         this.schema = config.schema ?? DEFAULT_WIDGET_SCHEMA;
-        this.fetchImpl = config.fetchImpl ?? fetch;
+        this.fetchImpl = config.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
         this.activeToken = config.token;
         this.state = {
             mode: this.mode,

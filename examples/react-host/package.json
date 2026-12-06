@@ -1,0 +1,25 @@
+{
+  "name": "doc-sync-react-host-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:token": "node server/token-proxy.mjs",
+    "dev:web": "vite --port 5173",
+    "dev": "node -e \"const {spawn}=require('node:child_process');const a=spawn('node',['server/token-proxy.mjs'],{stdio:'inherit'});const b=spawn('npx',['vite','--port','5173'],{stdio:'inherit'});process.on('SIGINT',()=>{a.kill();b.kill();process.exit(0);});\"",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@barocss/doc-sync": "^0.1.1",
+    "@barocss/doc-sync-widget": "^0.1.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  }
+}
