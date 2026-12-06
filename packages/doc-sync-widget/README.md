@@ -19,7 +19,7 @@ Requires peer dependency `@barocss/doc-sync` (`^0.1.1`).
   room-id="contract-1"
   auth-endpoint="/api/docsync-token"
   theme="auto"
-  features="presence,threads"
+  features="presence,threads,proposals"
 ></doc-sync-editor>
 ```
 
@@ -38,6 +38,23 @@ const controller = new DocSyncWidgetController({
 controller.connect();
 controller.applyTextDiff("Hello DocSync");
 controller.toggleMark("bold", 0, 5);
+```
+
+## Headless AI Collaboration SDK (TipTap / ProseMirror / Lexical / React / Vue)
+
+```ts
+import {createDocSyncAiClient} from "@barocss/doc-sync-widget";
+
+const ai = createDocSyncAiClient({
+  serverUrl: "https://your-server.example",
+  roomId: "contract-1",
+  actor: "alice",
+  authEndpoint: "/api/docsync-token",
+});
+
+const {proposal} = await ai.askAi("Tighten this intro paragraph", {originalText: "Old intro"});
+await ai.acceptProposal(proposal.id, "Approved");
+await ai.createVersion("Updated intro text", "Post-AI snapshot");
 ```
 
 See [SaaS Quickstart](../../docs/saas-quickstart.md), [Product Blueprint](../../docs/product-blueprint.md), and [Deployment Guide](../../docs/deploy.md).

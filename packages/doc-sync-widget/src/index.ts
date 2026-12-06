@@ -21,3 +21,5 @@ export {
     renderEmbedSnippet,
 } from "./element.ts";
 export type {EmbedSnippetOptions} from "./element.ts";
+export {DocSyncAiClient, createDocSyncAiClient} from "./ai-client.ts";
+export type {DocSyncAiClientOptions, DocSyncAiRun, DocSyncRoomEventPayload} from "./ai-client.ts";

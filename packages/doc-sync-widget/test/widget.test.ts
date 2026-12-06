@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
-import {DocSyncWidgetController, renderEmbedSnippet} from "../src/index.ts";
+import {DocSyncWidgetController, createDocSyncAiClient, renderEmbedSnippet} from "../src/index.ts";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 2500): Promise<void> {
     const start = Date.now();
@@ -228,6 +228,64 @@ test("DocSyncWidgetController reviews AI proposals and syncs accepted Track-Chan
     } finally {
         alice.disconnect();
         bob.disconnect();
+        await app.close();
+    }
+});
+
+test("createDocSyncAiClient provides headless Ask AI, proposals, revert, leases, runs, and versions via delegated auth", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "headless-ai-client-secret",
+        apiKeys: [{key: "sk_live_headless", tenantId: "acme", projectId: "editor"}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const delegatedFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://host.local/api/docsync-token") {
+            const payload = JSON.parse(String(init?.body ?? "{}")) as {roomId: string; actor: string};
+            return fetch(`${bound.url}/v1/rooms/${encodeURIComponent(payload.roomId)}/authorize`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: "Bearer sk_live_headless"},
+                body: JSON.stringify({actor: payload.actor, roles: ["read", "write"]}),
+            });
+        }
+        return fetch(input, init);
+    };
+
+    const ai = createDocSyncAiClient({
+        serverUrl: bound.url,
+        roomId: "tiptap-doc-1",
+        actor: "alice",
+        authEndpoint: "https://host.local/api/docsync-token",
+        fetchImpl: delegatedFetch,
+    });
+
+    try {
+        const lease = await ai.acquireLease("sec-hero", {intent: "polishing hero", ttlSec: 30});
+        assert.equal(lease.sectionId, "sec-hero");
+        assert.equal((await ai.listLeases()).length, 1);
+
+        const asked = await ai.askAi("Rewrite hero headline", {originalText: "Old hero"});
+        assert.equal(asked.proposal.status, "pending");
+
+        const accepted = await ai.acceptProposal(asked.proposal.id, "Looks good");
+        assert.equal(accepted.status, "accepted");
+
+        const reverted = await ai.revertProposal(asked.proposal.id, "Undo");
+        assert.equal(reverted.proposal.status, "reverted");
+        assert.equal(reverted.revertPatch.restoreText, "Old hero");
+
+        const ver = await ai.createVersion("Saved TipTap doc", "Before release");
+        const restored = await ai.restoreVersion(ver.id);
+        assert.equal(restored.restoredText, "Saved TipTap doc");
+
+        const runsSummary = await ai.listRuns();
+        assert.equal(runsSummary.runs.length, 1);
+        const cancelled = await ai.cancelRun(runsSummary.runs[0].id);
+        assert.equal(cancelled.status, "cancelled");
+
+        assert.equal(await ai.releaseLease(lease.id), true);
+    } finally {
         await app.close();
     }
 });
