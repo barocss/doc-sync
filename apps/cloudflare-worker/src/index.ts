@@ -2,7 +2,12 @@ import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
 import {
     DurableHubStore,
     GuardError,
+    LeaseConflictError,
+    LeaseManager,
+    MemoryAgentRunStore,
+    MemoryProposalStore,
     MemoryThreadStore,
+    MemoryVersionStore,
     QuotaEnforcer,
     TokenBucketRateLimiter,
     UsageMeter,
@@ -12,16 +17,24 @@ import {
     createStaticTokenAuthenticator,
     extractBearerToken,
     signRoomJwt,
+    summarizeAgentRuns,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import type {
+    AgentPolicy,
+    AgentRunStatus,
+    AgentRunStore,
     AnchorRange,
     Authenticator,
     DocumentRole,
     PlanQuota,
     PlanTier,
+    ProposalOperation,
+    ProposalStatus,
+    ProposalStore,
     StaticTokenGrant,
     ThreadStatus,
     ThreadStore,
+    VersionStore,
 } from "../../../packages/doc-sync/src/server/index.ts";
 import {CfWebSocketAdapter} from "./cf-socket.ts";
 import {DurableObjectStorageAdapter} from "./do-storage.ts";
@@ -90,6 +103,10 @@ export class DocSyncRoomDurableObject {
     readonly meter: UsageMeter;
     readonly quota?: QuotaEnforcer;
     readonly threads: ThreadStore;
+    readonly proposals: ProposalStore;
+    readonly leases: LeaseManager;
+    readonly agentRuns: AgentRunStore;
+    readonly versions: VersionStore;
     readonly handler: WsRoomHandler;
     private readonly authenticator?: Authenticator;
 
@@ -100,6 +117,10 @@ export class DocSyncRoomDurableObject {
         this.store = new DurableHubStore(this.storage, {compactEvery});
         this.meter = new UsageMeter();
         this.threads = new MemoryThreadStore();
+        this.proposals = new MemoryProposalStore();
+        this.leases = new LeaseManager();
+        this.agentRuns = new MemoryAgentRunStore();
+        this.versions = new MemoryVersionStore();
 
         const plans = parseJson<Record<string, PlanTier | Partial<PlanQuota>>>(env.DOC_SYNC_PLANS, "DOC_SYNC_PLANS");
         this.quota = plans ? new QuotaEnforcer({plans, meter: this.meter}) : undefined;
@@ -149,6 +170,10 @@ export class DocSyncRoomDurableObject {
         const threadPatchMatch = /^\/v1\/rooms\/([^/]+)\/threads\/([^/]+)$/.exec(url.pathname);
         if (threadsListMatch || threadCommentMatch || threadPatchMatch) {
             return this.handleThreadsHttp(request, url, threadsListMatch, threadCommentMatch, threadPatchMatch);
+        }
+
+        if (/^\/v1\/rooms\/([^/]+)\/(?:proposals|leases|agent-runs|versions)(?:\/.*)?$/.test(url.pathname)) {
+            return this.handleAiRoomHttp(request, url);
         }
 
         const upgrade = request.headers.get("upgrade");
@@ -255,16 +280,194 @@ export class DocSyncRoomDurableObject {
             return jsonResponse(400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
         }
     }
+
+    private async handleAiRoomHttp(request: Request, url: URL): Promise<Response> {
+        try {
+            const roomMatch = /^\/v1\/rooms\/([^/]+)\//.exec(url.pathname);
+            if (!roomMatch) return jsonResponse(404, {error: "not_found"});
+            const roomId = decodeURIComponent(roomMatch[1]);
+
+            let actor: string | null = null;
+            let scopedRoomId = roomId;
+            let tenantId = "default";
+            let projectId = "default";
+            let agentPolicy: AgentPolicy | undefined;
+            if (this.authenticator) {
+                const auth = await this.authenticator.authenticate({
+                    authorization: request.headers.get("authorization") ?? undefined,
+                    docId: roomId,
+                });
+                if (!auth) {
+                    return jsonResponse(401, {error: "unauthorized", message: "Valid room token required"});
+                }
+                assertRole(auth, "read");
+                actor = auth.actor;
+                scopedRoomId = auth.scopedDocId ?? roomId;
+                tenantId = auth.tenantId ?? "default";
+                projectId = auth.projectId ?? "default";
+                agentPolicy = auth.agentPolicy;
+            }
+
+            // Proposals: GET/POST /v1/rooms/:id/proposals & POST .../proposals/:pid/(accept|reject|revert)
+            const propsList = /^\/v1\/rooms\/[^/]+\/proposals$/.exec(url.pathname);
+            const propDecision = /^\/v1\/rooms\/[^/]+\/proposals\/([^/]+)\/(accept|reject|revert)$/.exec(url.pathname);
+            if (propsList && request.method === "GET") {
+                const status = url.searchParams.get("status") as ProposalStatus | null;
+                const proposals = await this.proposals.listProposals(scopedRoomId, {status: status ?? undefined});
+                return jsonResponse(200, {proposals});
+            }
+            if (propsList && request.method === "POST") {
+                const body = (await request.json()) as Record<string, unknown>;
+                if (typeof body.proposedText !== "string") {
+                    return jsonResponse(400, {error: "invalid_proposed_text", message: "proposedText must be a string"});
+                }
+                const proposal = await this.proposals.createProposal({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    agentId: actor ?? (typeof body.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "ai-agent"),
+                    model: typeof body.model === "string" ? body.model : null,
+                    runId: typeof body.runId === "string" ? body.runId : null,
+                    operation: body.operation as ProposalOperation | undefined,
+                    originalText: typeof body.originalText === "string" ? body.originalText : "",
+                    proposedText: body.proposedText,
+                    rationale: typeof body.rationale === "string" ? body.rationale : "",
+                    confidence: typeof body.confidence === "number" ? body.confidence : null,
+                });
+                return jsonResponse(201, {proposal});
+            }
+            if (propDecision && request.method === "POST") {
+                const proposalId = decodeURIComponent(propDecision[1]);
+                const action = propDecision[2];
+                const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+                const reviewer = actor ?? (typeof body.reviewer === "string" ? body.reviewer : "reviewer");
+                const note = typeof body.note === "string" ? body.note : null;
+                if (action === "revert") {
+                    const proposal = await this.proposals.revertProposal(scopedRoomId, proposalId, {reviewer, note});
+                    return jsonResponse(200, {proposal, revertPatch: {removeText: proposal.proposedText, restoreText: proposal.originalText}});
+                }
+                const proposal = await this.proposals.reviewProposal(scopedRoomId, proposalId, action === "accept" ? "accepted" : "rejected", {reviewer, note});
+                return jsonResponse(200, {proposal});
+            }
+
+            // Cooperative Section Leases: GET/POST /v1/rooms/:id/leases & DELETE .../leases/:lid
+            const leasesList = /^\/v1\/rooms\/[^/]+\/leases$/.exec(url.pathname);
+            const leaseIdMatch = /^\/v1\/rooms\/[^/]+\/leases\/([^/]+)$/.exec(url.pathname);
+            if (leasesList && request.method === "GET") {
+                return jsonResponse(200, {leases: this.leases.list({roomId: scopedRoomId})});
+            }
+            if (leasesList && request.method === "POST") {
+                const body = (await request.json()) as Record<string, unknown>;
+                const sectionId = typeof body.sectionId === "string" ? body.sectionId.trim() : "";
+                if (!sectionId) return jsonResponse(400, {error: "invalid_section_id", message: "sectionId is required"});
+                if (agentPolicy?.allowedSections && !agentPolicy.allowedSections.includes(sectionId)) {
+                    return jsonResponse(403, {error: "section_not_allowed", message: `Section "${sectionId}" is not allowed by agentPolicy`});
+                }
+                const lease = this.leases.acquire({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    sectionId,
+                    holder: actor ?? (typeof body.holder === "string" ? body.holder : "ai-agent"),
+                    intent: typeof body.intent === "string" ? body.intent : "editing",
+                    ttlSec: body.ttlSec === undefined ? 30 : Number(body.ttlSec),
+                });
+                return jsonResponse(201, {lease});
+            }
+            if (leaseIdMatch && request.method === "DELETE") {
+                const leaseId = decodeURIComponent(leaseIdMatch[1]);
+                const released = this.leases.release(scopedRoomId, leaseId, actor ?? undefined);
+                if (!released) return jsonResponse(404, {error: "lease_not_found"});
+                return jsonResponse(200, {released: true, leaseId});
+            }
+
+            // Agent Runs & Kill-Switch: GET/POST /v1/rooms/:id/agent-runs, PATCH .../:runId, POST .../:runId/cancel
+            const runsList = /^\/v1\/rooms\/[^/]+\/agent-runs$/.exec(url.pathname);
+            const runIdMatch = /^\/v1\/rooms\/[^/]+\/agent-runs\/([^/]+)$/.exec(url.pathname);
+            const runCancel = /^\/v1\/rooms\/[^/]+\/agent-runs\/([^/]+)\/cancel$/.exec(url.pathname);
+            if (runsList && request.method === "GET") {
+                const runs = await this.agentRuns.listRuns({roomId: scopedRoomId});
+                return jsonResponse(200, {runs, summary: summarizeAgentRuns(runs)});
+            }
+            if (runsList && request.method === "POST") {
+                if (this.quota) {
+                    const prior = await this.agentRuns.listRuns({tenantId});
+                    this.quota.assertAiBudgetAllowed(tenantId, summarizeAgentRuns(prior).totalCostUsd);
+                }
+                const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+                const run = await this.agentRuns.startRun({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    agentId: actor ?? (typeof body.agentId === "string" ? body.agentId : "ai-agent"),
+                    model: typeof body.model === "string" ? body.model : "default-llm",
+                    task: typeof body.task === "string" ? body.task : "",
+                });
+                return jsonResponse(201, {run});
+            }
+            if (runIdMatch && request.method === "PATCH") {
+                const runId = decodeURIComponent(runIdMatch[1]);
+                const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+                const run = await this.agentRuns.updateRun(scopedRoomId, runId, {
+                    status: body.status as AgentRunStatus | undefined,
+                    promptTokens: typeof body.promptTokens === "number" ? body.promptTokens : undefined,
+                    completionTokens: typeof body.completionTokens === "number" ? body.completionTokens : undefined,
+                    costUsd: typeof body.costUsd === "number" ? body.costUsd : undefined,
+                });
+                return jsonResponse(200, {run});
+            }
+            if (runCancel && request.method === "POST") {
+                const runId = decodeURIComponent(runCancel[1]);
+                const run = await this.agentRuns.cancelRun(scopedRoomId, runId, actor ?? "admin");
+                return jsonResponse(200, {run});
+            }
+
+            // Versions: GET/POST /v1/rooms/:id/versions & POST .../versions/:vid/restore
+            const versionsList = /^\/v1\/rooms\/[^/]+\/versions$/.exec(url.pathname);
+            const versionRestore = /^\/v1\/rooms\/[^/]+\/versions\/([^/]+)\/restore$/.exec(url.pathname);
+            if (versionsList && request.method === "GET") {
+                return jsonResponse(200, {versions: await this.versions.listVersions(scopedRoomId)});
+            }
+            if (versionsList && request.method === "POST") {
+                const body = (await request.json()) as Record<string, unknown>;
+                const version = await this.versions.createVersion({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    label: typeof body.label === "string" ? body.label : undefined,
+                    text: typeof body.text === "string" ? body.text : "",
+                    author: actor ?? (typeof body.author === "string" ? body.author : "anonymous"),
+                });
+                return jsonResponse(201, {version});
+            }
+            if (versionRestore && request.method === "POST") {
+                const versionId = decodeURIComponent(versionRestore[1]);
+                const version = await this.versions.getVersion(scopedRoomId, versionId);
+                if (!version) return jsonResponse(404, {error: "version_not_found"});
+                return jsonResponse(200, {version, restoredText: version.text});
+            }
+
+            return jsonResponse(405, {error: "method_not_allowed"});
+        } catch (error) {
+            if (error instanceof LeaseConflictError) {
+                return jsonResponse(409, {error: error.code, message: error.message, existingLease: error.existingLease});
+            }
+            if (error instanceof GuardError) {
+                return jsonResponse(error.status, {error: error.code, message: error.message});
+            }
+            return jsonResponse(400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+        }
+    }
 }
 
-/** Extract room ID from `/ws?room=<id>`, `/rooms/<id>/ws`, `/rooms/<id>/healthz`, or `/v1/rooms/<id>/threads*`. */
+/** Extract room ID from `/ws?room=<id>`, `/rooms/<id>/ws`, `/rooms/<id>/healthz`, or `/v1/rooms/<id>/(threads|proposals|leases|agent-runs|versions)*`. */
 export function resolveRoomIdFromUrl(url: URL): string | null {
     const queryRoom = url.searchParams.get("room")?.trim();
     if (queryRoom) return queryRoom;
     const roomMatch = /^\/rooms\/([^/]+)\/(?:ws|healthz)$/.exec(url.pathname);
     if (roomMatch) return decodeURIComponent(roomMatch[1]);
-    const threadsMatch = /^\/v1\/rooms\/([^/]+)\/threads(?:\/.*)?$/.exec(url.pathname);
-    return threadsMatch ? decodeURIComponent(threadsMatch[1]) : null;
+    const apiMatch = /^\/v1\/rooms\/([^/]+)\/(?:threads|proposals|leases|agent-runs|versions)(?:\/.*)?$/.exec(url.pathname);
+    return apiMatch ? decodeURIComponent(apiMatch[1]) : null;
 }
 
 export default {
@@ -299,6 +502,9 @@ export default {
                 return jsonResponse(400, {error: "invalid_ttl", message: "ttlSec must be an integer between 60 and 3600"});
             }
 
+            const agentPolicy = body.agentPolicy && typeof body.agentPolicy === "object" && !Array.isArray(body.agentPolicy)
+                ? (body.agentPolicy as AgentPolicy)
+                : undefined;
             const signed = await signRoomJwt({
                 secret: env.DOC_SYNC_JWT_SECRET,
                 issuer: env.DOC_SYNC_JWT_ISSUER ?? "doc-sync-cloud",
@@ -308,6 +514,7 @@ export default {
                 roomId,
                 roles: rawRoles as DocumentRole[],
                 ttlSec,
+                agentPolicy,
             });
             return jsonResponse(200, {
                 token: signed.token,
