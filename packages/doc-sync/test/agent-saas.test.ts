@@ -733,3 +733,19 @@ test("PostgresRoomEventBridge fans out events across sibling pods and deduplicat
     await podA.close();
     await podB.close();
 });
+
+test("SaaS load benchmark harness verifies concurrent humans + streaming AI agents, lease exclusivity, and SSE throughput", async () => {
+    const {runSaasLoadBenchmark} = await import("../../../scripts/bench-saas-load.mjs");
+    const report = await runSaasLoadBenchmark({
+        humanCount: 12,
+        agentCount: 3,
+        leaseRounds: 5,
+        leaseRacers: 5,
+        proposalBurst: 25,
+    });
+    assert.equal(report.crdt.convergence100Pct, true);
+    assert.equal(report.leases.strictExclusivity, true);
+    assert.equal(report.leases.totalWinners, 5);
+    assert.equal(report.leases.totalConflicts, 20);
+    assert.equal(report.proposalsAndSse.count, 25);
+});
