@@ -466,3 +466,102 @@ test("Cloudflare Durable Objects provide full AI parity: proposals, leases, agen
     assert.equal(restoreRes.status, 200);
     assert.equal(((await restoreRes.json()) as {restoredText: string}).restoredText, "Restorable edge text");
 });
+
+test("Cloudflare Worker exposes Hosted Edge MCP (/v1/mcp) and live Durable Object SSE (/v1/rooms/:id/events)", async () => {
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/mcp-edge/events")), "mcp-edge");
+
+    const rooms = new Map<string, DocSyncRoomDurableObject>();
+    const env: CfWorkerEnv = {
+        DOC_SYNC_JWT_SECRET: "edge-mcp-sse-secret",
+        DOC_SYNC_API_KEYS: JSON.stringify([{key: "sk_edge_mcp", tenantId: "acme", projectId: "edge"}]),
+        DOC_SYNC_ROOMS: {
+            idFromName(name: string) {
+                return {toString: () => `do:${name}`, name};
+            },
+            get(id) {
+                let room = rooms.get(id.toString());
+                if (!room) {
+                    room = new DocSyncRoomDurableObject({id, storage: new InMemoryCfStorage()}, env);
+                    rooms.set(id.toString(), room);
+                }
+                return {fetch: (req: Request) => room!.fetch(req)};
+            },
+        },
+    };
+
+    const callMcp = async (method: string, params?: Record<string, unknown>) => {
+        const res = await worker.fetch(
+            new Request("https://edge.example/v1/mcp", {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: "Bearer sk_edge_mcp"},
+                body: JSON.stringify({jsonrpc: "2.0", id: 1, method, params}),
+            }),
+            env,
+        );
+        assert.equal(res.status, 200);
+        return (await res.json()) as {result?: Record<string, unknown>};
+    };
+
+    // 1. Initialize & list tools at Worker edge
+    const init = await callMcp("initialize");
+    assert.equal((init.result?.serverInfo as {name: string}).name, "doc-sync-edge-mcp");
+    const tools = (await callMcp("tools/list")).result?.tools as Array<{name: string}>;
+    assert.equal(tools.length, 6);
+
+    // 2. Mint Room JWT and open live SSE stream on the room's Durable Object
+    const authRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/mcp-edge/authorize", {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: "Bearer sk_edge_mcp"},
+            body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+        }),
+        env,
+    );
+    const {token} = (await authRes.json()) as {token: string};
+
+    const ac = new AbortController();
+    const sseRes = await worker.fetch(
+        new Request(`https://edge.example/v1/rooms/mcp-edge/events?token=${encodeURIComponent(token)}`, {
+            signal: ac.signal,
+        }),
+        env,
+    );
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get("content-type")?.includes("text/event-stream"), true);
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const readUntil = async (needle: string): Promise<void> => {
+        const deadline = Date.now() + 2000;
+        while (!buf.includes(needle)) {
+            if (Date.now() > deadline) throw new Error(`Timed out waiting for edge SSE "${needle}"`);
+            const {value, done} = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, {stream: true});
+        }
+    };
+
+    await readUntil("event: connected");
+
+    // 3. Call MCP docsync_propose_edit -> Durable Object broadcasts proposal.created over SSE!
+    const propCall = await callMcp("tools/call", {
+        name: "docsync_propose_edit",
+        arguments: {roomId: "mcp-edge", agentId: "claude-edge", proposedText: "Edge MCP live SSE push!"},
+    });
+    const propPayload = JSON.parse((propCall.result?.content as Array<{text: string}>)[0].text) as {proposal: {id: string}};
+    assert.ok(propPayload.proposal.id);
+
+    await readUntil("event: proposal.created");
+    assert.equal(buf.includes("Edge MCP live SSE push!"), true);
+
+    const ctxCall = await callMcp("tools/call", {
+        name: "docsync_read_context",
+        arguments: {roomId: "mcp-edge"},
+    });
+    const ctxPayload = JSON.parse((ctxCall.result?.content as Array<{text: string}>)[0].text) as {pendingProposals: unknown[]};
+    assert.equal(ctxPayload.pendingProposals.length, 1);
+
+    ac.abort();
+    await reader.cancel().catch(() => undefined);
+});
