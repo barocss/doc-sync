@@ -107,8 +107,13 @@ Optional add-ons per channel: **AI Authoring Bot** (per-proposal / token pack) a
 - [x] **Zero-Dependency Multi-Provider LLM Runtime**: `createGeminiProvider`, `createOpenAiProvider`, `createAnthropicProvider`, and `createLocalFallbackProvider` powering `POST /v1/rooms/:id/ask-ai` and the inline **Ask AI** bar inside `<doc-sync-editor>`.
 - [x] **Enterprise AI Guardrails & Governance**: Room JWT `agentPolicy` (`propose_only` stripping direct CRDT writes + `allowedSections` lease allowlist), per-tenant monthly AI USD budget caps (`402 ai_budget_exceeded`), and 1-click proposal revert (`POST /v1/rooms/:id/proposals/:id/revert`).
 
-### Phase 3 — Edge Scale & Multi-Modal Expansion (Next)
-- [ ] **Cloudflare Durable Objects AI Parity**: Mirror Proposals, Leases, Agent Runs, SSE, and `/v1/mcp` in `apps/cloudflare-worker`.
+### Phase 3 — Multi-Pod Scale, Time-Travel, Edge 1:1 Parity & Headless DX (Completed: PR #80–#90)
+- [x] **Multi-Pod Horizontal Scale-Out (`PostgresRoomEventBridge`)**: Zero-Redis PostgreSQL `LISTEN/NOTIFY` cross-pod SSE fan-out verified across 2 live cloud-server pods in `18.2ms` (PR #80).
+- [x] **Document Version History & 1-Click Time-Travel Restore**: Durable `PostgresVersionStore`, `/v1/rooms/:id/versions` + `restore` API, and `<doc-sync-editor>` Snapshot & Versions drawer (PR #81).
+- [x] **Cloudflare Durable Objects 1:1 AI/MCP/SSE Parity**: Full Proposals, Leases (`403`/`409`), Agent Runs + Kill-Switch, Versions, Hosted Edge `POST /v1/mcp`, and `ReadableStream` SSE inside `apps/cloudflare-worker` (PR #82, #89).
+- [x] **Headless AI Collaboration SDK (`createDocSyncAiClient`) & Upgraded Host Starters**: Zero-dependency client for TipTap/ProseMirror/Slate/Lexical/React/Vue + `features="presence,threads,proposals"` across all official starters (PR #87).
+- [x] **Multi-Client & Multi-Agent Load Benchmark**: `scripts/bench-saas-load.mjs` proving 100% CRDT convergence across 55 concurrent peers (`p95 80.89ms`), strict single-winner lease exclusivity across 100 races, and `2,059 proposals/sec` with `0.73ms` p95 SSE fan-out (PR #88).
+
+### Phase 4 — Multi-Modal Expansion & Public CDN Distribution (Next)
 - [ ] **Multi-Modal Embeddable Widgets**: Extend `<doc-sync-editor>` architecture to collaborative whiteboard/canvas (`graphic`) and spreadsheet (`SparseSheet`) widgets.
-- [ ] **Public npm Publishing for `@barocss/doc-sync-widget`**: Enable OIDC Trusted Publishing and CDN bundle distribution.
-- [ ] **Multi-Region Postgres / Read-Replica & Redis Pub/Sub Bridge**: Horizontal fan-out for `RoomEventBus` and `WsRoomHandler` across multiple cloud-server pods.
+- [ ] **Public npm OIDC Publishing for `@barocss/doc-sync-widget`**: Transition from private workspace package to public OIDC Trusted Publishing and CDN bundle distribution.

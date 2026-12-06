@@ -6,3 +6,4 @@ for (const name of standard) {
 for (const framework of ['react', 'vue', 'svelte', 'solid']) {
     execFileSync(process.execPath, [`packages/doc-sync-presence-${framework}/build.mjs`], {stdio: 'inherit'});
 }
+execFileSync('npm', ['run', 'build', '--workspace', '@barocss/doc-sync-widget'], {stdio: 'inherit'});
