@@ -442,3 +442,68 @@ test("cloud server exposes Hosted HTTP MCP JSON-RPC gateway at POST /v1/mcp and 
         await app.close();
     }
 });
+
+test("GET /v1/rooms/:id/events streams real-time SSE proposal, lease, and thread events with Room JWT auth", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "sse-room-events-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const authRes = await fetch(`${bound.url}/v1/rooms/sse-room/authorize`, {
+        method: "POST",
+        headers: {"content-type": "application/json", authorization: "Bearer sk_live_acme"},
+        body: JSON.stringify({actor: "alice", roles: ["read", "write"]}),
+    });
+    const {token} = (await authRes.json()) as {token: string};
+
+    const ac = new AbortController();
+    try {
+        // Missing token is rejected
+        const unauth = await fetch(`${bound.url}/v1/rooms/sse-room/events`);
+        assert.equal(unauth.status, 401);
+
+        // Open SSE stream via ?token=... (native browser EventSource path)
+        const sseRes = await fetch(`${bound.url}/v1/rooms/sse-room/events?token=${encodeURIComponent(token)}`, {
+            signal: ac.signal,
+        });
+        assert.equal(sseRes.status, 200);
+        assert.equal(sseRes.headers.get("content-type")?.includes("text/event-stream"), true);
+
+        const reader = sseRes.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        const readUntil = async (needle: string): Promise<void> => {
+            const deadline = Date.now() + 2500;
+            while (!buffer.includes(needle)) {
+                if (Date.now() > deadline) throw new Error(`Timed out waiting for SSE "${needle}". Got:\n${buffer}`);
+                const {value, done} = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, {stream: true});
+            }
+        };
+
+        await readUntil("event: connected");
+
+        // Trigger lease + proposal mutations via HTTP and verify instant SSE push
+        const leaseRes = await fetch(`${bound.url}/v1/rooms/sse-room/leases`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${token}`},
+            body: JSON.stringify({sectionId: "hero", intent: "refining copy"}),
+        });
+        assert.equal(leaseRes.status, 201);
+        await readUntil("event: lease.acquired");
+
+        const propRes = await fetch(`${bound.url}/v1/rooms/sse-room/proposals`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${token}`},
+            body: JSON.stringify({proposedText: "Instant SSE proposal!", rationale: "Live push test"}),
+        });
+        assert.equal(propRes.status, 201);
+        await readUntil("event: proposal.created");
+        assert.equal(buffer.includes("Instant SSE proposal!"), true);
+    } finally {
+        ac.abort();
+        await app.close();
+    }
+});

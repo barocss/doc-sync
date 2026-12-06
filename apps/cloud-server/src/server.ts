@@ -24,6 +24,7 @@ import {
     PostgresThreadStore,
     PostgresWebhookOutbox,
     QuotaEnforcer,
+    RoomEventBus,
     StripeBillingHandler,
     TokenBucketRateLimiter,
     UsageMeter,
@@ -112,6 +113,8 @@ export interface CloudServerOptions {
     leases?: LeaseManager;
     /** Optional AgentRunStore for AI run telemetry & Kill-Switch cancellation. */
     agentRuns?: AgentRunStore;
+    /** Optional RoomEventBus for live SSE room event streaming (`GET /v1/rooms/:id/events`). */
+    roomEvents?: RoomEventBus;
     /** Optional WebhookDispatcher for room/thread events (defaults to an in-memory WebhookDispatcher). */
     webhooks?: WebhookDispatcher;
     /** Optional initial webhook subscriptions when `webhooks` is not provided. */
@@ -143,6 +146,7 @@ export interface CloudServerHandle {
     readonly proposals: ProposalStore;
     readonly leases: LeaseManager;
     readonly agentRuns: AgentRunStore;
+    readonly roomEvents: RoomEventBus;
     readonly webhooks: WebhookDispatcher;
     readonly apiKeyStore: ApiKeyStore;
     readonly auditLog: AuditLogStore;
@@ -334,6 +338,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     let proposals: ProposalStore = options.proposals ?? new MemoryProposalStore();
     const leases = options.leases ?? new LeaseManager();
     let agentRuns: AgentRunStore = options.agentRuns ?? new MemoryAgentRunStore();
+    const roomEvents = options.roomEvents ?? new RoomEventBus();
+    const sseClients = new Set<ServerResponse>();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
     let webhookOutbox: PostgresWebhookOutbox | undefined;
     let storage: StorageAdapter;
@@ -437,6 +443,8 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             proposals,
             leases,
             agentRuns,
+            roomEvents,
+            sseClients,
             webhooks,
             webhookOutbox,
             authenticator,
@@ -476,6 +484,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         proposals,
         leases,
         agentRuns,
+        roomEvents,
         webhooks,
         apiKeyStore,
         auditLog,
@@ -501,6 +510,10 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         },
         async close() {
             meter.stopAutoFlush();
+            for (const clientRes of sseClients) {
+                try { clientRes.end(); } catch { /* ignore */ }
+            }
+            sseClients.clear();
             await new Promise<void>(resolveClose => server.close(() => resolveClose()));
             if (closePool) await closePool();
         },
@@ -517,6 +530,8 @@ interface HttpContext {
     proposals: ProposalStore;
     leases: LeaseManager;
     agentRuns: AgentRunStore;
+    roomEvents: RoomEventBus;
+    sseClients: Set<ServerResponse>;
     webhooks: WebhookDispatcher;
     webhookOutbox?: PostgresWebhookOutbox;
     authenticator?: Authenticator;
@@ -659,6 +674,56 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         return;
     }
 
+    const roomEventsMatch = /^\/v1\/rooms\/([^/]+)\/events$/.exec(url.pathname);
+    if (roomEventsMatch && req.method === "GET") {
+        const roomId = decodeURIComponent(roomEventsMatch[1]);
+        try {
+            // Support either Authorization: Bearer <jwt> OR ?token=<jwt> for native browser EventSource.
+            const queryToken = url.searchParams.get("token")?.trim();
+            const authReq = queryToken && !req.headers.authorization
+                ? ({headers: {...req.headers, authorization: `Bearer ${queryToken}`}} as IncomingMessage)
+                : req;
+            const resolved = await authenticateRoomHttp(authReq, roomId, ctx.authenticator);
+
+            res.writeHead(200, {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache, no-transform",
+                connection: "keep-alive",
+                "x-accel-buffering": "no",
+            });
+            res.write(`event: connected\ndata: ${JSON.stringify({roomId, scopedRoomId: resolved.scopedRoomId})}\n\n`);
+            ctx.sseClients.add(res);
+
+            const unsubscribe = ctx.roomEvents.subscribe(resolved.scopedRoomId, event => {
+                if (res.writableEnded) return;
+                res.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+            });
+            const heartbeat = setInterval(() => {
+                if (!res.writableEnded) res.write(`: ping\n\n`);
+            }, 25_000);
+            if (typeof heartbeat === "object" && "unref" in heartbeat) {
+                (heartbeat as {unref?: () => void}).unref?.();
+            }
+
+            const cleanup = () => {
+                clearInterval(heartbeat);
+                unsubscribe();
+                ctx.sseClients.delete(res);
+            };
+            req.on("close", cleanup);
+            res.on("close", cleanup);
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof GuardError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 401, {error: "unauthorized", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
+        return;
+    }
+
     const threadsListMatch = /^\/v1\/rooms\/([^/]+)\/threads$/.exec(url.pathname);
     const threadCommentMatch = /^\/v1\/rooms\/([^/]+)\/threads\/([^/]+)\/comments$/.exec(url.pathname);
     const threadPatchMatch = /^\/v1\/rooms\/([^/]+)\/threads\/([^/]+)$/.exec(url.pathname);
@@ -705,6 +770,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
                 });
                 emitWebhook("thread.created", {threadId: thread.id, actor, anchor: thread.anchor, body: thread.comments[0]?.body ?? ""});
+                ctx.roomEvents.publish(resolved.scopedRoomId, "thread.created", {thread});
                 sendJson(res, 201, {thread});
                 return;
             }
@@ -724,6 +790,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     body: typeof body.body === "string" ? body.body : "",
                 });
                 emitWebhook("comment.created", {threadId, commentId: comment.id, actor, mentions: comment.mentions});
+                ctx.roomEvents.publish(resolved.scopedRoomId, "comment.created", {threadId, comment});
                 sendJson(res, 201, {comment});
                 return;
             }
@@ -743,6 +810,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 if (thread.status === "resolved") {
                     emitWebhook("thread.resolved", {threadId: thread.id, actor, status: thread.status});
                 }
+                ctx.roomEvents.publish(resolved.scopedRoomId, "thread.updated", {thread});
                 sendJson(res, 200, {thread});
                 return;
             }
@@ -837,6 +905,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     targetId: proposal.id,
                     metadata: {roomId, operation: proposal.operation, model: proposal.model},
                 });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "proposal.created", {proposal});
                 sendJson(res, 201, {proposal});
                 return;
             }
@@ -863,6 +932,11 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     targetId: proposal.id,
                     metadata: {roomId, agentId: proposal.agentId, note},
                 });
+                ctx.roomEvents.publish(
+                    resolved.scopedRoomId,
+                    action === "accepted" ? "proposal.accepted" : "proposal.rejected",
+                    {proposal},
+                );
                 sendJson(res, 200, {proposal});
                 return;
             }
@@ -914,6 +988,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     anchor: (body.anchor as AnchorRange | null | undefined) ?? null,
                     ttlSec: body.ttlSec === undefined ? 30 : Number(body.ttlSec),
                 });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "lease.acquired", {lease});
                 sendJson(res, 201, {lease});
                 return;
             }
@@ -924,6 +999,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                 if (!released) {
                     throw new HttpError(404, "lease_not_found", `Active lease "${leaseId}" not found or owned by another holder`);
                 }
+                ctx.roomEvents.publish(resolved.scopedRoomId, "lease.released", {leaseId});
                 sendJson(res, 200, {released: true, leaseId});
                 return;
             }
@@ -984,6 +1060,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     task: typeof body.task === "string" ? body.task : "",
                     status: typeof body.status === "string" ? (body.status as AgentRunStatus) : "thinking",
                 });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "agent.run.started", {run});
                 sendJson(res, 201, {run});
                 return;
             }
@@ -1026,6 +1103,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     });
                     void ctx.webhooks.deliverDue().catch(() => undefined);
                 }
+                ctx.roomEvents.publish(resolved.scopedRoomId, "agent.run.updated", {run});
                 sendJson(res, 200, {run});
                 return;
             }
@@ -1042,6 +1120,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     targetId: run.id,
                     metadata: {roomId, agentId: run.agentId, model: run.model},
                 });
+                ctx.roomEvents.publish(resolved.scopedRoomId, "agent.run.cancelled", {run});
                 sendJson(res, 200, {run});
                 return;
             }
@@ -1723,6 +1802,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                         rationale: typeof args.rationale === "string" ? args.rationale : "",
                         confidence: typeof args.confidence === "number" ? args.confidence : null,
                     });
+                    ctx.roomEvents.publish(scopedRoomId, "proposal.created", {proposal});
                     wrapResult({proposal});
                     return;
                 }
@@ -1743,6 +1823,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                             intent: typeof args.intent === "string" ? args.intent : "mcp-editing",
                             ttlSec: args.ttlSec === undefined ? 30 : Number(args.ttlSec),
                         });
+                        ctx.roomEvents.publish(scopedRoomId, "lease.acquired", {lease});
                         wrapResult({lease});
                     } catch (err) {
                         if (err instanceof LeaseConflictError) {
@@ -1758,6 +1839,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     const leaseId = typeof args.leaseId === "string" ? args.leaseId.trim() : "";
                     const holder = typeof args.holder === "string" && args.holder.trim() ? args.holder.trim() : undefined;
                     const released = ctx.leases.release(scopedRoomId, leaseId, holder);
+                    if (released) ctx.roomEvents.publish(scopedRoomId, "lease.released", {leaseId});
                     wrapResult({released, leaseId});
                     return;
                 }
@@ -1769,6 +1851,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                         body: typeof args.body === "string" ? args.body : "",
                         anchor: null,
                     });
+                    ctx.roomEvents.publish(scopedRoomId, "thread.created", {thread});
                     wrapResult({thread});
                     return;
                 }
