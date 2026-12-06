@@ -22,6 +22,12 @@ export interface PostgresStorageAdapterOptions {
     sql: SqlExecutor;
     /** Optional table name prefix (default: `"doc_sync_"`). Only `[a-z0-9_]` characters are allowed. */
     tablePrefix?: string;
+    /**
+     * Acquire a per-document PostgreSQL transaction advisory lock (`pg_advisory_xact_lock(hashtext($1))`)
+     * on writes and checkpoints to enforce strict single-writer serialization across multiple server pods.
+     * Defaults to `false` for compatibility with lightweight SQL mocks; enabled by default in `cloud-server`.
+     */
+    advisoryLocks?: boolean;
 }
 
 const VALID_PREFIX = /^[a-z0-9_]+$/;
@@ -63,6 +69,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
     private readonly checkpointsTable: string;
     private readonly recordsTable: string;
     private readonly prefix: string;
+    private readonly advisoryLocks: boolean;
 
     constructor(options: PostgresStorageAdapterOptions) {
         const prefix = options.tablePrefix ?? "doc_sync_";
@@ -71,6 +78,18 @@ export class PostgresStorageAdapter implements StorageAdapter {
         this.prefix = prefix;
         this.checkpointsTable = `${prefix}checkpoints`;
         this.recordsTable = `${prefix}records`;
+        this.advisoryLocks = Boolean(options.advisoryLocks);
+    }
+
+    /**
+     * Execute a critical section serialized per `docId` across all server pods
+     * via PostgreSQL's transaction-scoped advisory lock (`pg_advisory_xact_lock`).
+     */
+    async withDocumentLock<T>(docId: string, fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+        return this.runInTransaction(async tx => {
+            await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`${this.prefix}:${docId}`]);
+            return fn(tx);
+        });
     }
 
     /** Create checkpoint and WAL tables if they do not already exist. */
@@ -101,6 +120,15 @@ export class PostgresStorageAdapter implements StorageAdapter {
     }
 
     async append(docId: string, record: DurableHubRecord): Promise<void> {
+        if (this.advisoryLocks) {
+            await this.withDocumentLock(docId, async tx => {
+                await tx.query(
+                    `INSERT INTO ${this.recordsTable} (doc_id, payload) VALUES ($1, $2::jsonb)`,
+                    [docId, JSON.stringify(record)],
+                );
+            });
+            return;
+        }
         await this.sql.query(
             `INSERT INTO ${this.recordsTable} (doc_id, payload) VALUES ($1, $2::jsonb)`,
             [docId, JSON.stringify(record)],
@@ -112,7 +140,13 @@ export class PostgresStorageAdapter implements StorageAdapter {
         checkpoint: HubCheckpoint,
         retainedRecords: DurableHubRecord[] = [],
     ): Promise<void> {
-        await this.runInTransaction(async tx => {
+        const run = async (tx: SqlExecutor): Promise<void> => {
+            if (this.advisoryLocks) {
+                await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`${this.prefix}:${docId}`]);
+            }
+            const monotonicGuard = this.advisoryLocks
+                ? ` WHERE EXCLUDED.server_seq >= ${this.checkpointsTable}.server_seq`
+                : "";
             await tx.query(
                 `INSERT INTO ${this.checkpointsTable} (doc_id, epoch, server_seq, payload, updated_at)
                  VALUES ($1, $2, $3, $4::jsonb, NOW())
@@ -120,7 +154,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
                    epoch = EXCLUDED.epoch,
                    server_seq = EXCLUDED.server_seq,
                    payload = EXCLUDED.payload,
-                   updated_at = NOW()`,
+                   updated_at = NOW()${monotonicGuard}`,
                 [docId, checkpoint.epoch, checkpoint.serverSeq, JSON.stringify(checkpoint)],
             );
             await tx.query(
@@ -133,7 +167,8 @@ export class PostgresStorageAdapter implements StorageAdapter {
                     [docId, JSON.stringify(record)],
                 );
             }
-        });
+        };
+        await this.runInTransaction(run);
     }
 
     async delete(docId: string): Promise<void> {

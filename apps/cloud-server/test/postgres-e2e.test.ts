@@ -371,3 +371,83 @@ test(
         }
     },
 );
+
+test(
+    "PostgreSQL 16 E2E: multi-pod concurrent single-writer advisory locks serialize writes and enforce monotonic checkpoints",
+    {skip: !DATABASE_URL && "DATABASE_URL not set; skipping real PostgreSQL E2E test"},
+    async () => {
+        interface PgClientLike {
+            query(sql: string, params?: unknown[]): Promise<{rows: unknown[]}>;
+            release(): void;
+        }
+        interface PgPoolLike {
+            query(sql: string, params?: unknown[]): Promise<{rows: unknown[]}>;
+            connect(): Promise<PgClientLike>;
+            end(): Promise<void>;
+        }
+        const pgModName: string = "pg";
+        const {Pool} = (await import(pgModName)) as {Pool: new (cfg: {connectionString?: string; max?: number}) => PgPoolLike};
+        const {PostgresStorageAdapter} = await import("../../../packages/doc-sync/src/server/index.ts");
+        const poolA = new Pool({connectionString: DATABASE_URL, max: 6});
+        const poolB = new Pool({connectionString: DATABASE_URL, max: 6});
+        const makeExec = (pool: PgPoolLike) => ({
+            async query<Row = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+                const res = await pool.query(sql, params ? [...params] : undefined);
+                return {rows: res.rows as Row[]};
+            },
+            async transaction<T>(fn: (tx: {query<Row = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<{rows: Row[]}>}) => Promise<T>) {
+                const client = await pool.connect();
+                try {
+                    await client.query("BEGIN");
+                    const res = await fn({
+                        async query<Row = Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+                            const q = await client.query(sql, params ? [...params] : undefined);
+                            return {rows: q.rows as Row[]};
+                        },
+                    });
+                    await client.query("COMMIT");
+                    return res;
+                } catch (err) {
+                    await client.query("ROLLBACK").catch(() => undefined);
+                    throw err;
+                } finally {
+                    client.release();
+                }
+            },
+        });
+
+        const docId = `pg-lock-race-${Date.now()}`;
+        const adapterA = new PostgresStorageAdapter({sql: makeExec(poolA), advisoryLocks: true});
+        const adapterB = new PostgresStorageAdapter({sql: makeExec(poolB), advisoryLocks: true});
+        await adapterA.ensureSchema();
+
+        try {
+            // Race 20 concurrent appends across 2 separate Postgres pools (simulating 2 pods)
+            const writers = Array.from({length: 20}, (_, i) => {
+                const adapter = i % 2 === 0 ? adapterA : adapterB;
+                return adapter.append(docId, {
+                    kind: "change",
+                    envelope: {
+                        seq: i + 1,
+                        change: {actor: i % 2 === 0 ? "pod-a" : "pod-b", seq: i + 1, ops: []},
+                    },
+                } as never);
+            });
+            await Promise.all(writers);
+
+            const loaded = await adapterA.load(docId);
+            assert.ok(loaded);
+            assert.equal(loaded.records.length, 20, "Every concurrent cross-pod write must survive under pg_advisory_xact_lock");
+
+            // Monotonic server_seq guard prevents a stale lagging pod from regressing a newer checkpoint
+            await adapterA.saveCheckpoint(docId, {epoch: "ep-1", serverSeq: 50} as never, []);
+            await adapterB.saveCheckpoint(docId, {epoch: "ep-1", serverSeq: 12} as never, []);
+            const after = await adapterA.load(docId);
+            assert.equal(after?.checkpoint?.serverSeq, 50, "Lagging pod checkpoint (seq 12) must not overwrite newer checkpoint (seq 50)");
+        } finally {
+            await adapterA.delete(docId);
+            await poolA.end();
+            await poolB.end();
+        }
+    },
+);
