@@ -56,6 +56,7 @@ jobs:
             apps/cloud-server/test/cloud-server.test.ts \
             apps/cloudflare-worker/test/cloudflare-worker.test.ts \
             packages/doc-sync/test/saas-extensions.test.ts \
+            packages/doc-sync/test/agent-saas.test.ts \
             packages/doc-sync-widget/test/widget.test.ts \
             examples/test/token-proxy.test.ts
 

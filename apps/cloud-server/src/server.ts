@@ -1577,6 +1577,223 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         return;
     }
 
+    if (req.method === "POST" && url.pathname === "/v1/mcp") {
+        try {
+            let matchedKey: ApiKeyRecord | null = null;
+            if (await ctx.apiKeyStore.hasKeys()) {
+                matchedKey = await authenticateControlPlane(req, ctx);
+                if (!matchedKey) {
+                    throw new HttpError(401, "unauthorized", "Valid tenant API key or Desk session required for /v1/mcp");
+                }
+            }
+            const tenantId = matchedKey ? matchedKey.tenantId : "default";
+            const projectId = matchedKey ? matchedKey.projectId : "default";
+            const scopeRoom = (roomId: string) => (ctx.authMode === "jwt" ? `${tenantId}:${projectId}:${roomId}` : roomId);
+
+            const raw = await readJsonBody(req, 64 * 1024);
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+                throw new HttpError(400, "invalid_jsonrpc", "MCP request must be a JSON-RPC 2.0 object");
+            }
+            const rpc = raw as {jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown>};
+            const id = rpc.id ?? null;
+
+            const reply = (result: unknown) => sendJson(res, 200, {jsonrpc: "2.0", id, result});
+            const replyErr = (code: number, message: string, data?: unknown) =>
+                sendJson(res, 200, {jsonrpc: "2.0", id, error: {code, message, ...(data !== undefined ? {data} : {})}});
+
+            if (rpc.method === "initialize") {
+                reply({
+                    protocolVersion: "2024-11-05",
+                    serverInfo: {name: "doc-sync-cloud-mcp", version: "0.1.0"},
+                    capabilities: {tools: {}},
+                });
+                return;
+            }
+
+            if (rpc.method === "tools/list") {
+                reply({
+                    tools: [
+                        {
+                            name: "docsync_read_context",
+                            description: "Read collaborative room context: open threads, pending AI proposals, active leases, and recent agent runs.",
+                            inputSchema: {type: "object", properties: {roomId: {type: "string"}}, required: ["roomId"]},
+                        },
+                        {
+                            name: "docsync_propose_edit",
+                            description: "Submit an anchor-bound AI Track-Changes proposal for human-in-the-loop review.",
+                            inputSchema: {
+                                type: "object",
+                                properties: {
+                                    roomId: {type: "string"},
+                                    agentId: {type: "string"},
+                                    model: {type: "string"},
+                                    originalText: {type: "string"},
+                                    proposedText: {type: "string"},
+                                    rationale: {type: "string"},
+                                    confidence: {type: "number"},
+                                },
+                                required: ["roomId", "proposedText"],
+                            },
+                        },
+                        {
+                            name: "docsync_acquire_lease",
+                            description: "Acquire a cooperative TTL section soft-lock to avoid conflicting with concurrent AI agents.",
+                            inputSchema: {
+                                type: "object",
+                                properties: {
+                                    roomId: {type: "string"},
+                                    sectionId: {type: "string"},
+                                    holder: {type: "string"},
+                                    intent: {type: "string"},
+                                    ttlSec: {type: "number"},
+                                },
+                                required: ["roomId", "sectionId"],
+                            },
+                        },
+                        {
+                            name: "docsync_release_lease",
+                            description: "Release a previously acquired cooperative section soft-lock.",
+                            inputSchema: {
+                                type: "object",
+                                properties: {roomId: {type: "string"}, leaseId: {type: "string"}, holder: {type: "string"}},
+                                required: ["roomId", "leaseId"],
+                            },
+                        },
+                        {
+                            name: "docsync_create_thread",
+                            description: "Create an anchor-bound review comment thread in a collaborative room.",
+                            inputSchema: {
+                                type: "object",
+                                properties: {roomId: {type: "string"}, actor: {type: "string"}, body: {type: "string"}},
+                                required: ["roomId", "body"],
+                            },
+                        },
+                        {
+                            name: "docsync_list_runs",
+                            description: "List AI agent runs and token/cost telemetry summary for a room.",
+                            inputSchema: {type: "object", properties: {roomId: {type: "string"}}, required: ["roomId"]},
+                        },
+                    ],
+                });
+                return;
+            }
+
+            if (rpc.method === "tools/call") {
+                const toolName = typeof rpc.params?.name === "string" ? rpc.params.name : "";
+                const args = (rpc.params?.arguments && typeof rpc.params.arguments === "object" && !Array.isArray(rpc.params.arguments)
+                    ? rpc.params.arguments
+                    : {}) as Record<string, unknown>;
+                const roomId = typeof args.roomId === "string" ? args.roomId.trim() : "";
+                if (!roomId) {
+                    replyErr(-32602, "roomId is required");
+                    return;
+                }
+                const scopedRoomId = scopeRoom(roomId);
+
+                const wrapResult = (payload: unknown, isError = false) =>
+                    reply({
+                        content: [{type: "text", text: JSON.stringify(payload)}],
+                        ...(isError ? {isError: true} : {}),
+                    });
+
+                if (toolName === "docsync_read_context") {
+                    const [openThreads, pendingProposals, runs] = await Promise.all([
+                        ctx.threads.listThreads(scopedRoomId, {status: "open"}),
+                        ctx.proposals.listProposals(scopedRoomId, {status: "pending"}),
+                        ctx.agentRuns.listRuns({roomId: scopedRoomId, limit: 10}),
+                    ]);
+                    const activeLeases = ctx.leases.list({roomId: scopedRoomId});
+                    wrapResult({roomId, openThreads, pendingProposals, activeLeases, recentRuns: runs});
+                    return;
+                }
+
+                if (toolName === "docsync_propose_edit") {
+                    if (typeof args.proposedText !== "string") {
+                        replyErr(-32602, "proposedText must be a string");
+                        return;
+                    }
+                    const proposal = await ctx.proposals.createProposal({
+                        roomId: scopedRoomId,
+                        tenantId,
+                        projectId,
+                        agentId: typeof args.agentId === "string" && args.agentId.trim() ? args.agentId.trim() : "mcp-agent",
+                        model: typeof args.model === "string" ? args.model : "mcp-client",
+                        originalText: typeof args.originalText === "string" ? args.originalText : "",
+                        proposedText: args.proposedText,
+                        rationale: typeof args.rationale === "string" ? args.rationale : "",
+                        confidence: typeof args.confidence === "number" ? args.confidence : null,
+                    });
+                    wrapResult({proposal});
+                    return;
+                }
+
+                if (toolName === "docsync_acquire_lease") {
+                    const sectionId = typeof args.sectionId === "string" ? args.sectionId.trim() : "";
+                    if (!sectionId) {
+                        replyErr(-32602, "sectionId is required");
+                        return;
+                    }
+                    try {
+                        const lease = ctx.leases.acquire({
+                            roomId: scopedRoomId,
+                            tenantId,
+                            projectId,
+                            sectionId,
+                            holder: typeof args.holder === "string" && args.holder.trim() ? args.holder.trim() : "mcp-agent",
+                            intent: typeof args.intent === "string" ? args.intent : "mcp-editing",
+                            ttlSec: args.ttlSec === undefined ? 30 : Number(args.ttlSec),
+                        });
+                        wrapResult({lease});
+                    } catch (err) {
+                        if (err instanceof LeaseConflictError) {
+                            wrapResult({error: err.code, message: err.message, existingLease: err.existingLease}, true);
+                        } else {
+                            throw err;
+                        }
+                    }
+                    return;
+                }
+
+                if (toolName === "docsync_release_lease") {
+                    const leaseId = typeof args.leaseId === "string" ? args.leaseId.trim() : "";
+                    const holder = typeof args.holder === "string" && args.holder.trim() ? args.holder.trim() : undefined;
+                    const released = ctx.leases.release(scopedRoomId, leaseId, holder);
+                    wrapResult({released, leaseId});
+                    return;
+                }
+
+                if (toolName === "docsync_create_thread") {
+                    const thread = await ctx.threads.createThread({
+                        roomId: scopedRoomId,
+                        actor: typeof args.actor === "string" && args.actor.trim() ? args.actor.trim() : "mcp-agent",
+                        body: typeof args.body === "string" ? args.body : "",
+                        anchor: null,
+                    });
+                    wrapResult({thread});
+                    return;
+                }
+
+                if (toolName === "docsync_list_runs") {
+                    const runs = await ctx.agentRuns.listRuns({roomId: scopedRoomId, limit: 20});
+                    wrapResult({runs, summary: summarizeAgentRuns(runs)});
+                    return;
+                }
+
+                replyErr(-32601, `Unknown MCP tool "${toolName}"`);
+                return;
+            }
+
+            replyErr(-32601, `Unsupported MCP method "${String(rpc.method)}"`);
+        } catch (error) {
+            if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else {
+                sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
+            }
+        }
+        return;
+    }
+
     if (req.method === "GET" && (url.pathname === "/desk" || url.pathname === "/desk/")) {
         res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
         res.end(renderDeskHtml({storageKind: ctx.storageKind, authMode: ctx.authMode}));

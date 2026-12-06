@@ -301,6 +301,7 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
           </select>
           <label class="muted"><input id="featPresence" type="checkbox" checked /> presence</label>
           <label class="muted"><input id="featThreads" type="checkbox" checked /> threads</label>
+          <label class="muted"><input id="featProposals" type="checkbox" checked /> proposals</label>
           <label class="muted"><input id="featP2p" type="checkbox" /> offline-p2p</label>
           <button id="copySnippetBtn" class="ghost sm" type="button" style="margin-left:auto;">Copy</button>
           <button id="togglePreviewBtn" class="ghost sm" type="button">Live Preview</button>
@@ -356,6 +357,26 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         </div>
       </section>
     </div>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h2 style="margin:0;">AI Agent Operations, Proposals &amp; Kill-Switch</h2>
+        <div class="badges" id="agentStatsBadges">
+          <span class="pill">runs: 0</span>
+          <span class="pill">proposals: 0</span>
+          <span class="pill">leases: 0</span>
+          <span class="pill">tokens: 0</span>
+          <span class="pill">cost: $0.0000</span>
+          <span class="pill">MCP: POST /v1/mcp</span>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Run ID</th><th>Agent / Model</th><th>Room</th><th>Task</th><th>Status</th><th>Tokens</th><th>Cost</th><th>Kill-Switch</th></tr>
+        </thead>
+        <tbody id="agentRunsBody"><tr><td colspan="8" class="muted">No AI agent runs recorded yet.</td></tr></tbody>
+      </table>
+    </section>
 
     <section class="card">
       <h2>Tenant Usage Buckets</h2>
@@ -587,6 +608,7 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       const feats = [];
       if (document.getElementById("featPresence").checked) feats.push("presence");
       if (document.getElementById("featThreads").checked) feats.push("threads");
+      if (document.getElementById("featProposals").checked) feats.push("proposals");
       if (document.getElementById("featP2p").checked) feats.push("offline-p2p");
       return feats;
     }
@@ -668,6 +690,44 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
         lastDeliveries = data.webhooks.recent || [];
         renderQuotaCard(data.quota, data.billing);
         renderUsageChart(lastBuckets);
+
+        const ai = data.agentTelemetry || {totalRuns: 0, activeRuns: 0, promptTokens: 0, completionTokens: 0, totalCostUsd: 0, pendingProposals: 0, activeLeases: 0, recentRuns: []};
+        document.getElementById("agentStatsBadges").innerHTML =
+          '<span class="pill">runs: ' + ai.totalRuns + ' (' + ai.activeRuns + ' active)</span>' +
+          '<span class="pill">pending proposals: ' + ai.pendingProposals + '</span>' +
+          '<span class="pill">leases: ' + ai.activeLeases + '</span>' +
+          '<span class="pill">tokens: ' + (ai.promptTokens + ai.completionTokens).toLocaleString() + '</span>' +
+          '<span class="pill">cost: $' + Number(ai.totalCostUsd || 0).toFixed(4) + '</span>' +
+          '<span class="pill">MCP: POST /v1/mcp</span>';
+
+        const runsBody = document.getElementById("agentRunsBody");
+        if (!ai.recentRuns || !ai.recentRuns.length) {
+          runsBody.innerHTML = '<tr><td colspan="8" class="muted">No AI agent runs recorded yet.</td></tr>';
+        } else {
+          const activeSet = new Set(["queued", "thinking", "streaming", "awaiting_review"]);
+          runsBody.innerHTML = ai.recentRuns.map(r => {
+            const cls = r.status === "completed" ? "status-ok" : (r.status === "cancelled" || r.status === "failed" ? "status-dlq" : "status-pending");
+            const logicalRoom = r.roomId.includes(":") ? r.roomId.split(":").slice(2).join(":") : r.roomId;
+            return "<tr><td><code>" + esc(r.id) + "</code></td><td><strong>" + esc(r.agentId) + '</strong><div class="muted">' + esc(r.model) + "</div></td>" +
+              "<td>" + esc(logicalRoom) + "</td><td>" + esc(r.task || "-") + '</td><td><span class="' + cls + '">' + esc(r.status) + "</span></td>" +
+              "<td>" + (r.promptTokens + r.completionTokens).toLocaleString() + "</td><td>$" + Number(r.costUsd || 0).toFixed(4) + "</td><td>" +
+              (activeSet.has(r.status)
+                ? '<button class="ghost sm" style="color:#ef4444;border-color:rgba(239,68,68,0.4);" data-cancel-run="' + esc(r.id) + '" data-cancel-room="' + esc(logicalRoom) + '" type="button">Cancel Run</button>'
+                : "-") +
+              "</td></tr>";
+          }).join("");
+          for (const btn of runsBody.querySelectorAll("button[data-cancel-run]")) {
+            btn.addEventListener("click", async () => {
+              const runId = btn.dataset.cancelRun;
+              const room = btn.dataset.cancelRoom;
+              await fetch("/v1/rooms/" + encodeURIComponent(room) + "/agent-runs/" + encodeURIComponent(runId) + "/cancel", {
+                method: "POST",
+                headers: authHeaders(),
+              });
+              void refreshDesk();
+            });
+          }
+        }
 
         const usageBody = document.getElementById("usageBody");
         if (!data.usage.buckets.length) {
@@ -867,7 +927,7 @@ export function renderDeskHtml(params: {storageKind: string; authMode: string}):
       void loadWebhooks();
     }
 
-    for (const id of ["snRoom", "snAuth", "snTheme", "featPresence", "featThreads", "featP2p"]) {
+    for (const id of ["snRoom", "snAuth", "snTheme", "featPresence", "featThreads", "featProposals", "featP2p"]) {
       document.getElementById(id).addEventListener("input", updateSnippet);
       document.getElementById(id).addEventListener("change", updateSnippet);
     }

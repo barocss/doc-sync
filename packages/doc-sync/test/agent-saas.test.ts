@@ -359,3 +359,86 @@ test("AgentParticipant SDK v2 tracks runs, reads structured context, proposes ed
         await app.close();
     }
 });
+
+test("cloud server exposes Hosted HTTP MCP JSON-RPC gateway at POST /v1/mcp and AI Operations panel in /desk", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "mcp-gateway-secret",
+        apiKeys: [{key: "sk_live_acme", tenantId: "acme", projectId: "docs"}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    const callMcp = async (method: string, params?: Record<string, unknown>, key = "sk_live_acme") => {
+        const res = await fetch(`${bound.url}/v1/mcp`, {
+            method: "POST",
+            headers: {"content-type": "application/json", authorization: `Bearer ${key}`},
+            body: JSON.stringify({jsonrpc: "2.0", id: 1, method, params}),
+        });
+        assert.equal(res.status, 200);
+        return (await res.json()) as {result?: Record<string, unknown>; error?: {code: number; message: string}};
+    };
+
+    try {
+        // Desk HTML renders AI Agent Operations & Kill-Switch panel
+        const deskHtml = await (await fetch(`${bound.url}/desk`)).text();
+        assert.equal(deskHtml.includes("AI Agent Operations, Proposals &amp; Kill-Switch"), true);
+        assert.equal(deskHtml.includes("MCP: POST /v1/mcp"), true);
+
+        // Unauthenticated MCP call is rejected
+        const unauth = await fetch(`${bound.url}/v1/mcp`, {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({jsonrpc: "2.0", id: 1, method: "initialize"}),
+        });
+        assert.equal(unauth.status, 401);
+
+        // initialize & tools/list
+        const init = await callMcp("initialize");
+        assert.equal((init.result?.serverInfo as {name: string}).name, "doc-sync-cloud-mcp");
+
+        const list = await callMcp("tools/list");
+        const tools = list.result?.tools as Array<{name: string}>;
+        assert.equal(tools.length, 6);
+        assert.equal(tools.some(t => t.name === "docsync_propose_edit"), true);
+        assert.equal(tools.some(t => t.name === "docsync_acquire_lease"), true);
+
+        // Acquire lease, submit proposal, read context, release lease via MCP tools/call
+        const leaseCall = await callMcp("tools/call", {
+            name: "docsync_acquire_lease",
+            arguments: {roomId: "mcp-doc", sectionId: "intro", holder: "claude-mcp", intent: "drafting"},
+        });
+        const leasePayload = JSON.parse((leaseCall.result?.content as Array<{text: string}>)[0].text) as {lease: {id: string}};
+        assert.ok(leasePayload.lease.id);
+
+        const propCall = await callMcp("tools/call", {
+            name: "docsync_propose_edit",
+            arguments: {
+                roomId: "mcp-doc",
+                agentId: "claude-mcp",
+                proposedText: "Added via Hosted MCP Gateway",
+                rationale: "External agent contribution",
+            },
+        });
+        const propPayload = JSON.parse((propCall.result?.content as Array<{text: string}>)[0].text) as {proposal: {id: string}};
+        assert.ok(propPayload.proposal.id);
+
+        const ctxCall = await callMcp("tools/call", {
+            name: "docsync_read_context",
+            arguments: {roomId: "mcp-doc"},
+        });
+        const ctxPayload = JSON.parse((ctxCall.result?.content as Array<{text: string}>)[0].text) as {
+            pendingProposals: Array<{id: string}>;
+            activeLeases: Array<{id: string}>;
+        };
+        assert.equal(ctxPayload.pendingProposals.length, 1);
+        assert.equal(ctxPayload.activeLeases.length, 1);
+
+        const relCall = await callMcp("tools/call", {
+            name: "docsync_release_lease",
+            arguments: {roomId: "mcp-doc", leaseId: leasePayload.lease.id, holder: "claude-mcp"},
+        });
+        const relPayload = JSON.parse((relCall.result?.content as Array<{text: string}>)[0].text) as {released: boolean};
+        assert.equal(relPayload.released, true);
+    } finally {
+        await app.close();
+    }
+});
