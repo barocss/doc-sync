@@ -1,0 +1,21 @@
+{
+  "name": "doc-sync-vue-host-example",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:token": "node server/token-proxy.mjs",
+    "dev:web": "vite --port 5174",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@barocss/doc-sync": "^0.1.1",
+    "@barocss/doc-sync-widget": "^0.1.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  }
+}
