@@ -14,8 +14,13 @@ export type {
     StorageAdapter,
     StoredDocumentState,
 } from "./storage.ts";
-export {createDataHub} from "./data.ts";
-export type {DataHubOptions} from "./data.ts";
+export {DataHub, createDataHub} from "./data.ts";
+export type {
+    DataCompactionPolicy,
+    DataCompactionResult,
+    DataCompactionState,
+    DataHubOptions,
+} from "./data.ts";
 export {
     DEFAULT_PAYLOAD_LIMITS,
     GuardError,
