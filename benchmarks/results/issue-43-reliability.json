@@ -1,0 +1,23 @@
+{
+  "generatedAt": "2026-12-08T09:58:51.385Z",
+  "rounds": 1800,
+  "simulatedRealTimeMinutes": 30,
+  "dataGcCompaction": {
+    "compactions": 6,
+    "totalReclaimedItems": 1785,
+    "retainedDeletedIds": 1785,
+    "deletedIdResurrectionBlocked": true,
+    "finalSnapshotItems": 16,
+    "durationMs": 26019.41
+  },
+  "structuralSheetS3": {
+    "peers": 4,
+    "cellMutations": 1744,
+    "axisMutations": 36,
+    "undoRedoOps": 40,
+    "finalRows": 12,
+    "finalColumns": 6,
+    "allFourPeersConverged": true,
+    "durationMs": 91582.17
+  }
+}
