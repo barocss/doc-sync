@@ -8,8 +8,8 @@ import type {Doc, Item, Op, TextBlock} from "../crdt/doc.ts";
 import type {NodeJSON} from "../crdt/model.ts";
 import type {Schema} from "../crdt/schema.ts";
 
-// 전후 측정으로 확인한 범위까지만 좁힌다. 많은 블록은 기존 전체 모델 캐시 경로를 유지한다.
-const MAX_TEXT_SCOPES = 8;
+// Expanded incrementally-verified text scope window to keep 9-32 block remote batches off the full-model fallback path.
+const MAX_TEXT_SCOPES = 32;
 
 /**
  * 구조와 모델 경로가 그대로인 글 블록들만 읽는다. 하나라도 불확실하면 전체 경로에 맡긴다.
@@ -134,11 +134,60 @@ export const textEventScopes = (doc: Doc, ops: Op[]) => {
     });
 };
 
-// Guard nodes count toward the limit. Large changes keep whole-model verification.
-const MAX_EVENT_WINDOW = 8;
+// Guard nodes count toward the limit. Supports 9-32 block structural batches without falling back to full-document diff.
+const MAX_EVENT_WINDOW = 32;
 
+function shallowValueEqual(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i += 1) {
+            if (!shallowValueEqual(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    const ak = Object.keys(a as Record<string, unknown>);
+    const bk = Object.keys(b as Record<string, unknown>);
+    if (ak.length !== bk.length) return false;
+    for (let i = 0; i < ak.length; i += 1) {
+        const key = ak[i];
+        if (!Object.hasOwn(b as object, key)) return false;
+        if (!shallowValueEqual((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) return false;
+    }
+    return true;
+}
+
+/** Zero-allocation structural NodeJSON equality avoiding JSON.stringify during prefix/suffix scans. */
 function equalModelNode(x: NodeJSON, y: NodeJSON): boolean {
-    return JSON.stringify(x) === JSON.stringify(y);
+    if (x === y) return true;
+    if (x.type !== y.type) return false;
+    if (x.attrs !== y.attrs && !shallowValueEqual(x.attrs ?? null, y.attrs ?? null)) return false;
+    const xr = x.runs;
+    const yr = y.runs;
+    if (xr !== yr) {
+        if (!xr || !yr || xr.length !== yr.length) return false;
+        for (let i = 0; i < xr.length; i += 1) {
+            const a = xr[i];
+            const b = yr[i];
+            if (a === b) continue;
+            if ("text" in a || "text" in b) {
+                if (!("text" in a && "text" in b) || a.text !== b.text) return false;
+                if (!shallowValueEqual(a.marks, b.marks)) return false;
+            } else if (!shallowValueEqual(a, b)) {
+                return false;
+            }
+        }
+    }
+    const xc = x.children;
+    const yc = y.children;
+    if (xc !== yc) {
+        if (!xc || !yc || xc.length !== yc.length) return false;
+        for (let i = 0; i < xc.length; i += 1) {
+            if (!equalModelNode(xc[i], yc[i])) return false;
+        }
+    }
+    return true;
 }
 
 /** Actual canonical models determine the changed range; no wire-op prediction. */

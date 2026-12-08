@@ -1,4 +1,4 @@
-import {Client} from "../client/index.ts";
+import type {Client} from "../client/index.ts";
 import type {Schema} from "../crdt/schema.ts";
 import {WebSocketTransport} from "../sync/ws-transport.ts";
 import type {SectionLease} from "./agent-leases.ts";
@@ -85,6 +85,7 @@ export class AgentParticipant {
     private readonly reconnect: boolean;
 
     private client: Client | null = null;
+    private connectSeq = 0;
     private unsubscribeClient: (() => void) | null = null;
     private lastText = "";
     private readonly textListeners = new Set<(text: string) => void>();
@@ -111,6 +112,7 @@ export class AgentParticipant {
 
     connect(): void {
         this.disconnect();
+        const seq = ++this.connectSeq;
         const transport = new WebSocketTransport({
             url: toWsUrl(this.serverUrl),
             docId: this.roomId,
@@ -118,41 +120,45 @@ export class AgentParticipant {
             token: this.tokenProvider,
             reconnect: this.reconnect,
         });
-        const client = new Client({
-            schema: this.schema,
-            actor: this.agentId,
-            transport,
-        });
-        this.client = client;
-        this.unsubscribeClient = client.subscribe({
-            update: () => {
-                const next = readFirstParagraphText(client);
-                if (next !== this.lastText) {
-                    this.lastText = next;
-                    for (const listener of this.textListeners) {
-                        listener(next);
+        void import("../client/index.ts").then(({Client}) => {
+            if (seq !== this.connectSeq) return;
+            const client = new Client({
+                schema: this.schema,
+                actor: this.agentId,
+                transport,
+            });
+            this.client = client;
+            this.unsubscribeClient = client.subscribe({
+                update: () => {
+                    const next = readFirstParagraphText(client);
+                    if (next !== this.lastText) {
+                        this.lastText = next;
+                        for (const listener of this.textListeners) {
+                            listener(next);
+                        }
+                    }
+                },
+            });
+            client.connect();
+            queueMicrotask(() => {
+                if (this.client === client) {
+                    try {
+                        client.setPresence({
+                            name: this.name,
+                            color: this.color,
+                            anchor: null,
+                            focus: null,
+                        });
+                    } catch {
+                        // Presence will publish once connected.
                     }
                 }
-            },
-        });
-        client.connect();
-        queueMicrotask(() => {
-            if (this.client === client) {
-                try {
-                    client.setPresence({
-                        name: this.name,
-                        color: this.color,
-                        anchor: null,
-                        focus: null,
-                    });
-                } catch {
-                    // Presence will publish once connected.
-                }
-            }
+            });
         });
     }
 
     disconnect(): void {
+        this.connectSeq += 1;
         if (this.unsubscribeClient) {
             this.unsubscribeClient();
             this.unsubscribeClient = null;
