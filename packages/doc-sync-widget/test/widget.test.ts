@@ -354,3 +354,27 @@ test("DocSyncSheetController syncs SparseSheet cells, live formulas (=SUM, =B2+C
         await app.close();
     }
 });
+
+test("Cloud server serves standalone single-file CDN bundle (/cdn/v1/doc-sync-widget.js) and SaaS Landing page (/landing)", async () => {
+    const app = await createCloudServer({});
+    const bound = await app.listen(0, "127.0.0.1");
+    try {
+        const cdnRes = await fetch(`${bound.url}/cdn/v1/doc-sync-widget.js`);
+        assert.equal(cdnRes.status, 200);
+        assert.match(cdnRes.headers.get("content-type") ?? "", /application\/javascript/);
+        assert.equal(cdnRes.headers.get("access-control-allow-origin"), "*");
+        const js = await cdnRes.text();
+        assert.ok(js.length > 10_000, "CDN bundle should be non-trivial minified ESM");
+        assert.equal(js.includes("doc-sync-editor"), true);
+        assert.equal(js.includes("doc-sync-canvas"), true);
+        assert.equal(js.includes("doc-sync-sheet"), true);
+
+        const landingRes = await fetch(`${bound.url}/landing`);
+        assert.equal(landingRes.status, 200);
+        const html = await landingRes.text();
+        assert.equal(html.includes("/cdn/v1/doc-sync-widget.js"), true);
+        assert.equal(html.includes("DocSync Cloud"), true);
+    } finally {
+        await app.close();
+    }
+});

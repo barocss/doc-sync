@@ -75,6 +75,7 @@ import type {
 } from "../../../packages/doc-sync/src/server/index.ts";
 import {renderDemoHtml} from "./demo.ts";
 import {buildDeskOverview, renderDeskHtml} from "./desk.ts";
+import {renderLandingHtml} from "./landing.ts";
 import {upgradeToMessageSocket} from "./ws-upgrade.ts";
 
 export const DEFAULT_CLOUD_SCHEMA: Schema = {
@@ -2272,6 +2273,30 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             } else {
                 sendJson(res, 400, {error: "bad_request", message: error instanceof Error ? error.message : String(error)});
             }
+        }
+        return;
+    }
+
+    if (req.method === "GET" && (url.pathname === "/landing" || url.pathname === "/landing/")) {
+        res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
+        res.end(renderLandingHtml({storageKind: ctx.storageKind, authMode: ctx.authMode}));
+        return;
+    }
+
+    if (req.method === "GET" && (url.pathname === "/cdn/v1/doc-sync-widget.js" || url.pathname === "/cdn/v1/widget.js")) {
+        const target = resolve(WIDGET_DIST_DIR, "cdn.js");
+        try {
+            const content = await readFile(target);
+            res.writeHead(200, {
+                "content-type": "application/javascript; charset=utf-8",
+                "access-control-allow-origin": "*",
+                "cache-control": "public, max-age=3600",
+                "content-length": String(content.byteLength),
+            });
+            res.end(content);
+        } catch {
+            res.writeHead(404, {"content-type": "application/json"});
+            res.end(JSON.stringify({error: "cdn_bundle_not_built", message: "Run npm run build to generate dist/cdn.js"}));
         }
         return;
     }
