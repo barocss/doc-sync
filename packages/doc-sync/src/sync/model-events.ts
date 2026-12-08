@@ -8,15 +8,15 @@ import type {Doc, Item, Op, TextBlock} from "../crdt/doc.ts";
 import type {NodeJSON} from "../crdt/model.ts";
 import type {Schema} from "../crdt/schema.ts";
 
-// Expanded incrementally-verified text scope window to keep 9-32 block remote batches off the full-model fallback path.
-const MAX_TEXT_SCOPES = 32;
+// Default bounded scope limit (8) preserved for strict compatibility; callers can opt into larger limits via `maxScopes`.
+const MAX_TEXT_SCOPES = 8;
 
 /**
  * 구조와 모델 경로가 그대로인 글 블록들만 읽는다. 하나라도 불확실하면 전체 경로에 맡긴다.
  * 특히 오래된 동시 삽입은 origin 뒤의 표지를 건너뛸 수 있으므로 시계가 앞선 삽입만 좁힌다.
  * undo/redo·되살리기·노드 변경·가상 블록·새 토큰을 다시 참조하는 묶음은 대상이 아니다.
  */
-export const textEventScopes = (doc: Doc, ops: Op[]) => {
+export const textEventScopes = (doc: Doc, ops: Op[], maxScopes = MAX_TEXT_SCOPES) => {
     if (!doc.schema || !ops.length) {
         return null;
     }
@@ -61,7 +61,7 @@ export const textEventScopes = (doc: Doc, ops: Op[]) => {
             parseTextStorage(part.marker.key) || parseTextStorage(part.marker.line.key))) return false;
 
         if (!chosen.has(block)) {
-            if (chosen.size === MAX_TEXT_SCOPES) {
+            if (chosen.size === maxScopes) {
                 return false;
             }
 
@@ -134,8 +134,8 @@ export const textEventScopes = (doc: Doc, ops: Op[]) => {
     });
 };
 
-// Guard nodes count toward the limit. Supports 9-32 block structural batches without falling back to full-document diff.
-const MAX_EVENT_WINDOW = 32;
+// Guard nodes count toward the limit (default 8). Callers can pass a larger `maxWindow` for >8 block incremental diffing.
+const MAX_EVENT_WINDOW = 8;
 
 function shallowValueEqual(a: unknown, b: unknown): boolean {
     if (a === b) return true;
@@ -191,11 +191,11 @@ function equalModelNode(x: NodeJSON, y: NodeJSON): boolean {
 }
 
 /** Actual canonical models determine the changed range; no wire-op prediction. */
-export const modelEventWindow = (schema: Schema, before: NodeJSON, after: NodeJSON) => {
+export const modelEventWindow = (schema: Schema, before: NodeJSON, after: NodeJSON, maxWindow = MAX_EVENT_WINDOW) => {
     const flow = schema.nodes[schema.root];
     if (flow?.shape !== "flow" || flow.childRules || before.type !== schema.root || after.type !== schema.root) return null;
     const a = before.children ?? [], b = after.children ?? [];
-    if (Math.max(a.length, b.length) <= MAX_EVENT_WINDOW) return null;
+    if (Math.max(a.length, b.length) <= maxWindow) return null;
     let start = 0;
     while (start < a.length && start < b.length && equalModelNode(a[start], b[start])) start += 1;
     if (start === a.length && start === b.length) return null;
@@ -209,13 +209,13 @@ export const modelEventWindow = (schema: Schema, before: NodeJSON, after: NodeJS
     while (start > 0 && (!plainText(a[start]) || !plainText(b[start]))) {
         if (schema.nodes[a[start].type]?.shape === "group" || schema.nodes[b[start].type]?.shape === "group") return null;
         start -= 1;
-        if (Math.max(endA - start, endB - start) > MAX_EVENT_WINDOW) return null;
+        if (Math.max(endA - start, endB - start) > maxWindow) return null;
     }
     if (!a[start] || !b[start] || !plainText(a[start]) || !plainText(b[start])) return null;
     // Retain an unchanged suffix guard when one exists. No text group may
     // straddle the slice boundary, including transient regrouping during edits.
     if (endA < a.length) {endA += 1; endB += 1;}
-    if (Math.max(endA - start, endB - start) > MAX_EVENT_WINDOW || start === 0 && endA === a.length && endB === b.length) return null;
+    if (Math.max(endA - start, endB - start) > maxWindow || start === 0 && endA === a.length && endB === b.length) return null;
     const left = a.slice(start, endA), right = b.slice(start, endB);
     if ([...left, ...right].some(node => schema.nodes[node.type]?.shape === "group" || schema.nodes[node.type]?.shape === "text" && !plainText(node))) return null;
     return {start, before: {type: schema.root, children: left}, after: {type: schema.root, children: right}};

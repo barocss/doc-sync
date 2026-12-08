@@ -5,13 +5,11 @@ import {
     Doc,
     SchemaMigrationError,
     applySchemaMigration,
-    migrateHubSchema,
     migrateLocalClientState,
     planSchemaMigration,
-    rollbackHubMigration,
 } from "../src/index.ts";
 import type {Schema} from "../src/index.ts";
-import {DocHub} from "../src/server/index.ts";
+import {DocHub, migrateHubSchema, rollbackHubMigration} from "../src/server/index.ts";
 
 const SCHEMA_V1: Schema = {
     root: "document",

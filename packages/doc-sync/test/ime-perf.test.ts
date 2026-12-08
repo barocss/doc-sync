@@ -41,14 +41,14 @@ test("model-events keeps 16-block (>8) remote batches on fast incremental textEv
     }));
     const wireOps = docB.edit(editOps).ops;
 
-    const scopes = textEventScopes(docA, wireOps);
+    const scopes = textEventScopes(docA, wireOps, 32);
     assert.ok(scopes, "16-block remote text batch must stay on incremental textEventScopes path");
     assert.equal(scopes.length, 16);
 
     for (const op of wireOps) docA.apply(op);
     const after = docA.toJSON();
 
-    const win = modelEventWindow(SCHEMA, before, after);
+    const win = modelEventWindow(SCHEMA, before, after, 32);
     assert.ok(win, "16-block structural diff inside 80-block doc must use bounded modelEventWindow");
     assert.equal(win.start, 19); // Includes leading plain-text guard block
     assert.equal(win.after.children?.length, 18); // 16 changed + 2 guard blocks
