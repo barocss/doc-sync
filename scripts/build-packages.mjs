@@ -7,3 +7,4 @@ for (const framework of ['react', 'vue', 'svelte', 'solid']) {
     execFileSync(process.execPath, [`packages/doc-sync-presence-${framework}/build.mjs`], {stdio: 'inherit'});
 }
 execFileSync('npm', ['run', 'build', '--workspace', '@barocss/doc-sync-widget'], {stdio: 'inherit'});
+execFileSync(process.execPath, ['scripts/build-widget-cdn.mjs'], {stdio: 'inherit'});
