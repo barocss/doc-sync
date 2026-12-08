@@ -41,3 +41,25 @@ export * from "./graphic/index.ts";
 export * from "./spreadsheet/index.ts";
 
 export type {SchemaDescriptorChange, SchemaProtocolRequirements, SchemaTransitionPreflight} from "./crdt/schema-version.ts";
+export {
+    SchemaMigrationError,
+    applySchemaMigration,
+    migrateHubSchema,
+    migrateLocalClientState,
+    planSchemaMigration,
+    rollbackHubMigration,
+} from "./crdt/schema-migration.ts";
+export type {
+    ApplySchemaMigrationResult,
+    AttrMigrationPolicy,
+    LocalClientMigrationResult,
+    MarkRemovalPolicy,
+    MigrateHubSchemaOptions,
+    MigrateHubSchemaResult,
+    MigrationPreservationRecord,
+    NodeRemovalPolicy,
+    SchemaBreakingChange,
+    SchemaBreakingKind,
+    SchemaMigrationPlan,
+    SchemaMigrationPolicies,
+} from "./crdt/schema-migration.ts";
