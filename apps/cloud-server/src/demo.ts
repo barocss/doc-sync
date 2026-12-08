@@ -5,7 +5,7 @@ export function renderDemoHtml(params: {authMode: string}): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DocSync Live Multi-Modal SaaS Demo — Docs, Whiteboard, Sheets &amp; AI Copilot</title>
+  <title>DocSync Live SaaS Demo — Docs, Whiteboard, Sheets &amp; AI Copilot</title>
   <script type="importmap">
     {
       "imports": {
@@ -62,7 +62,7 @@ export function renderDemoHtml(params: {authMode: string}): string {
   <div class="wrap">
     <header>
       <div>
-        <h1>DocSync Live Multi-Modal SaaS Demo</h1>
+        <h1>DocSync Live SaaS Demo</h1>
         <div style="font-size:13px;color:var(--muted);">Side-by-side Shadow DOM Web Components (<code>&lt;doc-sync-editor&gt;</code>, <code>&lt;doc-sync-canvas&gt;</code>, <code>&lt;doc-sync-sheet&gt;</code>) syncing live with Presence and AI Copilot.</div>
       </div>
       <div class="nav">

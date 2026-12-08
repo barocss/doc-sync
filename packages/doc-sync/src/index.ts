@@ -44,18 +44,14 @@ export type {SchemaDescriptorChange, SchemaProtocolRequirements, SchemaTransitio
 export {
     SchemaMigrationError,
     applySchemaMigration,
-    migrateHubSchema,
-    migrateLocalClientState,
     planSchemaMigration,
-    rollbackHubMigration,
 } from "./crdt/schema-migration.ts";
+export {migrateLocalClientState} from "./local/schema-migration.ts";
+export type {LocalClientMigrationResult} from "./local/schema-migration.ts";
 export type {
     ApplySchemaMigrationResult,
     AttrMigrationPolicy,
-    LocalClientMigrationResult,
     MarkRemovalPolicy,
-    MigrateHubSchemaOptions,
-    MigrateHubSchemaResult,
     MigrationPreservationRecord,
     NodeRemovalPolicy,
     SchemaBreakingChange,

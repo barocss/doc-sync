@@ -247,3 +247,5 @@ export type {
     AgentPipelineVerdict,
     RunAgentPipelineInput,
 } from "./agent-pipeline.ts";
+export {migrateHubSchema, rollbackHubMigration} from "./schema-migration.ts";
+export type {MigrateHubSchemaOptions, MigrateHubSchemaResult} from "./schema-migration.ts";

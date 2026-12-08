@@ -60,8 +60,8 @@ export async function runIssue42Benchmark(options = {}) {
     }
     const wireOps = docB.edit(editOps).ops;
 
-    // Verify fast incremental textEventScopes handles >8 blocks (16 blocks!) without null fallback
-    const scopes = textEventScopes(docA, wireOps);
+    // Verify fast incremental textEventScopes handles >8 blocks (16 blocks!) with configurable window
+    const scopes = textEventScopes(docA, wireOps, 32);
     for (const op of wireOps) docA.apply(op);
     const afterModel = docA.toJSON();
 
@@ -69,7 +69,7 @@ export async function runIssue42Benchmark(options = {}) {
     const fullDiffSamples = [];
     for (let r = 0; r < windowRounds; r += 1) {
         const t0 = performance.now();
-        const win = modelEventWindow(SCHEMA, beforeModel, afterModel);
+        const win = modelEventWindow(SCHEMA, beforeModel, afterModel, 32);
         if (win) diffModels(SCHEMA, win.before, win.after);
         windowedSamples.push(performance.now() - t0);
 
