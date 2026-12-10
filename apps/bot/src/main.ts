@@ -13,11 +13,13 @@ import {inspectWatchCheckpoint} from "./persistent-watch.ts";
 import {openCommandWatch} from "./watch-command.ts";
 import {resolve} from "node:path";
 import {codexPlanner} from "./codex.ts";
-import {listMissions, loadMission, runMission, recoverMission, resumeMission} from "./runner.ts";
+import {listMissions, loadMission, runMission, recoverMission, resumeMission, runProposalBoundMission} from "./runner.ts";
+import type {Personality, Role} from "./runner.ts";
 import {createProfile, listProfiles, loadProfile, profileActor, profileUrl} from "./profiles.ts";
 import type {ProfileInput} from "./profiles.ts";
 
 const PROPOSAL_PLAN_OPTIONS = Object.freeze(["--plan-file", "--mission-file", "--brief", "--path"]);
+const PROPOSAL_RUN_OPTIONS = Object.freeze(["--mission-file", "--mission", "--path", "--brief", "--model", "--personality", "--role", "--record-planning-attempt"]);
 const PROPOSAL_CREATE_OPTIONS = Object.freeze(["--input"]);
 const PROPOSAL_DECIDE_OPTIONS = Object.freeze(["--id", "--input"]);
 const PROPOSAL_INSPECT_OPTIONS = Object.freeze(["--id"]);
@@ -33,6 +35,14 @@ const PROPOSAL_DECISION_COMMANDS = Object.freeze(["proposal-reject", "proposal-a
 const BOOLEAN_OPTION_VALUES = Object.freeze(["true", "false"]);
 const REQUIRED_PROFILE_OPTIONS = Object.freeze(["--id", "--name", "--character", "--personality", "--role", "--color"]);
 
+function scrubbedPlannerEnv(tokenName: string): NodeJS.ProcessEnv {
+    const clean: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+        if (value === undefined || key === tokenName || key.startsWith("DOC_SYNC_")) continue;
+        clean[key] = value;
+    }
+    return clean;
+}
 
 async function main() {
     const [command, ...rest] = process.argv.slice(2);
@@ -42,7 +52,7 @@ async function main() {
         if (!key?.startsWith("--") || value === undefined || options.has(key)) throw new Error("Use unique --option value pairs");
         options.set(key, value);
     }
-    const permitted = (command === "template-meeting" || command === "template-project") ? new Set(["--input"]) : command === "proposal-mission-inspect" ? new Set(["--mission-file"]) : command?.startsWith("proposal-") ? new Set(["--endpoint", "--token-env", ...(command === "proposal-plan" ? PROPOSAL_PLAN_OPTIONS : command === "proposal-create" ? PROPOSAL_CREATE_OPTIONS : PROPOSAL_DECISION_COMMANDS.includes(command) ? PROPOSAL_DECIDE_OPTIONS : command === "proposal-inspect" ? PROPOSAL_INSPECT_OPTIONS : [])]) : command === "watch-inspect" ? new Set(["--checkpoint"]) : command === "watch" ? new Set(WATCH_OPTIONS) : command === "run" ? new Set(RUN_OPTIONS) : command === "profile-create" ? new Set(PROFILE_CREATE_OPTIONS) : command === "resume" ? new Set(RESUME_OPTIONS) : command === "profile-show" || command === "inspect" || command === "recover" ? new Set(ID_STATE_OPTIONS) : command === "profile-list" || command === "list" ? new Set(STATE_OPTIONS) : new Set<string>();
+    const permitted = (command === "template-meeting" || command === "template-project") ? new Set(["--input"]) : command === "proposal-mission-inspect" ? new Set(["--mission-file"]) : command?.startsWith("proposal-") ? new Set(["--endpoint", "--token-env", ...(command === "proposal-plan" ? PROPOSAL_PLAN_OPTIONS : command === "proposal-run" ? PROPOSAL_RUN_OPTIONS : command === "proposal-create" ? PROPOSAL_CREATE_OPTIONS : PROPOSAL_DECISION_COMMANDS.includes(command) ? PROPOSAL_DECIDE_OPTIONS : command === "proposal-inspect" ? PROPOSAL_INSPECT_OPTIONS : [])]) : command === "watch-inspect" ? new Set(["--checkpoint"]) : command === "watch" ? new Set(WATCH_OPTIONS) : command === "run" ? new Set(RUN_OPTIONS) : command === "profile-create" ? new Set(PROFILE_CREATE_OPTIONS) : command === "resume" ? new Set(RESUME_OPTIONS) : command === "profile-show" || command === "inspect" || command === "recover" ? new Set(ID_STATE_OPTIONS) : command === "profile-list" || command === "list" ? new Set(STATE_OPTIONS) : new Set<string>();
     for (const key of options.keys()) if (!permitted.has(key)) throw new Error(`Unknown option: ${key}`);
     if (command === "template-meeting" || command === "template-project") {
         const file = options.get("--input");
@@ -72,6 +82,31 @@ async function main() {
         if (!missionPath || !brief || !input || !/^[A-Za-z_][A-Za-z0-9_]{0,79}$/.test(tokenName)) throw new Error("proposal-plan requires --mission-file, --brief, --path and --plan-file");
         const client = creatorClient(options.get("--endpoint") ?? "", process.env[tokenName] ?? "");
         const result = await runProposalMission({missionPath, brief, path}, async () => readProposalPlan(input), client);
+        console.log(JSON.stringify(result, null, 2)); if (result.status !== "created") process.exitCode = 1; return;
+    }
+    if (command === "proposal-run") {
+        const missionPath = options.get("--mission-file"), mission = options.get("--mission");
+        const path = JSON.parse(options.get("--path") ?? "null");
+        const tokenName = options.get("--token-env") ?? "DOC_SYNC_PROPOSAL_TOKEN";
+        const recordAttempt = options.get("--record-planning-attempt");
+        if (recordAttempt !== undefined && !BOOLEAN_OPTION_VALUES.includes(recordAttempt)) throw new Error("--record-planning-attempt must be true or false");
+        if (!missionPath || !mission || !/^[A-Za-z_][A-Za-z0-9_]{0,79}$/.test(tokenName)) throw new Error("proposal-run requires --mission-file, --mission and --path");
+        const briefFile = options.get("--brief");
+        const brief = briefFile !== undefined ? parseBrief(JSON.parse(await readFile(resolve(process.env.INIT_CWD ?? process.cwd(), briefFile), "utf8"))) : undefined;
+        const client = creatorClient(options.get("--endpoint") ?? "", process.env[tokenName] ?? "");
+        const result = await runProposalBoundMission(
+            {
+                missionPath,
+                mission,
+                path,
+                brief,
+                personality: options.get("--personality") as Personality | undefined,
+                role: options.get("--role") as Role | undefined,
+                ...(recordAttempt !== undefined ? {recordPlanningAttempt: recordAttempt === "true"} : {}),
+            },
+            codexPlanner({model: options.get("--model"), env: scrubbedPlannerEnv(tokenName)}),
+            client,
+        );
         console.log(JSON.stringify(result, null, 2)); if (result.status !== "created") process.exitCode = 1; return;
     }
     if (command?.startsWith("proposal-")) { console.log(JSON.stringify(await proposalCommand(command, options), null, 2)); return; }

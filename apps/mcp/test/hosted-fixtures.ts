@@ -15,9 +15,9 @@ export async function until(test: () => boolean) { const end = Date.now() + 1000
 export async function listen(server: Server) { server.listen(0, "127.0.0.1"); await once(server, "listening"); const a = server.address(); assert.ok(a && typeof a !== "string"); return `http://127.0.0.1:${a.port}`; }
 export async function stop(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM") { if (child.exitCode !== null || child.signalCode) return; const exited = once(child, "exit"); child.kill(signal); await exited; }
 export async function demo(data: string) {
-    const child = spawn(process.execPath, [new URL("../../demo/server.ts", import.meta.url).pathname], {env: {...process.env, PORT: "0", DATA_DIR: data}, stdio: ["ignore", "pipe", "pipe"]});
+    const child = spawn(process.execPath, [new URL("../../demo/server.ts", import.meta.url).pathname], {env: {...process.env, PORT: "0", DOC_SYNC_HOST: "127.0.0.1", DATA_DIR: data}, stdio: ["ignore", "pipe", "pipe"]});
     let errors = ""; child.stderr!.on("data", b => { errors += b; });
-    const url = await new Promise<string>((resolve, reject) => { let text = ""; const timer = setTimeout(() => reject(new Error(`Demo failed: ${errors}`)), 10000); child.stdout!.on("data", b => {text += b; const m = text.match(/http:\/\/localhost:\d+(?=\r?\n)/); if (m) {clearTimeout(timer); resolve(m[0]);} }); });
+    const url = await new Promise<string>((resolve, reject) => { let text = ""; const timer = setTimeout(() => reject(new Error(`Demo failed: ${errors}`)), 10000); child.stdout!.on("data", b => {text += b; const m = text.match(/http:\/\/localhost:(\d+)(?=\r?\n)/); if (m) {clearTimeout(timer); resolve(`http://127.0.0.1:${m[1]}`);} }); });
     return {child, url};
 }
 export async function fixture(options: {limits?: Record<string, number>; intercept?: (req: IncomingMessage, res: ServerResponse) => Promise<boolean>} = {}) {

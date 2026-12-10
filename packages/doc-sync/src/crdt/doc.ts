@@ -888,12 +888,13 @@ export class Doc {
             }
             case "del": {
                 const at = keyOf(op.at);
+                const ids = op.ids;
 
-                op.ids.forEach(id => {
-                    const item = this.live(id);
+                for (let i = 0; i < ids.length; i += 1) {
+                    const item = this.live(ids[i]);
 
                     if (!item) {
-                        return;
+                        continue;
                     }
 
                     const was = isAlive(item);
@@ -903,7 +904,7 @@ export class Doc {
                     if (was && !isAlive(item)) {
                         item.kind === "char" || this.isInline(item) ? this.charRemoved(item) : this.structureChanged(item);
                     }
-                });
+                }
                 this.clock.observe(op.at);
 
                 return;
@@ -926,22 +927,42 @@ export class Doc {
                 return;
             }
             case "set": {
-                op.ids.forEach(id => {
-                    const item = this.live(id);
-                    const current = item?.attrs.get(op.key);
+                const ids = op.ids;
+                let lastLineKey = "";
+                let lastLineCache: BlockCache | undefined;
 
-                    if (item && (!current || compareTicket(op.at, current.at) > 0)) {
+                for (let i = 0; i < ids.length; i += 1) {
+                    const item = this.live(ids[i]);
+                    if (!item) {
+                        continue;
+                    }
+                    const current = item.attrs.get(op.key);
+
+                    if (!current || compareTicket(op.at, current.at) > 0) {
                         // 글자 서식은 Block 객체를 바꾸지 않는다. 실제 LWW 쓰기일 때 그 문단의 모델만 비운다.
-                        const block = (this.blockCache.get(item.line.key) ?? this.previousBlocks.get(item.line.key))?.of.get(item)?.block;
+                        const lineKey = item.line.key;
+                        if (lineKey !== lastLineKey) {
+                            lastLineKey = lineKey;
+                            lastLineCache = this.blockCache.get(lineKey) ?? this.previousBlocks.get(lineKey);
+                        }
+                        const block = lastLineCache?.of.get(item)?.block;
 
                         if (block) {
                             this.textModels.delete(block);
                             this.plainBlocks.delete(block);
                         }
-                        attrsFor(item).set(op.key, {value: copyStoredValue(op.value), at: op.at});
-                        item.kind !== "char" && this.structureChanged(item);
+                        const key = op.key;
+                        const value = op.value;
+                        attrsFor(item).set(key, {
+                            value: value === null || typeof value !== "object" ? value : copyStoredValue(value),
+                            at: op.at,
+                        });
+                        if (item.kind !== "char") {
+                            this.structureChanged(item);
+                            lastLineKey = "";
+                        }
                     }
-                });
+                }
                 this.clock.observe(op.at);
 
                 return;

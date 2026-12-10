@@ -7,7 +7,7 @@ import type {Planner, Plan} from "./runner.ts";
 
 const schema = fileURLToPath(new URL("./plan-schema.json", import.meta.url));
 /** Ask Codex for one bounded decision. The bot, not the model, owns and checks the MCP session. */
-export function codexPlanner(options: {command?: string; model?: string; timeoutMs?: number; signal?: AbortSignal} = {}): Planner {
+export function codexPlanner(options: {command?: string; model?: string; timeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv} = {}): Planner {
     return async input => {
         if (options.signal?.aborted) throw new Error("Codex planning cancelled");
         const dir = await mkdtemp(join(tmpdir(), "doc-sync-bot-plan-"));
@@ -29,7 +29,7 @@ Choose one action: insert, delete, edit, inspect, finish, or needs_attention. Fo
         try {
             await new Promise<void>((resolve, reject) => {
                 if (options.signal?.aborted) { reject(new Error("Codex planning cancelled")); return; }
-                const child = spawn(options.command ?? "codex", args, {stdio: ["pipe", "ignore", "pipe"]});
+                const child = spawn(options.command ?? "codex", args, {stdio: ["pipe", "ignore", "pipe"], ...(options.env ? {env: options.env} : {})});
                 let stderr = "", timedOut = false, cancelled = false, escalation: ReturnType<typeof setTimeout> | undefined;
                 child.stderr.on("data", chunk => {stderr = (stderr + String(chunk)).slice(-4000);});
                 const terminate = () => { child.kill("SIGTERM"); if (!escalation) escalation = setTimeout(() => child.kill("SIGKILL"), 2000); };

@@ -242,8 +242,8 @@ compilation, sessions/recovery/GC, WASM and editor gates.
 Milestone tracking and release exit criteria live in
 [docs/v0.2.0-milestone.md](docs/v0.2.0-milestone.md):
 
-- **Completed on `main`**: `#32` (versioned history provenance v2), `#40` (production `DocHub` auth/authz, rate limiting, crash-safe file & Postgres storage, multi-pod fanout, Cloudflare Durable Objects parity), `#41` (non-additive schema migration & rollback contract), `#42` (>8-block optimization & Korean IME verification), `#43` (`DataHub` GC compaction & `StructuralSheet` S3 sync).
-- **Remaining open**: `#10` (bot creator-only planning -> bounded owner proposal workflow), `#14` (actual-model bounded authoring evaluation), `#22` (Rust `SchemaValue` source identity).
+- **Completed on `main`**: `#32` (versioned history provenance v2), `#40` (production `DocHub` auth/authz, rate limiting, crash-safe file & Postgres storage, multi-pod fanout, Cloudflare Durable Objects parity), `#41` (non-additive schema migration & rollback contract), `#42` (>8-block optimization & Korean IME verification), `#43` (`DataHub` GC compaction & `StructuralSheet` S3 sync), `#10` (bot runner creator-only planning -> bounded owner proposal workflow).
+- **Deferred (`v0.2.1` / experimental)**: `#14` (live actual-model bounded authoring evaluation), `#22` (experimental Rust `SchemaValue` source identity).
 
 See [docs/v0.2.0-milestone.md](docs/v0.2.0-milestone.md) for dependencies and release exit criteria.
 

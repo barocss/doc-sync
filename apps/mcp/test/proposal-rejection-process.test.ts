@@ -77,7 +77,7 @@ function race() {
 async function restart(f: Awaited<ReturnType<typeof setup>>) {
     await stop(f.upstream.child, "SIGKILL"); const next = await demo(join(f.dir, "upstream")); f.upstream.child = next.child; f.upstream.url = next.url;
 }
-async function state(f: Awaited<ReturnType<typeof setup>>) { return (await fetch(`${f.upstream.url}/api/docs/doc/state`)).json(); }
+async function state(f: Awaited<ReturnType<typeof setup>>) { const response = await fetch(`${f.upstream.url}/api/docs/doc/state`); assert.equal(response.status, 200, await response.clone().text()); return response.json(); }
 async function post(f: Awaited<ReturnType<typeof setup>>, action: string, body: unknown) {
     return fetch(`${f.upstream.url}/api/docs/doc/${action}`, {method: "POST", headers: {"content-type": "application/json", "x-doc-sync-protocol": String(PROTOCOL_VERSION)}, body: JSON.stringify(body)});
 }

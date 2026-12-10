@@ -20,6 +20,8 @@ import type {Brief, VerificationReport} from "./brief.ts";
 
 import {parsePlanningPath, readPlanningContext, assertPlanningEdits, assertPlanningSelection, assertPlanningTarget, assertPersistedPlanningState} from "./planning-context.ts";
 import type {PlanningBinding} from "./planning-context.ts";
+import {runProposalMission, validateProposalDecision} from "./proposal-planner.ts";
+import type {CreatorOnlyClient, CreatorTarget, ProposalPlanner} from "./proposal-planner.ts";
 
 const path = (v: unknown) => Array.isArray(v) && v.length >= 1 && v.length <= 64 && v.every(i => Number.isSafeInteger(i) && i >= 0);
 const object = (v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -407,3 +409,125 @@ async function runMissionClaimed(options: BotOptions, planner: Planner, resumed?
         return state;
     } finally { await client?.close().catch(() => undefined); }
 }
+
+export type ProposalBoundMissionOptions = {
+    missionPath: string;
+    mission: string;
+    path: [number];
+    brief?: Brief;
+    personality?: Personality;
+    role?: Role;
+    recordPlanningAttempt?: boolean;
+};
+export type ProposalBoundMissionResult = Awaited<ReturnType<typeof runProposalMission>>;
+
+const BOUNDED_PROPOSAL_SCHEMA = Object.freeze({
+    root: "doc",
+    marks: Object.freeze([]),
+    nodes: Object.freeze({
+        doc: Object.freeze({shape: "flow", children: Object.freeze(["paragraph"]), defaultChild: "paragraph"}),
+        paragraph: Object.freeze({shape: "text"}),
+    }),
+});
+
+function planToProposalDecision(plan: Plan, target: CreatorTarget, role: Role) {
+    checkPlan(plan);
+    if (role === "reviewer" && MUTATING_PLANNER_ACTIONS.includes(plan.action)) throw new Error("Reviewer role cannot edit the document");
+    if (plan.action === "needs_attention") {
+        return validateProposalDecision({
+            kind: "abstain",
+            reason: "uncertain",
+            explanation: plan.message.trim() || "The planner requested owner review before proposing a change.",
+            questions: [],
+        }, target.target.text);
+    }
+    if (plan.action === "inspect" || plan.action === "finish") {
+        throw new Error("Bounded proposal planning requires one plain-text change or needs_attention");
+    }
+    const [rootIndex] = target.target.path;
+    let start: number, end: number, replacement: string;
+    if (plan.action === "insert") {
+        if (plan.at.length !== 2 || plan.at[0] !== rootIndex) throw new Error("Planned insert is outside the bounded proposal target");
+        start = plan.at[1]; end = plan.at[1]; replacement = plan.text;
+    } else if (plan.action === "delete") {
+        if (plan.at.length !== 2 || plan.at[0] !== rootIndex) throw new Error("Planned delete is outside the bounded proposal target");
+        start = plan.at[1]; end = plan.at[1] + plan.count; replacement = "";
+    } else {
+        const edits = structuredEdits(plan);
+        assertPlanningEdits(edits, target.target.path);
+        if (edits.length === 1 && edits[0]!.op === "insert" && typeof edits[0]!.content === "string" && edits[0]!.at.length === 2 && edits[0]!.at[0] === rootIndex) {
+            start = edits[0]!.at[1]; end = start; replacement = edits[0]!.content;
+        } else if (edits.length === 1 && edits[0]!.op === "delete" && edits[0]!.at.length === 2 && edits[0]!.at[0] === rootIndex) {
+            start = edits[0]!.at[1]; end = start + edits[0]!.count; replacement = "";
+        } else if (edits.length === 2 && edits[0]!.op === "delete" && edits[1]!.op === "insert" && typeof edits[1]!.content === "string" &&
+            edits[0]!.at.length === 2 && edits[1]!.at.length === 2 && edits[0]!.at[0] === rootIndex && edits[1]!.at[0] === rootIndex && edits[0]!.at[1] === edits[1]!.at[1]) {
+            start = edits[0]!.at[1]; end = start + edits[0]!.count; replacement = edits[1]!.content;
+        } else {
+            throw new Error("Bounded proposal planning supports only one plain-text replacement inside the target block");
+        }
+    }
+    return validateProposalDecision({
+        start,
+        end,
+        replacement,
+        explanation: plan.message.trim() || `${plan.action} proposal for owner review`,
+        assumptions: [],
+        questions: [],
+        checks: [{reference: "owner review", status: "unchecked"}],
+    }, target.target.text);
+}
+
+/** Adapt a runner Planner to the creator-only proposal gate. Data only; no credentials, direct writes, or approval. */
+export function runnerPlannerToProposalPlanner(planner: Planner, options: {brief?: Brief; personality?: Personality; role?: Role} = {}): ProposalPlanner {
+    const brief = options.brief !== undefined ? parseBrief(options.brief) : undefined;
+    const personality = options.personality ?? "careful";
+    const role = options.role ?? "writer";
+    if (!MISSION_PERSONALITIES.includes(personality)) throw new Error("Invalid bot personality");
+    if (!BOT_ROLES.includes(role)) throw new Error("Invalid bot role");
+    return async ({brief: mission, target}) => {
+        const plan = await planner({
+            mission,
+            ...(brief ? {brief: structuredClone(brief)} : {}),
+            personality,
+            role,
+            schema: structuredClone(BOUNDED_PROPOSAL_SCHEMA),
+            document: {
+                view: "bounded_subtree",
+                partial: true,
+                path: [...target.target.path],
+                blockId: target.target.blockId,
+                node: {
+                    type: "paragraph",
+                    runs: target.target.text ? [{text: target.target.text, marks: {}}] : [],
+                },
+            },
+            revision: {
+                epoch: target.base.epoch,
+                serverSeq: target.base.serverSeq,
+                schemaVersion: target.base.schemaVersion,
+            },
+            previous: [],
+            lastConfirmed: null,
+            inspection: null,
+        });
+        return planToProposalDecision(plan, target, role);
+    };
+}
+
+/** Run bounded planning through the creator-only proposal store. Never falls back to direct writes or auto-approves. */
+export async function runProposalBoundMission(options: ProposalBoundMissionOptions, planner: Planner, client: CreatorOnlyClient): Promise<ProposalBoundMissionResult> {
+    if (typeof options.mission !== "string" || !options.mission.trim() || options.mission.length > 4000) throw new Error("Mission must contain 1–4000 characters");
+    if (!Array.isArray(options.path) || options.path.length !== 1 || !Number.isSafeInteger(options.path[0]) || options.path[0] < 0) throw new Error("Proposal planning requires one root child index");
+    const adapted = runnerPlannerToProposalPlanner(planner, {brief: options.brief, personality: options.personality, role: options.role});
+    return runProposalMission(
+        {
+            missionPath: options.missionPath,
+            brief: options.mission,
+            path: [options.path[0]],
+            ...(options.recordPlanningAttempt !== undefined ? {recordPlanningAttempt: options.recordPlanningAttempt} : {}),
+        },
+        adapted,
+        client,
+    );
+}
+

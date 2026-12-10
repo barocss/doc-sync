@@ -67,11 +67,11 @@ Proceed one issue at a time in this order; passing a slice does not complete its
 entire B-stage. The public implementation and tests above are distinct from local
 uncommitted schema/native experiments and their private roadmaps.
 
-Status at 2026-11-16: #10 is partial (trusted injected/prepared planner seam only);
+Status: #10 is delivered for bounded runner planning (`runnerPlannerToProposalPlanner`, `runProposalBoundMission`, and opt-in `proposal-run` with scrubbed planner env, no owner credentials, no direct-write fallback, and no automatic approval);
 #11 and #12 are delivered bounded slices; #13 qualifies conservative interruption
 without implicit migration. #14 has synthetic qualification and durable abstention; actual-model evaluation remains unrun pending isolation and an authorized connection.
 
-1. **B3 proposal flow — [#10](https://github.com/barocss/doc-sync/issues/10).**
+1. **B3 proposal flow — [#10](https://github.com/barocss/doc-sync/issues/10) (delivered).**
    Connect bounded planning to creator-only proposal creation, persisted exact
    mission/base/request identity and the existing explicit owner review. No owner
    credential in the planner, direct-write fallback or automatic approval.

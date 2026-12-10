@@ -375,7 +375,7 @@ class Compiler {
     }
 
     private emit(ops: Op[]): Op[] {
-        if (ops.length === 1 && ops[0].t === "text" && this.schema.domain !== "graphic") {
+        if (ops.length === 1 && (ops[0].t === "text" || ops[0].t === "del") && this.schema.domain !== "graphic") {
             this.doc.emit(ops);
             this.out.push(ops[0]);
             return ops;
@@ -1455,16 +1455,22 @@ class Compiler {
     }
 }
 
-/** Fast path for a single plain-string insert into a top-level text block (bypasses Compiler/Set/resolvePath allocations). */
-const compileSingleStringInsert = (doc: Doc, op: EditOp): Op[] | null => {
+/** Fast path for a single top-level text insert, delete, or ranged mark update (bypasses Compiler/Set/resolvePath allocations). */
+const compileSingleTextEdit = (doc: Doc, op: EditOp): Op[] | null => {
+    const kind = op.op;
     if (
-        op.op !== "insert" ||
-        typeof op.content !== "string" ||
         op.at.length !== 2 ||
         doc.usesProjection ||
         doc.hasCardinality ||
         !doc.schema ||
         doc.schema.domain === "graphic"
+    ) {
+        return null;
+    }
+    if (
+        !(kind === "insert" && typeof op.content === "string") &&
+        kind !== "delete" &&
+        !(kind === "update" && op.length !== undefined)
     ) {
         return null;
     }
@@ -1475,26 +1481,70 @@ const compileSingleStringInsert = (doc: Doc, op: EditOp): Op[] | null => {
     const block = cached.blocks[cached.visibleCache[entry.flats[0]]];
     if (!block || block.kind !== "text") return null;
     const o = op.at[1];
-    if (!Number.isInteger(o) || o < 0 || o > block.chars.length) return null;
-    const text = op.content;
-    if (!text.length) return [];
-    const left = o > 0 ? block.chars[o - 1] : block.marker;
-    const inherit = left.kind === "char" && left.attrs.size > 0 ? inheritedMarks(doc.schema, doc.marksOf(left)) : null;
-    const first = doc.clock.next();
-    for (let k = 1; k < text.length; k += 1) {
-        doc.clock.next();
+    if (!Number.isInteger(o) || o < 0) return null;
+
+    if (kind === "insert") {
+        if (o > block.chars.length) return null;
+        const text = op.content as string;
+        if (!text.length) return [];
+        const left = o > 0 ? block.chars[o - 1] : block.marker;
+        const inherit = left.kind === "char" && left.attrs.size > 0 ? inheritedMarks(doc.schema, doc.marksOf(left)) : null;
+        const first = doc.clock.next();
+        for (let k = 1; k < text.length; k += 1) {
+            doc.clock.next();
+        }
+        const wire: Op = {t: "text", id: first, origin: left.id, text};
+        if (inherit && Object.keys(inherit).length) wire.marks = inherit;
+        const out: Op[] = [wire];
+        doc.emit(out);
+        return out;
     }
-    const wire: Op = {t: "text", id: first, origin: left.id, text};
-    if (inherit && Object.keys(inherit).length) wire.marks = inherit;
-    const out: Op[] = [wire];
-    doc.emit(out);
+
+    if (kind === "delete") {
+        const count = op.count;
+        if (!Number.isInteger(count)) return null;
+        if (count <= 0) return [];
+        const chars = block.chars;
+        const end = Math.min(o + count, chars.length);
+        if (o >= end) return [];
+        const ids: Ticket[] = new Array(end - o);
+        for (let i = o; i < end; i += 1) {
+            ids[i - o] = chars[i].id;
+        }
+        const out: Op[] = [{t: "del", at: doc.clock.next(), ids}];
+        doc.emit(out);
+        return out;
+    }
+
+    // kind === "update" with op.length !== undefined
+    const length = op.length!;
+    if (!Number.isInteger(length) || length < 0) return null;
+    const attrEntries = Object.entries(op.attrs);
+    for (let i = 0; i < attrEntries.length; i += 1) {
+        if (attrEntries[i][0].startsWith("$")) return null;
+    }
+    const chars = block.chars;
+    const end = Math.min(o + length, chars.length);
+    const ids: Ticket[] = [];
+    for (let i = o; i < end; i += 1) {
+        const c = chars[i];
+        if (c.kind === "char") ids.push(c.id);
+    }
+    if (!ids.length || !attrEntries.length) return [];
+    const out: Op[] = [];
+    for (let i = 0; i < attrEntries.length; i += 1) {
+        const [key, value] = attrEntries[i];
+        const wire: Op = {t: "set", at: doc.clock.next(), ids: i === 0 ? ids : ids.slice(), key, value};
+        doc.emit([wire]);
+        out.push(wire);
+    }
     return out;
 };
 
 /** 편집 연산 묶음 → 전선 연산 (바로 적용된다) */
 export const compileEdits = (doc: Doc, ops: EditOp[]): Op[] => {
     if (ops.length === 1) {
-        const fast = compileSingleStringInsert(doc, ops[0]);
+        const fast = compileSingleTextEdit(doc, ops[0]);
         if (fast !== null) return fast;
     }
 
