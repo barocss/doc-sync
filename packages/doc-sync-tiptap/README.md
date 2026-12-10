@@ -15,7 +15,7 @@ bundle Doc Sync or the editor. Keep the peer versions within the ranges below.
 
 ### Required peers
 
-- `@barocss/doc-sync` and `@barocss/doc-sync-prosemirror` (`^0.1.1`)
+- `@barocss/doc-sync` and `@barocss/doc-sync-prosemirror` (`^0.2.0`)
 - `@tiptap/core` and `@tiptap/pm`, both **`3.32.2`**
 
 Install the ProseMirror binding's editor peers as well. Keep the Tiptap pair at the same supported version.

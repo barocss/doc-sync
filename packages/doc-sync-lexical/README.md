@@ -15,7 +15,7 @@ bundle Doc Sync or the editor. Keep the peer versions within the ranges below.
 
 ### Required peers
 
-- `@barocss/doc-sync` (`^0.1.1`)
+- `@barocss/doc-sync` (`^0.2.0`)
 - `lexical`, `@lexical/rich-text`, `@lexical/table` (each `^0.52.0`)
 
 All three Lexical packages are required when importing this binding. The repository tests use `0.52.0` for each; keep the versions aligned.

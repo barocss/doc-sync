@@ -13,7 +13,7 @@ npm install @barocss/doc-sync-presence-solid @barocss/doc-sync @barocss/doc-sync
 
 Use your framework's normal build setup.
 
-Required peers: `@barocss/doc-sync ^0.1.1`, `@barocss/doc-sync-presence-ui ^0.1.1`, `solid-js ^1.9.9`.
+Required peers: `@barocss/doc-sync ^0.2.0`, `@barocss/doc-sync-presence-ui ^0.2.0`, `solid-js ^1.9.9`.
 
 ## Usage
 

@@ -1,5 +1,5 @@
 {
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -27,7 +27,7 @@
     }
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.1.1",
+    "@barocss/doc-sync": "^0.2.0",
     "prosemirror-model": "^1.25.0",
     "prosemirror-state": "^1.4.0",
     "prosemirror-transform": "^1.12.0",

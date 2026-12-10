@@ -1,7 +1,7 @@
 {
   "name": "@barocss/doc-sync-presence-ui",
   "description": "Optional framework-free DocSync presence views",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -25,7 +25,7 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.1.1"
+    "@barocss/doc-sync": "^0.2.0"
   },
   "peerDependenciesMeta": {
     "@barocss/doc-sync": {

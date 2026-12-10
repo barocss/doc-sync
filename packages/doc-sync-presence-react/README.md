@@ -15,7 +15,7 @@ npm install @barocss/doc-sync-presence-react @barocss/doc-sync @barocss/doc-sync
 
 Use your framework's normal build setup. React browser applications also need `react-dom`.
 
-Required peers: `@barocss/doc-sync ^0.1.1`, `@barocss/doc-sync-presence-ui ^0.1.1`, `react ^19.2.0`.
+Required peers: `@barocss/doc-sync ^0.2.0`, `@barocss/doc-sync-presence-ui ^0.2.0`, `react ^19.2.0`.
 
 ## Usage
 

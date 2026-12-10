@@ -13,7 +13,7 @@ npm install @barocss/doc-sync-presence-vue @barocss/doc-sync @barocss/doc-sync-p
 
 Use your framework's normal build setup.
 
-Required peers: `@barocss/doc-sync ^0.1.1`, `@barocss/doc-sync-presence-ui ^0.1.1`, `vue ^3.5.22`.
+Required peers: `@barocss/doc-sync ^0.2.0`, `@barocss/doc-sync-presence-ui ^0.2.0`, `vue ^3.5.22`.
 
 ## Usage
 

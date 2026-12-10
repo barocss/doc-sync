@@ -1,6 +1,6 @@
 {
   "name": "@barocss/doc-sync-presence-react",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "description": "DocSync Presence react bindings",
   "engines": {
@@ -25,8 +25,8 @@
     "test": "node --test test/*.test.mjs"
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.1.1",
-    "@barocss/doc-sync-presence-ui": "^0.1.1",
+    "@barocss/doc-sync": "^0.2.0",
+    "@barocss/doc-sync-presence-ui": "^0.2.0",
     "react": "^19.2.0"
   },
   "devDependencies": {

@@ -12,7 +12,7 @@
     "start:http": "node src/http-main.ts"
   },
   "dependencies": {
-    "@barocss/doc-sync": "0.1.1",
+    "@barocss/doc-sync": "0.2.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "zod": "4.6.7"
   }

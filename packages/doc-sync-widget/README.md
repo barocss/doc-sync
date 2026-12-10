@@ -8,7 +8,7 @@ One-line Shadow DOM Web Component (`<doc-sync-editor>`) for live collaborative e
 npm install @barocss/doc-sync @barocss/doc-sync-widget
 ```
 
-Requires peer dependency `@barocss/doc-sync` (`^0.1.1`).
+Requires peer dependency `@barocss/doc-sync` (`^0.2.0`).
 
 ## Quick Start
 

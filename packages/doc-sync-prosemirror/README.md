@@ -15,7 +15,7 @@ bundle Doc Sync or the editor. Keep the peer versions within the ranges below.
 
 ### Required peers
 
-- `@barocss/doc-sync` (`^0.1.1`)
+- `@barocss/doc-sync` (`^0.2.0`)
 - `prosemirror-model` (`^1.25.0`)
 - `prosemirror-state` (`^1.4.0`)
 - `prosemirror-transform` (`^1.12.0`)

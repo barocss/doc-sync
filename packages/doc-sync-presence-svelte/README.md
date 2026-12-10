@@ -14,7 +14,7 @@ npm install @barocss/doc-sync-presence-svelte @barocss/doc-sync @barocss/doc-syn
 
 Use your framework's normal build setup.
 
-Required peers: `@barocss/doc-sync ^0.1.1`, `@barocss/doc-sync-presence-ui ^0.1.1`, `svelte ^5.43.0`.
+Required peers: `@barocss/doc-sync ^0.2.0`, `@barocss/doc-sync-presence-ui ^0.2.0`, `svelte ^5.43.0`.
 
 ## Usage
 

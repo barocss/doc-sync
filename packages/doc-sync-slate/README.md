@@ -15,7 +15,7 @@ bundle Doc Sync or the editor. Keep the peer versions within the ranges below.
 
 ### Required peers
 
-- `@barocss/doc-sync` (`^0.1.1`)
+- `@barocss/doc-sync` (`^0.2.0`)
 - `slate` (`^0.146.0`; repository tests use `0.146.0`)
 
 A React UI additionally needs compatible `slate-react`, React and React DOM dependencies. Those are application choices, not binding dependencies.

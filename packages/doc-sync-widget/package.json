@@ -1,7 +1,7 @@
 {
   "name": "@barocss/doc-sync-widget",
   "description": "One-line Shadow DOM collaborative editor, whiteboard, spreadsheet, Presence, anchor threads, and AI collaboration Web Components for DocSync",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -30,7 +30,7 @@
     "prepack": "npm run build"
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.1.1"
+    "@barocss/doc-sync": "^0.2.0"
   },
   "publishConfig": {
     "access": "public"

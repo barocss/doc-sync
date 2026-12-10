@@ -12,7 +12,7 @@ npm install @barocss/doc-sync-presence-ui @barocss/doc-sync
 
 Core is an optional peer for the DOM renderer. Install it to use the core Presence store.
 
-Required peers: `@barocss/doc-sync ^0.1.1`.
+Required peers: `@barocss/doc-sync ^0.2.0`.
 
 ## Usage
 
