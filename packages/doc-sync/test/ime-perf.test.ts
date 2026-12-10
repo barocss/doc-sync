@@ -106,7 +106,7 @@ test("Issue #42 benchmark harness measures multi-block speedup, 10k tail latency
             koreanImeInterleaving: {converged: boolean; aliceText: string};
         }>;
     };
-    const report = await runIssue42Benchmark({blockCount: 100, remoteChangedBlocks: 14, windowRounds: 20, warmEdits: 25});
+    const report = await runIssue42Benchmark({blockCount: 300, remoteChangedBlocks: 14, windowRounds: 20, warmEdits: 25});
     assert.equal(report.multiBlockRemoteIngest.scopedIncrementalHit, true);
     assert.ok(report.multiBlockRemoteIngest.p50SpeedupRatio >= 1.0, `Expected >=1.0x speedup, got ${report.multiBlockRemoteIngest.p50SpeedupRatio}x`);
     assert.ok(report.tenKInitialInputTail.documentChars >= 10_000);

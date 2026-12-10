@@ -65,6 +65,12 @@ export async function runIssue42Benchmark(options = {}) {
     for (const op of wireOps) docA.apply(op);
     const afterModel = docA.toJSON();
 
+    for (let w = 0; w < 5; w += 1) {
+        const win = modelEventWindow(SCHEMA, beforeModel, afterModel, 32);
+        if (win) diffModels(SCHEMA, win.before, win.after);
+        diffModels(SCHEMA, beforeModel, afterModel);
+    }
+
     const windowedSamples = [];
     const fullDiffSamples = [];
     for (let r = 0; r < windowRounds; r += 1) {
