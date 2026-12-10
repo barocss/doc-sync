@@ -25,11 +25,18 @@ test("문단 모델: 10만 자에서 한 문단을 바꿔도 나머지 글자와
     cmd.insertText(doc, {b: 300, o: 80}, "가");
     reads = 0;
     const result = doc.toJSON();
-    assert.equal(reads, 161, "바뀐 문단의 161개 토큰만 읽는다");
+    assert.equal(reads, 0, "서식 없는 문단은 토큰 서식을 읽지 않는다");
     assert.deepEqual(result, fresh(doc));
     assert.deepEqual(prior.children![300], paragraph("x".repeat(160)));
     result.children![299].runs!.push({text: "mutated", marks: {}});
     assert.deepEqual(doc.toJSON(), fresh(doc), "재사용한 문단도 반환 모델과 공유하지 않는다");
+    // 서식이 있는 문단을 바꿔도 바뀐 문단만 읽고 나머지 99,800+ 글자는 읽지 않는다
+    const target = doc.textAt({b: 300, o: 0}).chars[10].id;
+    doc.apply({t: "set", at: doc.clock.next(), ids: [target], key: "bold", value: true});
+    reads = 0;
+    const marked = doc.toJSON();
+    assert.ok(reads > 0 && reads <= 161, `서식 있는 문단의 토큰만 읽는다 (reads=${reads})`);
+    assert.deepEqual(marked, fresh(doc));
 });
 
 test("문단 모델: 같은 Block의 LWW 서식 쓰기·취소·중복은 캐시를 갱신한다", () => {

@@ -3,6 +3,20 @@ const LIMIT = 256;
 type Actor<T> = {ranges: Range<T>[]; sparse: Map<number, T> | null; size: number};
 type Range<T> = {start: number; count: number; value: T; values: T[] | null};
 
+const parseKeyLamport = (key: string, split: number): number => {
+    if (split < 1 || split > 16) return -1;
+    const c0 = key.charCodeAt(0);
+    if (c0 < 48 || c0 > 57) return -1;
+    if (split > 1 && c0 === 48) return -1;
+    let id = c0 - 48;
+    for (let i = 1; i < split; i += 1) {
+        const c = key.charCodeAt(i);
+        if (c < 48 || c > 57) return -1;
+        id = id * 10 + (c - 48);
+    }
+    return Number.isSafeInteger(id) ? id : -1;
+};
+
 export class KeyIndex<T extends object> {
     private readonly actors = new Map<string, Actor<T>>();
     private readonly other = new Map<string, T>();
@@ -26,11 +40,8 @@ export class KeyIndex<T extends object> {
         return count;
     }
 
-    get(key: string): T | undefined {
-        const split = key.indexOf("@");
-        const id = Number(key.slice(0, split));
-        if (split < 1 || !Number.isSafeInteger(id) || id < 0 || String(id) !== key.slice(0, split)) return this.other.get(key);
-        const actor = this.actors.get(key.slice(split + 1));
+    getTicket(id: number, name: string): T | undefined {
+        const actor = this.actors.get(name);
         if (!actor) return undefined;
         if (actor.sparse) return actor.sparse.get(id);
         const ranges = actor.ranges;
@@ -39,17 +50,16 @@ export class KeyIndex<T extends object> {
         return range.values ? range.values[id - range.start] : range.value;
     }
 
+    get(key: string): T | undefined {
+        const split = key.indexOf("@");
+        const id = parseKeyLamport(key, split);
+        if (id < 0) return this.other.get(key);
+        return this.getTicket(id, key.slice(split + 1));
+    }
+
     has(key: string): boolean { return this.get(key) !== undefined; }
 
-    set(key: string, value: T): this {
-        const split = key.indexOf("@");
-        const id = Number(key.slice(0, split));
-        if (split < 1 || !Number.isSafeInteger(id) || id < 0 || String(id) !== key.slice(0, split)) {
-            if (!this.other.has(key)) this.size += 1;
-            this.other.set(key, value);
-            return this;
-        }
-        const name = key.slice(split + 1);
+    setTicket(id: number, name: string, value: T): this {
         let actor = this.actors.get(name);
         if (!actor) { actor = {ranges: [], sparse: null, size: 0}; this.actors.set(name, actor); }
         if (actor.sparse) {
@@ -94,6 +104,17 @@ export class KeyIndex<T extends object> {
             actor.ranges = [];
         }
         return this;
+    }
+
+    set(key: string, value: T): this {
+        const split = key.indexOf("@");
+        const id = parseKeyLamport(key, split);
+        if (id < 0) {
+            if (!this.other.has(key)) this.size += 1;
+            this.other.set(key, value);
+            return this;
+        }
+        return this.setTicket(id, key.slice(split + 1), value);
     }
 
     clear(): void { this.actors.clear(); this.other.clear(); this.size = 0; }

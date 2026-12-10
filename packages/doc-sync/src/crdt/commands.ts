@@ -33,33 +33,43 @@ const hiddenSlot = (doc: Doc, pos: Pos): ModelPath | null => {
 
 /** 글자 넣기. marks 를 주지 않으면 왼쪽 글자의 서식을 물려받는다 (링크는 빼고) */
 export const insertText = (doc: Doc, pos: Pos, text: string, marks?: Record<string, unknown>): Op[] => {
-    const block = doc.textAt(pos);
+    const block = doc.textAtInternal(pos);
 
     if (!text || !doc.takesText(block.type)) {
         return [];
     }
 
     const content = marks ? [{text, marks}] : text;
-    const slot = hiddenSlot(doc, pos);
+    const path = pathOfPos(doc, pos);
 
-    if (slot) {
+    if (!path) {
+        const before = blockPath(doc, lineOf(pos), pos.b - 1)!;
+        const slot = [...before.slice(0, -1), before.at(-1)! + 1];
+
         return run(doc, [{op: "insert", at: slot, content: [{type: block.type, runs: [typeof content === "string" ? {text, marks: {}} : content[0]]}]}]);
     }
 
-    return run(doc, [{op: "insert", at: pathOfPos(doc, pos)!, content}]);
+    return run(doc, [{op: "insert", at: path, content}]);
 };
 
 /** Enter */
 export const splitBlock = (doc: Doc, pos: Pos): Op[] => {
-    const block = doc.textAt(pos);
+    const block = doc.textAtInternal(pos);
 
     if (!doc.takesText(block.type)) {
         return [];
     }
 
-    const slot = hiddenSlot(doc, pos);
+    const path = pathOfPos(doc, pos);
 
-    return run(doc, [slot ? {op: "insert", at: slot, content: [{type: block.type}]} : {op: "split", at: pathOfPos(doc, pos)!}]);
+    if (!path) {
+        const before = blockPath(doc, lineOf(pos), pos.b - 1)!;
+        const slot = [...before.slice(0, -1), before.at(-1)! + 1];
+
+        return run(doc, [{op: "insert", at: slot, content: [{type: block.type}]}]);
+    }
+
+    return run(doc, [{op: "split", at: path}]);
 };
 
 /** 두 위치 사이를 지운다 (같은 줄). 사이의 블록은 통째로, 끝 블록은 앞 블록에 합친다 */

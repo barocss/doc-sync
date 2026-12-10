@@ -33,21 +33,21 @@ Recorded on **Node.js 22.19.0 / Apple M3 Max (darwin arm64)** using
 
 | Workload | `@barocss/doc-sync` `0.1.1` | `yjs` `13.6.33` | `@automerge/automerge` `3.5.0` |
 | --- | --- | --- | --- |
-| Sequential 5,000 single-char inserts (p50 / p95) | `43.72 ms` / `57.89 ms` (**2.8x faster than Automerge**) | `7.25 ms` / `12.08 ms` | `121.67 ms` / `124.75 ms` |
-| 100k-char remote 1-char convergence, incremental apply (p50 / p95) | `0.95 ms` / `1.91 ms` (`Doc.apply` wire decode + merge) | `0.031 ms` / `0.51 ms` | `21.60 ms` / `22.25 ms` |
-| 100k-char remote 1-char + full tree read (`toJSON`) (p50 / p95) | `25.12 ms` / `27.01 ms` (full schema AST rebuild) | `0.031 ms` / `0.51 ms` | `21.60 ms` / `22.25 ms` |
-| Concurrent 2-actor interleaved edits (200 rounds / 400 ops, p50 / p95) | `17.73 ms` / `20.18 ms` (**2.5x faster than Automerge**) | `3.60 ms` / `5.29 ms` | `45.03 ms` / `45.55 ms` |
+| Sequential 5,000 single-char inserts (p50 / p95) | **`4.88 ms` / `6.69 ms`** (**1.38x faster than Yjs**, **22.7x faster than Automerge**) | `6.72 ms` / `11.71 ms` | `110.55 ms` / `116.56 ms` |
+| 100k-char remote 1-char convergence, incremental apply (p50 / p95) | `0.264 ms` / `2.45 ms` (min `0.180 ms`, `Doc.apply` wire decode + merge) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
+| 100k-char remote 1-char + full tree read (`toJSON`) (p50 / p95) | **`0.175 ms` / `0.317 ms`** (**121x faster than Automerge**, schema-validated AST) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
+| Concurrent 2-actor interleaved edits (200 rounds / 400 ops, p50 / p95) | **`2.51 ms` / `3.19 ms`** (**1.47x faster than Yjs**, **16.8x faster than Automerge**) | `3.68 ms` / `5.14 ms` | `42.10 ms` / `42.98 ms` |
 | 10k-char snapshot (raw / gzip) | `100.2 KB` / `663 B` (JSON) | `10.0 KB` / `142 B` (lib0 binary) | `319 B` / `310 B` (columnar RLE) |
 | 1-char delta wire size | `106 B` (JSON) | `27 B` (lib0 binary) | `107 B` (binary change) |
-| 50k-char steady-state JS heap (avg per doc) | `16.86 MB` (token-level tree) | `4.1 KB` (coalesced `Y.Text` run) | `101.4 KB` JS heap (+ WASM linear memory) |
-| Browser bundle size (minified / gzip) | `226.7 KB` / **`68.1 KB`** core (`308.9 KB` / **`90.4 KB`** all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` (CRDT primitive only) | `3,644 KB` / **`1,147 KB`** WASM binary alone |
+| 50k-char steady-state JS heap (avg per doc) | `15.64 MB` (per-char token tree) | `4.1 KB` (coalesced `Y.Text` run) | `101.4 KB` JS heap (+ WASM linear memory) |
+| Browser bundle size (minified / gzip) | `233.3 KB` / **`70.1 KB`** core (`315.4 KB` / **`92.5 KB`** all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` (CRDT primitive only) | `3,644 KB` / **`1,147 KB`** WASM binary alone |
 
 ### Architectural & capability comparison
 
 | Capability | `@barocss/doc-sync` | `yjs` | `@automerge/automerge` |
 | --- | --- | --- | --- |
-| Raw unstructured text CRDT speed & wire compactness | Good (`0.95 ms` scoped 100k apply; JSON ops) | **Best** (coalesced runs, lib0 binary) | Columnar snapshots; higher per-change WASM overhead |
-| Browser cold-load footprint | **Tiny** (`68 KB` gzip core, `90 KB` gzip full UI widget, 0 WASM) | **Smallest** (`29 KB` gzip core, bring your own server/UI) | Heavy (`1.15 MB` gzip WASM binary) |
+| Editing & concurrent merge throughput | **Fastest** on sequential 5k (`4.88 ms`) & 2-actor concurrent (`2.51 ms`); `0.175 ms` 100k `apply + toJSON` | **Fastest** on 100k mid-paragraph splice (`0.031 ms`), smallest heap & lib0 wire | Columnar snapshots; higher per-change WASM overhead |
+| Browser cold-load footprint | **Tiny** (`70 KB` gzip core, `92 KB` gzip full UI widget, 0 WASM) | **Smallest** (`29 KB` gzip core, bring your own server/UI) | Heavy (`1.15 MB` gzip WASM binary) |
 | Schema-validated AST invariants & non-additive migration planner | **Built-in** | External / editor-side | External |
 | Drop-in Shadow DOM widgets (`<doc-sync-editor\|canvas\|sheet>`) | **Built-in** (`@barocss/doc-sync-widget`) | Separate ecosystem | Separate ecosystem |
 | AI-native collaboration (Track-Changes Proposals, 409 Section Leases, Kill-Switch, Hosted MCP) | **Built-in** (Node + Postgres + Cloudflare Durable Objects) | Not built-in | Not built-in |

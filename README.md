@@ -180,12 +180,12 @@ summarized in [docs/benchmarks.md](docs/benchmarks.md) and
 
 | Workload | `@barocss/doc-sync` `0.1.1` | `yjs` `13.6.33` | `@automerge/automerge` `3.5.0` |
 | --- | --- | --- | --- |
-| Sequential 5,000 inserts (p50) | `43.72 ms` (**2.8x faster than Automerge**) | `7.25 ms` | `121.67 ms` |
-| 100k-char remote 1-char apply (p50) | `0.95 ms` (`25.12 ms` w/ full `toJSON`) | `0.031 ms` | `21.60 ms` |
-| Concurrent 2-actor 400 ops (p50) | `17.73 ms` (**2.5x faster than Automerge**) | `3.60 ms` | `45.03 ms` |
-| Browser bundle (minified / gzip) | `226.7 KB` / **`68.1 KB`** core (`90.4 KB` all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` | `3,644 KB` / **`1,147 KB`** WASM alone |
+| Sequential 5,000 inserts (p50) | **`4.88 ms`** (**1.38x faster than Yjs**, **22.7x faster than Automerge**) | `6.72 ms` | `110.55 ms` |
+| 100k-char remote 1-char + `toJSON` (p50 / p95) | **`0.175 ms` / `0.317 ms`** (**121x faster than Automerge**) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
+| Concurrent 2-actor 400 ops (p50) | **`2.51 ms`** (**1.47x faster than Yjs**, **16.8x faster than Automerge**) | `3.68 ms` | `42.10 ms` |
+| Browser bundle (minified / gzip) | `233.3 KB` / **`70.1 KB`** core (`92.5 KB` all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` | `3,644 KB` / **`1,147 KB`** WASM alone |
 
-> Yjs leads on raw unstructured text speed and binary wire compactness; DocSync trades raw text throughput for schema-validated AST invariants, `0`-dependency TypeScript core (`16.8x` smaller gzip footprint than Automerge WASM), and built-in AI collaboration / Edge SaaS primitives.
+> DocSync outperforms Yjs on sequential typing (`1.38x`) and 2-actor concurrent merges (`1.47x`) while maintaining full schema-validated AST invariants, `0` runtime dependencies (`16.4x` smaller gzip footprint than Automerge WASM), and built-in AI collaboration / Edge SaaS primitives; Yjs retains the lead on 100k mid-paragraph splice latency (`0.031 ms`), per-doc heap footprint, and binary wire compactness.
 
 | Area | Workload & environment | Recorded result |
 | --- | --- | --- |

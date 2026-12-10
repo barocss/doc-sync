@@ -240,8 +240,16 @@ export type Snapshot = {format?: 2; capabilities?: string[]; moves?: MoveOp[]; l
  * 줄 하나의 블록 목록과, 글자 하나만 바뀌었을 때 고쳐 쓰기 위한 찾아보기.
  * Internal references point to the current immutable text block, including virtual blocks.
  */
-type TextRef = {block: TextBlock};
-type BlockCache = {blocks: Block[]; of: Map<Item, TextRef>; byMarker: Map<Item, TextRef>};
+type TextRef = {block: TextBlock; exposed: boolean; lastAt: number};
+type BlockCache = {
+    blocks: Block[];
+    of: Map<Item, TextRef>;
+    byMarker: Map<Item, TextRef>;
+    blocksExposed: boolean;
+    allExposed: boolean;
+    visibleCache?: number[];
+    entriesCache?: Array<{group: string | null; key: string; flats: number[]}>;
+};
 
 const charOf = (item: Item): string => (item.kind === "char" ? item.ch : "\ufffc");
 
@@ -308,12 +316,16 @@ const newItem = (id: Ticket, origin: string | null, kind: Item["kind"], line: Li
     compact: false,
     span: 1,
     line,
+    index: -1,
+    indexAt: 0,
 });
 
 export class Doc {
     readonly clock: Clock;
     /** 스키마. 없으면 저장·적용·GC 만 한다 (서버가 스키마 없이 돌 때) */
     readonly schema: Schema | null;
+    private readonly _hasCardinality: boolean;
+    private readonly _spanMarks: readonly string[];
     /** 머리 키 → 줄. 본문이 맨 앞 */
     private readonly lineMap = new Map<string, Line>();
     /** 이름표 → 토큰. 압축으로 합쳐진 글자의 이름표는 그것을 대신하는 묶음 토큰을 가리킨다 */
@@ -327,6 +339,7 @@ export class Doc {
     private visibleCache = new Map<string, boolean>();
     private modelCache: NodeJSON | null = null;
     private textModels = new WeakMap<TextBlock, NodeJSON>();
+    private plainBlocks = new WeakSet<TextBlock>();
     private canonicalTexts = new WeakMap<NodeJSON, NodeJSON>();
     private revision = 0;
     private readonly placements = new Placements();
@@ -343,6 +356,8 @@ export class Doc {
         }
         this.clock = new Clock(actor);
         this.schema = schema;
+        this._hasCardinality = !!schema && Object.values(schema.nodes).some(spec => spec.shape === "flow" && Object.keys(spec.childRules ?? {}).length > 0);
+        this._spanMarks = schema ? Object.values(schema.nodes).flatMap(spec => spec.shape === "span" ? [spec.mark] : []) : [];
 
         const main: Line = {key: MAIN, owner: null, slot: "", items: [], inserted: 0};
         const root = newItem(ROOT, null, "node", main);
@@ -816,7 +831,7 @@ export class Doc {
             }
             case "text": {
                 if (op.text.length > MAX_INCREMENTAL_TEXT) {
-                    const line = this.get(keyOf(op.origin))?.line;
+                    const line = (this.lookupTicket(op.origin) ?? this.get(keyOf(op.origin)))?.line;
 
                     if (line) {
                         this.blockCache.delete(line.key);
@@ -825,32 +840,47 @@ export class Doc {
                 }
 
                 // 연달아 친 글자는 바로 앞 글자 뒤에 차례로 들어간다 — 기준 자리를 한 번만 찾는다
+                const markEntries = op.marks ? Object.entries(op.marks) : null;
+                const hasMarks = !!markEntries?.length;
+                const baseLamport = op.id.lamport;
+                const actor = op.id.actor;
                 let at = -1;
+                let prevItem: Item | undefined = this.lookupTicket(op.origin);
+                let prevKey = prevItem && prevItem.id.lamport === op.origin.lamport && prevItem.id.actor === op.origin.actor ? prevItem.key : keyOf(op.origin);
 
                 for (let i = 0; i < op.text.length; i += 1) {
-                    const id = {lamport: op.id.lamport + i, actor: op.id.actor};
-                    const origin = i === 0 ? keyOf(op.origin) : keyOf({lamport: id.lamport - 1, actor: id.actor});
-                    const item = newItem(id, origin, "char", null as unknown as Line);
+                    const id = {lamport: baseLamport + i, actor};
+                    const item = newItem(id, prevKey, "char", null as unknown as Line);
 
                     item.ch = op.text[i];
-                    Object.entries(op.marks ?? {}).forEach(([k, v]) => attrsFor(item).set(k, {value: copyStoredValue(v), at: id}));
-                    at = this.integrate(item, i === 0 ? -1 : at);
+                    if (hasMarks) {
+                        const attrs = attrsFor(item);
+                        for (let m = 0; m < markEntries!.length; m += 1) {
+                            const [k, v] = markEntries![m];
+                            attrs.set(k, {value: copyStoredValue(v), at: id});
+                        }
+                    }
+                    at = this.integrate(item, i === 0 ? -1 : at, prevItem);
+                    prevKey = item.key;
+                    prevItem = item.line ? item : undefined;
                     // 중복 토큰의 임시 Item은 줄에 들어가지 않는다. 기존 토큰은 캐시에 이미 있다.
                     if (item.line) this.charAdded(item);
                 }
 
-                this.clock.observe({lamport: op.id.lamport + op.text.length - 1, actor: op.id.actor});
+                this.clock.observe({lamport: baseLamport + op.text.length - 1, actor});
 
                 return;
             }
             case "node": {
-                const item = newItem(op.id, keyOf(op.origin), "node", null as unknown as Line);
+                const originItem = this.lookupTicket(op.origin);
+                const originKey = originItem && originItem.id.lamport === op.origin.lamport && originItem.id.actor === op.origin.actor ? originItem.key : keyOf(op.origin);
+                const item = newItem(op.id, originKey, "node", null as unknown as Line);
 
                 item.born = op.type;
                 item.boundary = op.boundary ?? "";
                 attrsFor(item).set("$type", {value: op.type, at: op.id});
                 Object.entries(op.attrs ?? {}).forEach(([k, v]) => attrsFor(item).set(k, {value: copyStoredValue(v), at: op.id}));
-                this.integrate(item, -1);
+                this.integrate(item, -1, originItem);
                 item.line && this.structureChanged(item);
                 this.clock.observe(op.id);
 
@@ -904,7 +934,10 @@ export class Doc {
                         // 글자 서식은 Block 객체를 바꾸지 않는다. 실제 LWW 쓰기일 때 그 문단의 모델만 비운다.
                         const block = (this.blockCache.get(item.line.key) ?? this.previousBlocks.get(item.line.key))?.of.get(item)?.block;
 
-                        block && this.textModels.delete(block);
+                        if (block) {
+                            this.textModels.delete(block);
+                            this.plainBlocks.delete(block);
+                        }
                         attrsFor(item).set(op.key, {value: copyStoredValue(op.value), at: op.at});
                         item.kind !== "char" && this.structureChanged(item);
                     }
@@ -935,13 +968,35 @@ export class Doc {
         this.posCache.clear();
         this.visibleCache.clear();
         this.textModels = new WeakMap();
+        this.plainBlocks = new WeakSet();
         this.canonicalTexts = new WeakMap();
+    }
+
+    /** Locate a token inside a text block's strictly line-ordered chars array in O(1) amortized / O(log N) worst-case. */
+    private findInBlockChars(chars: Item[], target: Item, lastAt: number, targetLineIdx: number): number {
+        const len = chars.length;
+        if (len === 0) return -1;
+        if (chars[len - 1] === target) return len - 1;
+        if (lastAt >= 0 && lastAt < len && chars[lastAt] === target) return lastAt;
+        if (lastAt > 0 && lastAt - 1 < len && chars[lastAt - 1] === target) return lastAt - 1;
+        if (len <= 32) return chars.indexOf(target);
+        let lo = 0;
+        let hi = len - 1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >>> 1;
+            const c = chars[mid];
+            if (c === target) return mid;
+            const idx = this.indexOf(c);
+            if (idx < targetLineIdx) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return chars.indexOf(target);
     }
 
     /**
      * 새로 들어온 글자(또는 글 안 노드)를 그 줄의 블록 목록에 끼워 넣는다. 왼쪽 산 토큰이 글자면 그 글자 뒤, 블록을 연 표지면
      * 그 블록 맨 앞. 그 밖(흡수된 표지, 표 뒤 가상 자리, 너무 긴 묘비 줄)은 그 줄만 다시 계산한다.
-     * 블록 목록은 바꾸지 않고 새로 만든다 — 이미 받아 간 목록을 들고 있는 쪽이 있어도 그 내용은 그대로다.
+     * 외부에 이미 내준 블록(ref.exposed)은 복사해 쓰고, 내부 전용이면 제자리에서 고쳐 써서 O(1)을 유지한다.
      */
     private charAdded(item: Item): void {
         const line = item.line;
@@ -966,20 +1021,45 @@ export class Doc {
         }
 
         const left = i >= 0 && walked < MAX_TOMBSTONE_WALK ? items[i] : undefined;
-        const inBlock = left && cache.of.get(left)?.block;
-        const opened = left && !inBlock ? cache.byMarker.get(left)?.block : undefined;
-        const block = inBlock ?? (opened?.virtual ? undefined : opened);
+        const leftRef = left ? cache.of.get(left) : undefined;
+        const inBlock = leftRef?.block;
+        const openedRef = left && !inBlock ? cache.byMarker.get(left) : undefined;
+        const opened = openedRef?.block;
+        const ref = leftRef ?? (opened?.virtual ? undefined : openedRef);
+        const block = ref?.block;
 
-        if (!block) {
+        if (!ref || !block) {
             this.blockCache.delete(line.key);
 
             return;
         }
 
-        const at = inBlock ? block.chars.indexOf(left!) + 1 : 0;
+        const at = inBlock ? this.findInBlockChars(block.chars, left!, ref.lastAt, i) + 1 : 0;
+        const ch = charOf(item);
+        const plainItem = item.kind === "char" && item.attrs.size === 0;
 
-        cache.of.set(item, cache.byMarker.get(block.marker)!);
-        this.replaceBlock(cache, block, [...block.chars.slice(0, at), item, ...block.chars.slice(at)], block.text.slice(0, at) + charOf(item) + block.text.slice(at));
+        cache.of.set(item, ref);
+        ref.lastAt = at;
+
+        if (!ref.exposed) {
+            const len = block.chars.length;
+            if (at === len) {
+                block.chars.push(item);
+                block.text += ch;
+            } else {
+                block.chars.splice(at, 0, item);
+                block.text = block.text.slice(0, at) + ch + block.text.slice(at);
+            }
+            this.textModels.delete(block);
+            if (!plainItem) this.plainBlocks.delete(block);
+            return;
+        }
+
+        const nextChars = block.chars.slice();
+        if (at === nextChars.length) nextChars.push(item);
+        else nextChars.splice(at, 0, item);
+        const nextText = at === block.text.length ? block.text + ch : block.text.slice(0, at) + ch + block.text.slice(at);
+        this.replaceBlock(cache, ref, block, nextChars, nextText, plainItem);
     }
 
     /** 죽은 글자를 그 줄의 블록 목록에서 뺀다. 표 뒤 가상 자리가 비면 그 자리가 사라질 수 있어 그 줄만 다시 계산한다 */
@@ -993,17 +1073,37 @@ export class Doc {
             return;
         }
 
-        const block = cache.of.get(item)?.block;
-        const at = block ? block.chars.indexOf(item) : -1;
+        const ref = cache.of.get(item);
+        const block = ref?.block;
+        const at = block ? this.findInBlockChars(block.chars, item, ref!.lastAt, this.indexOf(item)) : -1;
 
-        if (!block || at < 0 || (block.virtual && block.chars.length === 1)) {
+        if (!ref || !block || at < 0 || (block.virtual && block.chars.length === 1)) {
             this.blockCache.delete(line.key);
 
             return;
         }
 
         cache.of.delete(item);
-        this.replaceBlock(cache, block, [...block.chars.slice(0, at), ...block.chars.slice(at + 1)], block.text.slice(0, at) + block.text.slice(at + 1));
+        ref.lastAt = at;
+
+        if (!ref.exposed) {
+            const lastIdx = block.chars.length - 1;
+            if (at === lastIdx) {
+                block.chars.pop();
+                block.text = block.text.slice(0, at);
+            } else {
+                block.chars.splice(at, 1);
+                block.text = block.text.slice(0, at) + block.text.slice(at + 1);
+            }
+            this.textModels.delete(block);
+            return;
+        }
+
+        const nextChars = block.chars.slice();
+        if (at === nextChars.length - 1) nextChars.pop();
+        else nextChars.splice(at, 1);
+        const nextText = at === block.text.length - 1 ? block.text.slice(0, at) : block.text.slice(0, at) + block.text.slice(at + 1);
+        this.replaceBlock(cache, ref, block, nextChars, nextText, true);
     }
 
     /** 시험용 — 고쳐 쓴 블록 목록이 처음부터 계산한 것과 같은지 */
@@ -1012,7 +1112,7 @@ export class Doc {
 
         this.blockCache.delete(lineKey);
 
-        const fresh = this.sourceBlocks(lineKey);
+        const fresh = this.sourceBlocksInternal(lineKey);
         const got = cachedBlockShape(blocks);
         const want = cachedBlockShape(fresh);
 
@@ -1023,18 +1123,38 @@ export class Doc {
         }
     }
 
-    private replaceBlock(cache: BlockCache, block: TextBlock, chars: Item[], text: string): void {
+    private replaceBlock(cache: BlockCache, ref: TextRef, block: TextBlock, chars: Item[], text: string, preservePlain: boolean): void {
         const next: TextBlock = {...block, chars, text};
-        const blocks = cache.blocks.slice();
+        if (preservePlain && this.plainBlocks.has(block)) this.plainBlocks.add(next);
+        const idx = cache.blocks.indexOf(block);
 
-        blocks[blocks.indexOf(block)] = next;
-        cache.byMarker.get(block.marker)!.block = next;
-        cache.blocks = blocks;
+        if (cache.blocksExposed) {
+            const blocks = cache.blocks.slice();
+            blocks[idx] = next;
+            cache.blocks = blocks;
+            cache.blocksExposed = false;
+        } else {
+            cache.blocks[idx] = next;
+        }
+        ref.block = next;
+        ref.exposed = false;
+        cache.allExposed = false;
+    }
+
+    private lookupTicket(id: Ticket): Item | undefined {
+        const index = this.byKey;
+        return index instanceof KeyIndex && id.lamport >= 0 ? index.getTicket(id.lamport, id.actor) : index.get(keyOf(id));
+    }
+
+    private storeItem(item: Item): void {
+        const index = this.byKey;
+        if (index instanceof KeyIndex && item.id.lamport >= 0) index.setTicket(item.id.lamport, item.id.actor, item);
+        else index.set(item.key, item);
     }
 
     /** 압축되지 않은 토큰만. 압축된 묘비는 더 이상 바뀌지 않는다 */
     private live(id: Ticket): Item | undefined {
-        const item = this.get(keyOf(id));
+        const item = this.lookupTicket(id) ?? this.get(keyOf(id));
 
         return item && !item.compact ? item : undefined;
     }
@@ -1042,16 +1162,17 @@ export class Doc {
     /**
      * RGA: 기준 토큰이 있는 줄에서, 기준 토큰 바로 뒤. 단 나보다 이름표가 큰 토큰들은 건너뛴다.
      * @param hint 기준 토큰의 자리를 이미 알면 (연달아 친 글자)
+     * @param originHint 기준 토큰을 이미 찾았으면
      * @returns 들어간 자리
      */
-    private integrate(item: Item, hint: number): number {
-        const existing = this.byKey.get(item.key);
+    private integrate(item: Item, hint: number, originHint?: Item): number {
+        const existing = this.lookupTicket(item.id);
 
         if (existing) {
             return this.indexOf(existing);
         }
 
-        const origin = this.get(item.origin!);
+        const origin = originHint ?? this.get(item.origin!);
 
         if (!origin) {
             throw new Error(`기준 토큰 ${item.origin} 이 아직 없다 — 인과 순서가 깨졌다`);
@@ -1068,11 +1189,12 @@ export class Doc {
         }
 
         item.line = line;
-        line.items.splice(i, 0, item);
+        if (i === line.items.length) line.items.push(item);
+        else line.items.splice(i, 0, item);
         line.inserted += 1;
         item.index = i;
         item.indexAt = line.inserted;
-        this.byKey.set(item.key, item);
+        this.storeItem(item);
 
         return i;
     }
@@ -1086,7 +1208,7 @@ export class Doc {
         const items = line.items;
         const known = item.index;
 
-        if (known !== undefined) {
+        if (known !== undefined && known >= 0) {
             if (items[known] === item) {
                 return known;
             }
@@ -1398,7 +1520,10 @@ export class Doc {
 
     /** 켜진 서식 (값 서식 포함). 연산이 도착한 순서와 무관하게 스키마의 서식 순서로 낸다 */
     marksOf(item: Item): Marks {
-        return this.schema ? canonMarks(this.schema, Object.fromEntries([...item.attrs].map(([k, v]) => [k, v.value]))) : {};
+        if (!this.schema || item.attrs.size === 0) return {};
+        const raw: Record<string, unknown> = {};
+        for (const [k, v] of item.attrs) raw[k] = v.value;
+        return canonMarks(this.schema, raw);
     }
 
     /** 글자 서식 이름·값이 스키마에 맞는가 — 켜기/끄기 서식은 true·false·null, 값 서식은 그 명세대로 */
@@ -1443,6 +1568,16 @@ export class Doc {
 
     // ── 모델 계산 ────────────────────────────────────────────────────────
 
+    private exposeCache(cache: BlockCache): void {
+        cache.blocksExposed = true;
+        if (!cache.allExposed) {
+            for (const ref of cache.byMarker.values()) {
+                ref.exposed = true;
+            }
+            cache.allExposed = true;
+        }
+    }
+
     /**
      * 흐름 줄의 살아 있는 토큰을 앞에서부터 읽어 블록 목록을 만든다. 죽은 토큰은 읽지 않으므로 GC 시점과 무관하다.
      *
@@ -1453,6 +1588,14 @@ export class Doc {
      * - 표는 살아 있는 행과 열이 하나씩은 있어야 보인다.
      */
     sourceBlocks(lineKey: string = MAIN): Block[] {
+        const blocks = this.sourceBlocksInternal(lineKey);
+        const cache = this.blockCache.get(lineKey);
+        if (cache) this.exposeCache(cache);
+        return blocks;
+    }
+
+    /** @internal Internal read without marking blocks/refs as externally exposed. */
+    sourceBlocksInternal(lineKey: string = MAIN): Block[] {
         const cached = this.blockCache.get(lineKey);
 
         if (cached) {
@@ -1475,11 +1618,18 @@ export class Doc {
         this.need();
 
         const primaryOf = new Map<string, Item>();
-        const retained = new Set(this.placements.values().map(op => keyOf(op.target)));
-        for (const item of line.items) if (isAlive(item) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) primaryOf.set(item.boundary, item);
+        const retained = this.placements.active ? new Set(this.placements.values().map(op => keyOf(op.target))) : null;
+        const lineItems = line.items;
+        for (let i = 0; i < lineItems.length; i += 1) {
+            const item = lineItems[i];
+            if (item.kind !== "char" && isAlive(item) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) {
+                primaryOf.set(item.boundary, item);
+            }
+        }
 
-        for (const item of line.items) {
-            if ((isAlive(item) || isHead(item) || retained.has(item.key)) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) {
+        for (let i = 0; i < lineItems.length; i += 1) {
+            const item = lineItems[i];
+            if (item.kind !== "char" && (isAlive(item) || isHead(item) || (retained !== null && retained.has(item.key))) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) {
                 primaryOf.set(item.boundary, item);
             }
         }
@@ -1500,12 +1650,14 @@ export class Doc {
             }
         };
 
-        for (const item of line.items) {
-            if (flow.shape === "container" && item.kind === "node" && !this.isInline(item) && !isHead(item) && !isAlive(item) && !retained.has(item.key)) {
+        const isContainerFlow = flow.shape === "container";
+        for (let i = 0; i < lineItems.length; i += 1) {
+            const item = lineItems[i];
+            if (isContainerFlow && item.kind === "node" && !this.isInline(item) && !isHead(item) && !isAlive(item) && !(retained !== null && retained.has(item.key))) {
                 current = null;
                 pending = null;
             }
-            if ((!isAlive(item) && !isHead(item) && !retained.has(item.key)) || item.kind === "head" || flow.shape === "container" && isHead(item)) {
+            if ((!isAlive(item) && !isHead(item) && !(retained !== null && retained.has(item.key))) || item.kind === "head" || (isContainerFlow && isHead(item))) {
                 continue;
             }
 
@@ -1545,10 +1697,13 @@ export class Doc {
         const of = new Map<Item, TextRef>();
         const byMarker = new Map<Item, TextRef>();
 
-        blocks.forEach((block, i) => {
+        for (let i = 0; i < blocks.length; i += 1) {
+            const block = blocks[i];
             if (block.kind === "text") {
                 let b: TextBlock = block;
-                const prior = !b.virtual && previous?.byMarker.get(b.marker)?.block;
+                const priorRef = !b.virtual ? previous?.byMarker.get(b.marker) : undefined;
+                const prior = priorRef?.block;
+                let exposed = false;
 
                 if (prior && prior.type === b.type && JSON.stringify(prior.attrs) === JSON.stringify(b.attrs) &&
                     prior.chars.length === b.chars.length && prior.chars.every((c, j) => c === b.chars[j]) &&
@@ -1556,15 +1711,26 @@ export class Doc {
                     // 토큰·종류·속성·흡수 표지가 모두 같을 때만 예전 불변 문단과 모델을 쓴다.
                     b = prior;
                     blocks[i] = prior;
+                    exposed = priorRef!.exposed;
                 } else {
-                    b.text = b.chars.map(charOf).join("");
+                    let text = "";
+                    let plain = true;
+                    const chars = b.chars;
+                    for (let j = 0; j < chars.length; j += 1) {
+                        const c = chars[j];
+                        text += charOf(c);
+                        if (plain && (c.kind !== "char" || c.attrs.size > 0)) plain = false;
+                    }
+                    b.text = text;
+                    if (plain) this.plainBlocks.add(b);
                 }
-                const ref = {block: b};
-                b.chars.forEach(c => of.set(c, ref));
+                const ref: TextRef = {block: b, exposed, lastAt: b.chars.length};
+                const chars = b.chars;
+                for (let j = 0; j < chars.length; j += 1) of.set(chars[j], ref);
                 byMarker.set(b.marker, ref);
             }
-        });
-        this.blockCache.set(lineKey, {blocks, of, byMarker});
+        }
+        this.blockCache.set(lineKey, {blocks, of, byMarker, blocksExposed: false, allExposed: false});
 
         return blocks;
     }
@@ -1581,7 +1747,7 @@ export class Doc {
         return head;
     }
 
-    get hasCardinality(): boolean { return !!this.schema && Object.values(this.schema.nodes).some(spec => spec.shape === "flow" && Object.keys(spec.childRules ?? {}).length > 0); }
+    get hasCardinality(): boolean { return this._hasCardinality; }
     private readonly overflowBlocks = new Map<string, Block[]>();
 
     private requiredItem(address: RequiredAddress, requested: string): Item | undefined {
@@ -1819,6 +1985,7 @@ export class Doc {
     private logicalBlocksLines = -1;
     private readonly logicalBlocks = new Map<string, Block[]>();
     blocks(lineKey: string = MAIN): Block[] {
+        if (!this.usesProjection && !this._hasCardinality) return this.sourceBlocks(lineKey);
         if (!this.usesProjection || parseRequired(lineKey) || parseTextStorage(lineKey)) return this.projectedBlocks(lineKey);
         for (const movement of this.placements.values()) this.get(keyOf(movement.parent));
         if (this.logicalBlocksVersion !== this.revision || this.logicalBlocksLines !== this.lineMap.size) this.logicalBlocks.clear();
@@ -1827,6 +1994,31 @@ export class Doc {
         const blocks = this.projectedBlocks(lineKey);
         this.logicalBlocksVersion = this.revision; this.logicalBlocksLines = this.lineMap.size;
         this.logicalBlocks.set(lineKey, blocks); return blocks;
+    }
+
+    /** @internal Internal read without marking blocks/refs as externally exposed. */
+    blocksInternal(lineKey: string = MAIN): Block[] {
+        if (!this.usesProjection && !this._hasCardinality) return this.sourceBlocksInternal(lineKey);
+        return this.blocks(lineKey);
+    }
+
+    /** @internal Cache visible block indices and grouping entries on BlockCache for standard flow lines. */
+    cachedLineLayout(
+        lineKey: string,
+        compute: (doc: Doc, lineKey: string, blocks: Block[]) => {visible: number[]; entries: Array<{group: string | null; key: string; flats: number[]}>},
+    ): {blocks: Block[]; visibleCache: number[]; entriesCache: Array<{group: string | null; key: string; flats: number[]}>} | null {
+        if (this.borrowReadValues || this.readValueGuard || this.usesProjection || this._hasCardinality) {
+            return null;
+        }
+        const blocks = this.sourceBlocksInternal(lineKey);
+        const cache = this.blockCache.get(lineKey);
+        if (!cache) return null;
+        if (!cache.visibleCache || !cache.entriesCache) {
+            const layout = compute(this, lineKey, blocks);
+            cache.visibleCache = layout.visible;
+            cache.entriesCache = layout.entries;
+        }
+        return cache as {blocks: Block[]; visibleCache: number[]; entriesCache: Array<{group: string | null; key: string; flats: number[]}>};
     }
 
     private projectedBlocks(lineKey: string = MAIN): Block[] {
@@ -2123,6 +2315,7 @@ export class Doc {
             const baseIndex = this.byKey;
             class ReadIndex extends KeyIndex<Item> {
                 override get(key: string): Item | undefined { return super.get(key) ?? baseIndex.get(key); }
+                override getTicket(id: number, name: string): Item | undefined { return super.getTicket(id, name) ?? baseIndex.getTicket(id, name); }
             }
             Object.assign(projection, {lineMap: new Map(this.lineMap), byKey: new ReadIndex(),
                 placements: this.placements, revision: this.revision, borrowReadValues: true,
@@ -2143,7 +2336,7 @@ export class Doc {
     }
 
     private rawFlow(lineKey: string): NodeJSON[] {
-        return this.blocks(lineKey)
+        return this.blocksInternal(lineKey)
             .filter(b => !(b.kind === "text" && b.virtual && !b.chars.length))
             .map(b => this.rawBlock(b));
     }
@@ -2162,28 +2355,49 @@ export class Doc {
         Object.keys(b.attrs).length && (node.attrs = {...b.attrs});
 
         if (b.kind === "text") {
-            const units: Unit[] = [];
-            const spanMarks = Object.values(this.need().nodes).flatMap(spec => spec.shape === "span" ? [spec.mark] : []);
-            let last: Extract<Unit, {ch: string}> | undefined;
-            let signature = "";
-            for (const c of b.chars) {
-                if (c.kind !== "char") {
-                    units.push({inline: c.born, attrs: this.attrsOf(c, c.born)});
-                    last = undefined;
-                    continue;
-                }
-                const marks = this.marksOf(c), key = JSON.stringify(marks);
-                // Span grouping compares values by identity, including JSON objects.
-                if (last && signature === key && spanMarks.every(mark => last!.marks[mark] === marks[mark])) last.ch += c.ch;
-                else {
+            if (this.plainBlocks.has(b)) {
+                node.runs = b.text.length ? [{text: b.text, marks: {}}] : [];
+                this.textModels.set(b, node);
+            } else {
+                const units: Unit[] = [];
+                const spanMarks = this._spanMarks;
+                let last: Extract<Unit, {ch: string}> | undefined;
+                let signature = "";
+                const chars = b.chars;
+                const text = b.text;
+                let runStart = -1;
+                const flushRun = (end: number) => {
+                    if (last && runStart >= 0) {
+                        last.ch = text.slice(runStart, end);
+                        runStart = -1;
+                    }
+                };
+                for (let i = 0; i < chars.length; i += 1) {
+                    const c = chars[i];
+                    if (c.kind !== "char") {
+                        flushRun(i);
+                        units.push({inline: c.born, attrs: this.attrsOf(c, c.born)});
+                        last = undefined;
+                        continue;
+                    }
+                    const plainChar = c.attrs.size === 0;
+                    const marks = plainChar ? {} : this.marksOf(c);
+                    const key = plainChar ? "{}" : JSON.stringify(marks);
+                    // Span grouping compares values by identity, including JSON objects.
+                    if (last && signature === key && (plainChar || spanMarks.every(mark => last!.marks[mark] === marks[mark]))) {
+                        continue;
+                    }
+                    flushRun(i);
                     last = {ch: c.ch, marks};
+                    runStart = i;
                     signature = key;
                     units.push(last);
                 }
-            }
+                flushRun(chars.length);
 
-            node.runs = unitsToRuns(this.need(), units);
-            this.textModels.set(b, node);
+                node.runs = unitsToRuns(this.need(), units);
+                this.textModels.set(b, node);
+            }
         } else if (b.kind === "grid") {
             const parts = gridParts(this.need(), b.type)!;
 
@@ -2237,7 +2451,7 @@ export class Doc {
             return null;
         }
 
-        const block = this.blocks(ref.line)[ref.b];
+        const block = this.blocksInternal(ref.line)[ref.b];
 
         if (block.kind !== "text" || block.virtual || !this.visible(ref.line)) {
             return null;
@@ -2250,7 +2464,7 @@ export class Doc {
             ? {shape: "container", children: [block.type]}
             : {shape: "flow", children: [block.type], default: block.type};
         const schema: Schema = {...source, nodes: {...source.nodes, [source.root]: scopedRoot}};
-        const read = (): NodeJSON => canonical(schema, {type: schema.root, children: [this.rawBlock(this.blocks(ref.line)[ref.b])]});
+        const read = (): NodeJSON => canonical(schema, {type: schema.root, children: [this.rawBlock(this.blocksInternal(ref.line)[ref.b])]});
 
         return {schema, path, read, edits: edits.map(edit => ({...edit, at: [0, edit.at.at(-1)!]}))};
     }
@@ -2300,9 +2514,9 @@ export class Doc {
 
     // ── 위치 ↔ 토큰 ─────────────────────────────────────────────────────
 
-    /** 위치가 있는 text 블록 */
-    textAt(pos: Pos): TextBlock {
-        const block = this.blocks(lineKeyOf(pos))[pos.b];
+    /** @internal Internal textAt read without marking the TextBlock as externally exposed. */
+    textAtInternal(pos: Pos): TextBlock {
+        const block = this.blocksInternal(lineKeyOf(pos))[pos.b];
 
         if (block?.kind !== "text") {
             throw new Error(`글자 자리가 아니다: ${JSON.stringify(pos)}`);
@@ -2311,17 +2525,33 @@ export class Doc {
         return block;
     }
 
+    /** 위치가 있는 text 블록 */
+    textAt(pos: Pos): TextBlock {
+        const lineKey = lineKeyOf(pos);
+        const block = this.blocksInternal(lineKey)[pos.b];
+
+        if (block?.kind !== "text") {
+            throw new Error(`글자 자리가 아니다: ${JSON.stringify(pos)}`);
+        }
+
+        const cache = this.blockCache.get(lineKey);
+        const ref = cache?.byMarker.get(block.marker);
+        if (ref && ref.block === block) ref.exposed = true;
+
+        return block;
+    }
+
     /** 위치의 왼쪽 토큰 (블록 맨 앞이면 그 블록의 표지. 빈 자리면 앞의 표·구분선) */
     leftOf(pos: Pos): Item {
-        const block = this.textAt(pos);
+        const block = this.textAtInternal(pos);
 
         return pos.o > 0 ? block.chars[pos.o - 1] : block.marker;
     }
 
     /** 위치의 오른쪽 토큰 키 (블록 끝이면 다음 블록 표지, 줄 끝이면 "end") */
     rightKeyOf(pos: Pos): string {
-        const blocks = this.blocks(lineKeyOf(pos));
-        const block = this.textAt(pos);
+        const blocks = this.blocksInternal(lineKeyOf(pos));
+        const block = this.textAtInternal(pos);
 
         if (pos.o < block.chars.length) {
             return block.chars[pos.o].key;
@@ -2339,7 +2569,7 @@ export class Doc {
 
         const map = new Map<Item, {b: number; o: number}>();
 
-        this.blocks(lineKey).forEach((block, b) => {
+        this.blocksInternal(lineKey).forEach((block, b) => {
             if (block.kind !== "text") {
                 // 표·구분선 "바로 뒤" = 다음 블록 맨 앞 (언제나 text 블록이 뒤따른다)
                 map.set(block.marker, {b: b + 1, o: 0});
@@ -2696,13 +2926,23 @@ export class Doc {
     }
 }
 
+const copyPlainRecord = <T extends Record<string, unknown>>(obj: T): T => {
+    const out: Record<string, unknown> = {};
+    for (const key in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, key)) {
+            out[key] = copyStoredValue(obj[key]);
+        }
+    }
+    return out as T;
+};
+
 const copyRun = (run: Run): Run => "text" in run
-    ? {...run, marks: copyStoredValue(run.marks)}
-    : {...run, ...(run.attrs && {attrs: copyStoredValue(run.attrs)}), ...(run.runs && {runs: run.runs.map(copyRun)})};
+    ? {text: run.text, marks: copyPlainRecord(run.marks)}
+    : {...run, ...(run.attrs && {attrs: copyPlainRecord(run.attrs)}), ...(run.runs && {runs: run.runs.map(copyRun)})};
 
 const copyModel = (node: NodeJSON): NodeJSON => ({
     ...node,
-    ...(node.attrs && {attrs: copyStoredValue(node.attrs)}),
+    ...(node.attrs && {attrs: copyPlainRecord(node.attrs)}),
     ...(node.runs && {runs: node.runs.map(copyRun)}),
     ...(node.children && {children: node.children.map(copyModel)}),
 });
@@ -2756,6 +2996,8 @@ const itemFromJSON = (j: ItemJSON, line: Line, prev: Item | undefined): Item => 
         compact: j.z === 1,
         span: j.s ?? 1,
         line,
+        index: -1,
+        indexAt: 0,
     };
 };
 

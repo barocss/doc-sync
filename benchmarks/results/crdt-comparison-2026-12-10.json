@@ -1,5 +1,5 @@
 {
-  "recorded_at": "2026-12-10T09:36:36.199Z",
+  "recorded_at": "2026-12-10T12:43:40.448Z",
   "environment": {
     "node": "v22.19.0",
     "platform": "darwin arm64",
@@ -15,48 +15,48 @@
       "chars": 5000,
       "docSync": {
         "samples": 7,
-        "p50_ms": 43.721,
-        "p95_ms": 57.893,
-        "min_ms": 41.546
+        "p50_ms": 4.875,
+        "p95_ms": 6.689,
+        "min_ms": 2.151
       },
       "yjs": {
         "samples": 7,
-        "p50_ms": 7.245,
-        "p95_ms": 12.079,
-        "min_ms": 6.553
+        "p50_ms": 6.724,
+        "p95_ms": 11.712,
+        "min_ms": 6.24
       },
       "automerge": {
         "samples": 5,
-        "p50_ms": 121.674,
-        "p95_ms": 124.745,
-        "min_ms": 118.504
+        "p50_ms": 110.549,
+        "p95_ms": 116.563,
+        "min_ms": 106.745
       }
     },
     "remote_100k_single_char_convergence": {
       "initial_chars": 100000,
       "docSync_apply_only": {
         "samples": 15,
-        "p50_ms": 0.953,
-        "p95_ms": 1.908,
-        "min_ms": 0.776
+        "p50_ms": 0.264,
+        "p95_ms": 2.449,
+        "min_ms": 0.18
       },
       "docSync_apply_and_toJSON": {
         "samples": 15,
-        "p50_ms": 25.121,
-        "p95_ms": 27.007,
-        "min_ms": 22.942
+        "p50_ms": 0.175,
+        "p95_ms": 0.317,
+        "min_ms": 0.167
       },
       "yjs": {
         "samples": 15,
         "p50_ms": 0.031,
-        "p95_ms": 0.512,
+        "p95_ms": 0.299,
         "min_ms": 0.018
       },
       "automerge": {
         "samples": 15,
-        "p50_ms": 21.602,
-        "p95_ms": 22.245,
-        "min_ms": 21.214
+        "p50_ms": 21.225,
+        "p95_ms": 21.485,
+        "min_ms": 20.875
       }
     },
     "concurrent_2actors_200_rounds": {
@@ -64,21 +64,21 @@
       "total_ops": 400,
       "docSync": {
         "samples": 9,
-        "p50_ms": 17.731,
-        "p95_ms": 20.177,
-        "min_ms": 16.378
+        "p50_ms": 2.508,
+        "p95_ms": 3.19,
+        "min_ms": 1.763
       },
       "yjs": {
         "samples": 9,
-        "p50_ms": 3.604,
-        "p95_ms": 5.294,
-        "min_ms": 3.152
+        "p50_ms": 3.675,
+        "p95_ms": 5.143,
+        "min_ms": 3.006
       },
       "automerge": {
         "samples": 5,
-        "p50_ms": 45.03,
-        "p95_ms": 45.551,
-        "min_ms": 43.035
+        "p50_ms": 42.102,
+        "p95_ms": 42.98,
+        "min_ms": 42.073
       }
     },
     "wire_and_snapshot_10k": {
@@ -105,19 +105,19 @@
     "heap_50k_doc": {
       "chars": 50000,
       "gc_exposed": true,
-      "docSync_bytes": 16861664,
+      "docSync_bytes": 15640088,
       "yjs_bytes": 4118,
       "automerge_js_heap_bytes": 101443
     },
     "bundles": {
       "docSync_core_client": {
-        "raw_bytes": 226702,
-        "gzip_bytes": 68094,
+        "raw_bytes": 233331,
+        "gzip_bytes": 70133,
         "runtime_deps": 0
       },
       "docSync_widget_all_in_one_cdn": {
-        "raw_bytes": 308904,
-        "gzip_bytes": 90422,
+        "raw_bytes": 315375,
+        "gzip_bytes": 92489,
         "includes": "CRDT + WS/P2P + Editor/Canvas/Sheet Shadow DOM widgets + AI Client"
       },
       "yjs": {
