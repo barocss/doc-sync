@@ -14,7 +14,14 @@ import type {
     CfWorkerEnv,
 } from "../src/cf-types.ts";
 import {DurableObjectStorageAdapter} from "../src/do-storage.ts";
-import worker, {DEFAULT_WORKER_SCHEMA, DocSyncRoomDurableObject, resolveRoomIdFromUrl} from "../src/index.ts";
+import worker, {
+    DEFAULT_SHEET_SCHEMA,
+    DEFAULT_WORKER_SCHEMA,
+    DocSyncRoomDurableObject,
+    resolveRoomIdFromUrl,
+    resolveWorkerRoomSchema,
+} from "../src/index.ts";
+import {BUILTIN_GRAPHIC_SCHEMA} from "../../../packages/doc-sync/src/graphic/schema.ts";
 
 class InMemoryCfStorage implements CfDurableObjectStorage {
     private readonly kv = new Map<string, unknown>();
@@ -565,4 +572,105 @@ test("Cloudflare Worker exposes Hosted Edge MCP (/v1/mcp) and live Durable Objec
 
     ac.abort();
     await reader.cancel().catch(() => undefined);
+});
+
+test("Cloudflare Worker serves Edge Sandbox UI (/ & /demo), /cdn/* ASSETS, CORS, multi-modal schemas, and /ask-ai", async () => {
+    // 1. Multi-modal schema routing matches cloud-server
+    assert.equal(resolveWorkerRoomSchema("doc-intro"), DEFAULT_WORKER_SCHEMA);
+    assert.equal(resolveWorkerRoomSchema("canvas-roadmap"), BUILTIN_GRAPHIC_SCHEMA);
+    assert.equal(resolveWorkerRoomSchema("acme:proj:board-arch"), BUILTIN_GRAPHIC_SCHEMA);
+    assert.equal(resolveWorkerRoomSchema("sheet-q4"), DEFAULT_SHEET_SCHEMA);
+    assert.equal(resolveWorkerRoomSchema("acme:proj:grid-budget"), DEFAULT_SHEET_SCHEMA);
+    assert.equal(resolveRoomIdFromUrl(new URL("https://edge.example/v1/rooms/demo-ai/ask-ai")), "demo-ai");
+
+    const rooms = new Map<string, DocSyncRoomDurableObject>();
+    const env: CfWorkerEnv = {
+        DOC_SYNC_SANDBOX_MODE: "true",
+        ASSETS: {
+            async fetch(req: Request) {
+                const p = new URL(req.url).pathname;
+                if (p === "/cdn/v1/doc-sync-widget.js") {
+                    return new Response("/* mock-widget-bundle */", {
+                        status: 200,
+                        headers: {"content-type": "application/javascript; charset=utf-8"},
+                    });
+                }
+                return new Response("Not Found", {status: 404});
+            },
+        },
+        DOC_SYNC_ROOMS: {
+            idFromName(name: string) {
+                return {toString: () => `do:${name}`, name};
+            },
+            get(id) {
+                let room = rooms.get(id.toString());
+                if (!room) {
+                    room = new DocSyncRoomDurableObject({id, storage: new InMemoryCfStorage()}, env);
+                    rooms.set(id.toString(), room);
+                }
+                return {fetch: (req: Request) => room!.fetch(req)};
+            },
+        },
+    };
+
+    // 2. CORS preflight + GET / and GET /demo
+    const optRes = await worker.fetch(new Request("https://edge.example/v1/rooms/demo-ai/ask-ai", {method: "OPTIONS"}), env);
+    assert.equal(optRes.status, 204);
+    assert.equal(optRes.headers.get("access-control-allow-origin"), "*");
+
+    const rootRes = await worker.fetch(new Request("https://edge.example/"), env);
+    assert.equal(rootRes.status, 200);
+    assert.equal(rootRes.headers.get("content-type")?.includes("text/html"), true);
+    const rootHtml = await rootRes.text();
+    assert.equal(rootHtml.includes("/cdn/v1/doc-sync-widget.js"), true);
+    assert.equal(rootHtml.includes("doc-sync-editor"), true);
+    assert.equal(rootHtml.includes("doc-sync-canvas"), true);
+    assert.equal(rootHtml.includes("doc-sync-sheet"), true);
+
+    const demoRes = await worker.fetch(new Request("https://edge.example/demo"), env);
+    assert.equal(demoRes.status, 200);
+
+    // 3. Static CDN asset served via ASSETS binding
+    const cdnRes = await worker.fetch(new Request("https://edge.example/cdn/v1/doc-sync-widget.js"), env);
+    assert.equal(cdnRes.status, 200);
+    assert.equal(cdnRes.headers.get("access-control-allow-origin"), "*");
+    assert.equal(await cdnRes.text(), "/* mock-widget-bundle */");
+
+    // 4. Missing ASSETS returns clear 503 hint
+    const noAssetsRes = await worker.fetch(new Request("https://edge.example/cdn/v1/doc-sync-widget.js"), {
+        ...env,
+        ASSETS: undefined,
+    });
+    assert.equal(noAssetsRes.status, 503);
+
+    // 5. Open-sandbox POST /v1/rooms/:id/ask-ai creates Track-Changes proposal, tracks run, and releases lease
+    const askRes = await worker.fetch(
+        new Request("https://edge.example/v1/rooms/demo-ai/ask-ai", {
+            method: "POST",
+            headers: {"content-type": "application/json"},
+            body: JSON.stringify({
+                prompt: "Summarize this collaborative launch checklist.",
+                originalText: "Draft launch notes",
+                sectionId: "intro",
+            }),
+        }),
+        env,
+    );
+    assert.equal(askRes.status, 201);
+    assert.equal(askRes.headers.get("access-control-allow-origin"), "*");
+    const askBody = (await askRes.json()) as {
+        proposal: {id: string; status: string; proposedText: string};
+        run: {id: string; status: string};
+        provider: string;
+    };
+    assert.equal(askBody.proposal.status, "pending");
+    assert.ok(askBody.proposal.proposedText.length > 0);
+    assert.equal(askBody.run.status, "awaiting_review");
+    assert.equal(askBody.provider, "local");
+
+    // Lease was cleanly released after generation finished
+    const leasesRes = await worker.fetch(new Request("https://edge.example/v1/rooms/demo-ai/leases"), env);
+    assert.equal(leasesRes.status, 200);
+    const {leases} = (await leasesRes.json()) as {leases: unknown[]};
+    assert.equal(leases.length, 0);
 });

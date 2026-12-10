@@ -1,4 +1,5 @@
 import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
+import {BUILTIN_GRAPHIC_SCHEMA} from "../../../packages/doc-sync/src/graphic/schema.ts";
 import {
     DurableHubStore,
     GuardError,
@@ -15,6 +16,7 @@ import {
     WsRoomHandler,
     assertRole,
     createJwtAuthenticator,
+    createLlmProviderFromEnv,
     createStaticTokenAuthenticator,
     extractBearerToken,
     signRoomJwt,
@@ -27,6 +29,7 @@ import type {
     AnchorRange,
     Authenticator,
     DocumentRole,
+    LlmProvider,
     PlanQuota,
     PlanTier,
     ProposalOperation,
@@ -40,6 +43,7 @@ import type {
 import {CfWebSocketAdapter} from "./cf-socket.ts";
 import {DurableObjectStorageAdapter} from "./do-storage.ts";
 import type {CfDurableObjectState, CfWebSocket, CfWorkerEnv} from "./cf-types.ts";
+import {renderEdgeSandboxHtml} from "./sandbox.ts";
 
 export const DEFAULT_WORKER_SCHEMA: Schema = {
     root: "document",
@@ -49,6 +53,34 @@ export const DEFAULT_WORKER_SCHEMA: Schema = {
         paragraph: {shape: "text"},
     },
 };
+
+export const DEFAULT_SHEET_SCHEMA: Schema = {
+    root: "sheet",
+    marks: [],
+    nodes: {
+        sheet: {shape: "flow", children: ["note", "cell"], default: "note"},
+        note: {shape: "text"},
+        cell: {
+            shape: "atom",
+            attrs: {
+                row: {default: 0, min: 0, max: 1000},
+                col: {default: 0, min: 0, max: 100},
+                value: {default: ""},
+                formula: {default: ""},
+                fill: {default: ""},
+                bold: {default: false, values: [true, false]},
+            },
+        },
+    },
+};
+
+/** Resolve multi-modal CRDT schema per room prefix (`canvas-*`/`board-*` -> Graphic, `sheet-*`/`grid-*` -> Sheet). */
+export function resolveWorkerRoomSchema(docId: string, fallback: Schema = DEFAULT_WORKER_SCHEMA): Schema {
+    const logical = docId.includes(":") ? docId.slice(docId.lastIndexOf(":") + 1) : docId;
+    if (logical.startsWith("canvas-") || logical.startsWith("board-")) return BUILTIN_GRAPHIC_SCHEMA;
+    if (logical.startsWith("sheet-") || logical.startsWith("grid-")) return DEFAULT_SHEET_SCHEMA;
+    return fallback;
+}
 
 export interface EdgeTenantApiKey {
     key: string;
@@ -64,6 +96,33 @@ function jsonResponse(status: number, body: unknown): Response {
         status,
         headers: {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"},
     });
+}
+
+function isSandboxCorsEnabled(env: Partial<CfWorkerEnv>): boolean {
+    return env.DOC_SYNC_SANDBOX_MODE !== "false";
+}
+
+function withCorsHeaders(response: Response, env: Partial<CfWorkerEnv>): Response {
+    if (!isSandboxCorsEnabled(env) || response.status === 101) return response;
+    const headers = new Headers(response.headers);
+    headers.set("access-control-allow-origin", "*");
+    headers.set("access-control-allow-methods", "GET, POST, PATCH, DELETE, OPTIONS");
+    headers.set("access-control-allow-headers", "content-type, authorization");
+    return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+    });
+}
+
+function extractLlmEnv(env: Partial<CfWorkerEnv>): Record<string, string | undefined> {
+    return {
+        DOC_SYNC_LLM_MODEL: env.DOC_SYNC_LLM_MODEL,
+        GEMINI_API_KEY: env.GEMINI_API_KEY,
+        OPENAI_API_KEY: env.OPENAI_API_KEY,
+        OPENAI_BASE_URL: env.OPENAI_BASE_URL,
+        ANTHROPIC_API_KEY: env.ANTHROPIC_API_KEY,
+    };
 }
 
 function parseJson<T>(raw: string | undefined, label: string): T | undefined {
@@ -109,6 +168,7 @@ export class DocSyncRoomDurableObject {
     readonly agentRuns: AgentRunStore;
     readonly versions: VersionStore;
     readonly roomEvents: RoomEventBus;
+    readonly llmProvider: LlmProvider;
     readonly handler: WsRoomHandler;
     private readonly authenticator?: Authenticator;
 
@@ -124,6 +184,7 @@ export class DocSyncRoomDurableObject {
         this.agentRuns = new MemoryAgentRunStore();
         this.versions = new MemoryVersionStore();
         this.roomEvents = new RoomEventBus();
+        this.llmProvider = createLlmProviderFromEnv(extractLlmEnv(env));
 
         const plans = parseJson<Record<string, PlanTier | Partial<PlanQuota>>>(env.DOC_SYNC_PLANS, "DOC_SYNC_PLANS");
         this.quota = plans ? new QuotaEnforcer({plans, meter: this.meter}) : undefined;
@@ -143,7 +204,7 @@ export class DocSyncRoomDurableObject {
         this.handler = new WsRoomHandler({
             store: this.store,
             authenticator: this.authenticator,
-            hubOptions: () => ({schema}),
+            hubOptions: docId => ({schema: resolveWorkerRoomSchema(docId, schema)}),
             changeLimiter: new TokenBucketRateLimiter({capacity: 120, refillPerSec: 40}),
             presenceLimiter: new TokenBucketRateLimiter({capacity: 60, refillPerSec: 30}),
             meter: this.meter,
@@ -183,7 +244,7 @@ export class DocSyncRoomDurableObject {
             return this.handleEdgeMcpCall(request);
         }
 
-        if (/^\/v1\/rooms\/([^/]+)\/(?:proposals|leases|agent-runs|versions)(?:\/.*)?$/.test(url.pathname)) {
+        if (/^\/v1\/rooms\/([^/]+)\/(?:proposals|leases|agent-runs|versions|ask-ai)(?:\/.*)?$/.test(url.pathname)) {
             return this.handleAiRoomHttp(request, url);
         }
 
@@ -460,6 +521,92 @@ export class DocSyncRoomDurableObject {
                 return jsonResponse(200, {version, restoredText: version.text});
             }
 
+            // Ask AI: POST /v1/rooms/:id/ask-ai (acquires lease -> calls edge LLM/fallback -> creates Track-Changes proposal -> publishes SSE)
+            const askAiMatch = /^\/v1\/rooms\/[^/]+\/ask-ai$/.exec(url.pathname);
+            if (askAiMatch && request.method === "POST") {
+                if (this.quota) {
+                    const prior = await this.agentRuns.listRuns({tenantId});
+                    this.quota.assertAiBudgetAllowed(tenantId, summarizeAgentRuns(prior).totalCostUsd);
+                }
+                const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+                const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+                if (!prompt) {
+                    return jsonResponse(400, {error: "invalid_prompt", message: "prompt must be a non-empty string"});
+                }
+                const originalText = typeof body?.originalText === "string" ? body.originalText : "";
+                const documentText = typeof body?.documentText === "string" ? body.documentText : "";
+                const agentId = actor ?? (typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : "agent-copilot");
+                const sectionId = typeof body?.sectionId === "string" && body.sectionId.trim() ? body.sectionId.trim() : "ask-ai-selection";
+                if (agentPolicy?.allowedSections && !agentPolicy.allowedSections.includes(sectionId)) {
+                    return jsonResponse(403, {error: "section_not_allowed", message: `Section "${sectionId}" is not allowed by agentPolicy`});
+                }
+
+                const run = await this.agentRuns.startRun({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    agentId,
+                    model: this.llmProvider.model,
+                    task: prompt.slice(0, 160),
+                    status: "thinking",
+                });
+                this.roomEvents.publish(scopedRoomId, "agent.run.started", {run});
+
+                const lease = this.leases.acquire({
+                    roomId: scopedRoomId,
+                    tenantId,
+                    projectId,
+                    sectionId,
+                    holder: agentId,
+                    intent: `ask-ai: ${prompt.slice(0, 60)}`,
+                    ttlSec: 30,
+                });
+                this.roomEvents.publish(scopedRoomId, "lease.acquired", {lease});
+
+                try {
+                    const openThreads = await this.threads.listThreads(scopedRoomId, {status: "open"});
+                    const systemPrompt =
+                        "You are DocSync AI Copilot running on Cloudflare Durable Objects. " +
+                        "Return ONLY the concise replacement or inserted text without markdown fences or preamble.";
+                    const userPrompt = [
+                        `Instruction: ${prompt}`,
+                        originalText ? `Selected text to replace:\n${originalText}` : "",
+                        documentText ? `Document context:\n${documentText.slice(0, 2000)}` : "",
+                        openThreads.length ? `Open review threads: ${openThreads.length}` : "",
+                    ].filter(Boolean).join("\n\n");
+
+                    const generated = await this.llmProvider.generate({systemPrompt, userPrompt});
+                    const proposal = await this.proposals.createProposal({
+                        roomId: scopedRoomId,
+                        tenantId,
+                        projectId,
+                        agentId,
+                        model: generated.model,
+                        runId: run.id,
+                        operation: originalText ? "replace" : "insert",
+                        anchor: (body?.anchor as AnchorRange | null | undefined) ?? null,
+                        originalText,
+                        proposedText: generated.text,
+                        rationale: `Ask AI (${generated.provider}/${generated.model}): ${prompt.slice(0, 120)}`,
+                        confidence: 0.92,
+                    });
+                    this.roomEvents.publish(scopedRoomId, "proposal.created", {proposal});
+
+                    const finishedRun = await this.agentRuns.updateRun(scopedRoomId, run.id, {
+                        status: "awaiting_review",
+                        promptTokens: generated.promptTokens,
+                        completionTokens: generated.completionTokens,
+                        costUsd: generated.costUsd,
+                    });
+                    this.roomEvents.publish(scopedRoomId, "agent.run.updated", {run: finishedRun});
+                    return jsonResponse(201, {proposal, run: finishedRun, provider: generated.provider});
+                } finally {
+                    if (this.leases.release(scopedRoomId, lease.id, agentId)) {
+                        this.roomEvents.publish(scopedRoomId, "lease.released", {leaseId: lease.id, sectionId});
+                    }
+                }
+            }
+
             return jsonResponse(405, {error: "method_not_allowed"});
         } catch (error) {
             if (error instanceof LeaseConflictError) {
@@ -602,133 +749,188 @@ export class DocSyncRoomDurableObject {
     }
 }
 
-/** Extract room ID from `/ws?room=<id>`, `/rooms/<id>/ws`, `/rooms/<id>/healthz`, or `/v1/rooms/<id>/(threads|proposals|leases|agent-runs|versions|events)*`. */
+/** Extract room ID from `/ws?room=<id>`, `/rooms/<id>/ws`, `/rooms/<id>/healthz`, or `/v1/rooms/<id>/(threads|proposals|leases|agent-runs|versions|events|ask-ai)*`. */
 export function resolveRoomIdFromUrl(url: URL): string | null {
     const queryRoom = url.searchParams.get("room")?.trim();
     if (queryRoom) return queryRoom;
     const roomMatch = /^\/rooms\/([^/]+)\/(?:ws|healthz)$/.exec(url.pathname);
     if (roomMatch) return decodeURIComponent(roomMatch[1]);
-    const apiMatch = /^\/v1\/rooms\/([^/]+)\/(?:threads|proposals|leases|agent-runs|versions|events)(?:\/.*)?$/.exec(url.pathname);
+    const apiMatch = /^\/v1\/rooms\/([^/]+)\/(?:threads|proposals|leases|agent-runs|versions|events|ask-ai)(?:\/.*)?$/.exec(url.pathname);
     return apiMatch ? decodeURIComponent(apiMatch[1]) : null;
+}
+
+async function handleWorkerFetch(request: Request, env: CfWorkerEnv): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === "OPTIONS" && isSandboxCorsEnabled(env)) {
+        return new Response(null, {status: 204});
+    }
+
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/demo")) {
+        const authMode = env.DOC_SYNC_JWT_SECRET
+            ? "jwt"
+            : env.DOC_SYNC_TOKENS
+                ? "static-tokens"
+                : "open-sandbox";
+        const provider = createLlmProviderFromEnv(extractLlmEnv(env));
+        return new Response(
+            renderEdgeSandboxHtml({
+                authMode,
+                llmProvider: `${provider.provider}/${provider.model}`,
+                assetsBound: Boolean(env.ASSETS),
+            }),
+            {
+                status: 200,
+                headers: {
+                    "content-type": "text/html; charset=utf-8",
+                    "cache-control": "no-store",
+                },
+            },
+        );
+    }
+
+    if (request.method === "GET" && url.pathname.startsWith("/cdn/")) {
+        if (!env.ASSETS) {
+            return jsonResponse(503, {
+                error: "assets_not_configured",
+                message: "Static ASSETS binding is not configured. Run `node scripts/prepare-edge-sandbox.mjs` and deploy with `[assets]` in wrangler.toml.",
+            });
+        }
+        const assetRes = await env.ASSETS.fetch(request);
+        if (assetRes.status === 200) {
+            const headers = new Headers(assetRes.headers);
+            if (!headers.has("cache-control")) {
+                headers.set("cache-control", "public, max-age=300");
+            }
+            return new Response(assetRes.body, {status: assetRes.status, statusText: assetRes.statusText, headers});
+        }
+        return assetRes;
+    }
+
+    if (request.method === "GET" && url.pathname === "/healthz") {
+        return jsonResponse(200, {
+            status: "ok",
+            runtime: "cloudflare-workers",
+            sandbox: isSandboxCorsEnabled(env),
+            assets: Boolean(env.ASSETS),
+        });
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/mcp") {
+        const apiKeys = parseJson<EdgeTenantApiKey[]>(env.DOC_SYNC_API_KEYS, "DOC_SYNC_API_KEYS") ?? [];
+        const apiKey = apiKeys.length > 0 ? matchApiKey(request.headers.get("authorization"), apiKeys) : null;
+        if (apiKeys.length > 0 && !apiKey) {
+            return jsonResponse(401, {error: "unauthorized", message: "Valid tenant API key required for /v1/mcp"});
+        }
+        const rawBody = await request.text();
+        const rpc = parseJson<{id?: string | number | null; method?: string; params?: {name?: string; arguments?: Record<string, unknown>}}>(rawBody, "MCP body");
+        const id = rpc?.id ?? null;
+        if (rpc?.method === "initialize") {
+            return jsonResponse(200, {
+                jsonrpc: "2.0",
+                id,
+                result: {protocolVersion: "2024-11-05", serverInfo: {name: "doc-sync-edge-mcp", version: "0.1.0"}, capabilities: {tools: {}}},
+            });
+        }
+        if (rpc?.method === "tools/list") {
+            return jsonResponse(200, {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                    tools: [
+                        {name: "docsync_read_context", description: "Read room threads, proposals, leases, and runs."},
+                        {name: "docsync_propose_edit", description: "Submit an AI Track-Changes proposal."},
+                        {name: "docsync_acquire_lease", description: "Acquire a cooperative section lease."},
+                        {name: "docsync_release_lease", description: "Release a cooperative section lease."},
+                        {name: "docsync_create_thread", description: "Create an anchor-bound review thread."},
+                        {name: "docsync_list_runs", description: "List AI agent runs and cost summary."},
+                    ],
+                },
+            });
+        }
+        if (rpc?.method === "tools/call") {
+            const roomId = typeof rpc.params?.arguments?.roomId === "string" ? rpc.params.arguments.roomId.trim() : "";
+            if (!roomId) {
+                return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32602, message: "roomId is required"}});
+            }
+            const doId = env.DOC_SYNC_ROOMS.idFromName(roomId);
+            const stub = env.DOC_SYNC_ROOMS.get(doId);
+            return stub.fetch(new Request(request.url, {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    "x-docsync-tenant-id": apiKey?.tenantId ?? "default",
+                    "x-docsync-project-id": apiKey?.projectId ?? "default",
+                },
+                body: rawBody,
+            }));
+        }
+        return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32601, message: `Unsupported MCP method "${String(rpc?.method)}"`}});
+    }
+
+    const authMatch = /^\/v1\/rooms\/([^/]+)\/authorize$/.exec(url.pathname);
+    if (request.method === "POST" && authMatch) {
+        if (!env.DOC_SYNC_JWT_SECRET) {
+            return jsonResponse(503, {error: "jwt_not_configured", message: "DOC_SYNC_JWT_SECRET is not configured"});
+        }
+        const apiKeys = parseJson<EdgeTenantApiKey[]>(env.DOC_SYNC_API_KEYS, "DOC_SYNC_API_KEYS") ?? [];
+        const apiKey = matchApiKey(request.headers.get("authorization"), apiKeys);
+        if (!apiKey) {
+            return jsonResponse(401, {error: "unauthorized", message: "Valid tenant API key required"});
+        }
+        const roomId = decodeURIComponent(authMatch[1]);
+        const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body || typeof body.actor !== "string" || !body.actor.trim()) {
+            return jsonResponse(400, {error: "invalid_actor", message: "actor must be a non-empty string"});
+        }
+        const rawRoles = body.roles ?? ["read", "write"];
+        if (!Array.isArray(rawRoles) || rawRoles.length === 0 || rawRoles.some(r => typeof r !== "string" || !VALID_ROLES.has(r as DocumentRole))) {
+            return jsonResponse(400, {error: "invalid_roles", message: "roles must be a non-empty array of read|write|admin"});
+        }
+        const ttlSec = body.ttlSec === undefined ? 900 : Number(body.ttlSec);
+        if (!Number.isSafeInteger(ttlSec) || ttlSec < 60 || ttlSec > 3600) {
+            return jsonResponse(400, {error: "invalid_ttl", message: "ttlSec must be an integer between 60 and 3600"});
+        }
+
+        const agentPolicy = body.agentPolicy && typeof body.agentPolicy === "object" && !Array.isArray(body.agentPolicy)
+            ? (body.agentPolicy as AgentPolicy)
+            : undefined;
+        const signed = await signRoomJwt({
+            secret: env.DOC_SYNC_JWT_SECRET,
+            issuer: env.DOC_SYNC_JWT_ISSUER ?? "doc-sync-cloud",
+            actor: body.actor.trim(),
+            tenantId: apiKey.tenantId,
+            projectId: apiKey.projectId,
+            roomId,
+            roles: rawRoles as DocumentRole[],
+            ttlSec,
+            agentPolicy,
+        });
+        return jsonResponse(200, {
+            token: signed.token,
+            expiresAt: signed.claims.exp,
+            scopedRoomId: signed.scopedDocId,
+            tenantId: apiKey.tenantId,
+            projectId: apiKey.projectId,
+            roomId,
+            actor: signed.claims.sub,
+            roles: signed.claims.roles,
+        });
+    }
+
+    const roomId = resolveRoomIdFromUrl(url);
+    if (!roomId) {
+        return jsonResponse(400, {error: "missing_room", hint: "Connect to /ws?room=<roomId>, /rooms/<roomId>/ws, or open /demo"});
+    }
+
+    const id = env.DOC_SYNC_ROOMS.idFromName(roomId);
+    const stub = env.DOC_SYNC_ROOMS.get(id);
+    return stub.fetch(request);
 }
 
 export default {
     async fetch(request: Request, env: CfWorkerEnv): Promise<Response> {
-        const url = new URL(request.url);
-
-        if (request.method === "GET" && url.pathname === "/healthz") {
-            return jsonResponse(200, {status: "ok", runtime: "cloudflare-workers"});
-        }
-
-        if (request.method === "POST" && url.pathname === "/v1/mcp") {
-            const apiKeys = parseJson<EdgeTenantApiKey[]>(env.DOC_SYNC_API_KEYS, "DOC_SYNC_API_KEYS") ?? [];
-            const apiKey = apiKeys.length > 0 ? matchApiKey(request.headers.get("authorization"), apiKeys) : null;
-            if (apiKeys.length > 0 && !apiKey) {
-                return jsonResponse(401, {error: "unauthorized", message: "Valid tenant API key required for /v1/mcp"});
-            }
-            const rawBody = await request.text();
-            const rpc = parseJson<{id?: string | number | null; method?: string; params?: {name?: string; arguments?: Record<string, unknown>}}>(rawBody, "MCP body");
-            const id = rpc?.id ?? null;
-            if (rpc?.method === "initialize") {
-                return jsonResponse(200, {
-                    jsonrpc: "2.0",
-                    id,
-                    result: {protocolVersion: "2024-11-05", serverInfo: {name: "doc-sync-edge-mcp", version: "0.1.0"}, capabilities: {tools: {}}},
-                });
-            }
-            if (rpc?.method === "tools/list") {
-                return jsonResponse(200, {
-                    jsonrpc: "2.0",
-                    id,
-                    result: {
-                        tools: [
-                            {name: "docsync_read_context", description: "Read room threads, proposals, leases, and runs."},
-                            {name: "docsync_propose_edit", description: "Submit an AI Track-Changes proposal."},
-                            {name: "docsync_acquire_lease", description: "Acquire a cooperative section lease."},
-                            {name: "docsync_release_lease", description: "Release a cooperative section lease."},
-                            {name: "docsync_create_thread", description: "Create an anchor-bound review thread."},
-                            {name: "docsync_list_runs", description: "List AI agent runs and cost summary."},
-                        ],
-                    },
-                });
-            }
-            if (rpc?.method === "tools/call") {
-                const roomId = typeof rpc.params?.arguments?.roomId === "string" ? rpc.params.arguments.roomId.trim() : "";
-                if (!roomId) {
-                    return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32602, message: "roomId is required"}});
-                }
-                const doId = env.DOC_SYNC_ROOMS.idFromName(roomId);
-                const stub = env.DOC_SYNC_ROOMS.get(doId);
-                return stub.fetch(new Request(request.url, {
-                    method: "POST",
-                    headers: {
-                        "content-type": "application/json",
-                        "x-docsync-tenant-id": apiKey?.tenantId ?? "default",
-                        "x-docsync-project-id": apiKey?.projectId ?? "default",
-                    },
-                    body: rawBody,
-                }));
-            }
-            return jsonResponse(200, {jsonrpc: "2.0", id, error: {code: -32601, message: `Unsupported MCP method "${String(rpc?.method)}"`}});
-        }
-
-        const authMatch = /^\/v1\/rooms\/([^/]+)\/authorize$/.exec(url.pathname);
-        if (request.method === "POST" && authMatch) {
-            if (!env.DOC_SYNC_JWT_SECRET) {
-                return jsonResponse(503, {error: "jwt_not_configured", message: "DOC_SYNC_JWT_SECRET is not configured"});
-            }
-            const apiKeys = parseJson<EdgeTenantApiKey[]>(env.DOC_SYNC_API_KEYS, "DOC_SYNC_API_KEYS") ?? [];
-            const apiKey = matchApiKey(request.headers.get("authorization"), apiKeys);
-            if (!apiKey) {
-                return jsonResponse(401, {error: "unauthorized", message: "Valid tenant API key required"});
-            }
-            const roomId = decodeURIComponent(authMatch[1]);
-            const body = (await request.json().catch(() => null)) as Record<string, unknown> | null;
-            if (!body || typeof body.actor !== "string" || !body.actor.trim()) {
-                return jsonResponse(400, {error: "invalid_actor", message: "actor must be a non-empty string"});
-            }
-            const rawRoles = body.roles ?? ["read", "write"];
-            if (!Array.isArray(rawRoles) || rawRoles.length === 0 || rawRoles.some(r => typeof r !== "string" || !VALID_ROLES.has(r as DocumentRole))) {
-                return jsonResponse(400, {error: "invalid_roles", message: "roles must be a non-empty array of read|write|admin"});
-            }
-            const ttlSec = body.ttlSec === undefined ? 900 : Number(body.ttlSec);
-            if (!Number.isSafeInteger(ttlSec) || ttlSec < 60 || ttlSec > 3600) {
-                return jsonResponse(400, {error: "invalid_ttl", message: "ttlSec must be an integer between 60 and 3600"});
-            }
-
-            const agentPolicy = body.agentPolicy && typeof body.agentPolicy === "object" && !Array.isArray(body.agentPolicy)
-                ? (body.agentPolicy as AgentPolicy)
-                : undefined;
-            const signed = await signRoomJwt({
-                secret: env.DOC_SYNC_JWT_SECRET,
-                issuer: env.DOC_SYNC_JWT_ISSUER ?? "doc-sync-cloud",
-                actor: body.actor.trim(),
-                tenantId: apiKey.tenantId,
-                projectId: apiKey.projectId,
-                roomId,
-                roles: rawRoles as DocumentRole[],
-                ttlSec,
-                agentPolicy,
-            });
-            return jsonResponse(200, {
-                token: signed.token,
-                expiresAt: signed.claims.exp,
-                scopedRoomId: signed.scopedDocId,
-                tenantId: apiKey.tenantId,
-                projectId: apiKey.projectId,
-                roomId,
-                actor: signed.claims.sub,
-                roles: signed.claims.roles,
-            });
-        }
-
-        const roomId = resolveRoomIdFromUrl(url);
-        if (!roomId) {
-            return jsonResponse(400, {error: "missing_room", hint: "Connect to /ws?room=<roomId> or /rooms/<roomId>/ws"});
-        }
-
-        const id = env.DOC_SYNC_ROOMS.idFromName(roomId);
-        const stub = env.DOC_SYNC_ROOMS.get(id);
-        return stub.fetch(request);
+        const response = await handleWorkerFetch(request, env);
+        return withCorsHeaders(response, env);
     },
 };

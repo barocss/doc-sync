@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "prepare:edge": "node ../../scripts/prepare-edge-sandbox.mjs",
+    "dev": "npm run prepare:edge && npx wrangler dev",
+    "deploy": "npm run prepare:edge && npx wrangler deploy",
     "test": "node --test test/*.test.ts"
   }
 }

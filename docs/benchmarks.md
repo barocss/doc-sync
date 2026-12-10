@@ -11,12 +11,52 @@ measurements are historical baselines, not guarantees on other workloads.
 - **What is measured**: Internal TypeScript CRDT receive/materialization
   latency and heap usage, scoped text receive, structural event verification,
   four editor bindings (ProseMirror, Tiptap, Slate, Lexical), sparse spreadsheet
-  convergence, `Client.data` collection caches, and isolated Native Rust / WASM
-  vs Node.js gap-buffer storage.
-- **Third-party CRDT comparisons**: No head-to-head benchmark against external
-  CRDT libraries (such as Yjs or Automerge) is currently recorded in
-  `benchmarks/results`. Any future cross-library comparison should be added as a
-  reproducible script with matched schema and editing semantics.
+  convergence, `Client.data` collection caches, isolated Native Rust / WASM vs
+  Node.js gap-buffer storage, and a reproducible head-to-head benchmark against
+  **Yjs** and **Automerge**.
+- **Cross-library comparison caveats**: DocSync enforces a schema-validated
+  block/run document tree with JSON wire ops (`0` external runtime dependencies),
+  whereas Yjs optimizes raw unstructured text runs with lib0 binary framing and
+  Automerge compiles a Rust columnar CRDT to WASM. Numbers below measure matched
+  single-paragraph plain-text editing workloads; see the capability matrix for
+  architectural trade-offs.
+
+## Head-to-head CRDT comparison (DocSync vs Yjs vs Automerge)
+
+Recorded on **Node.js 22.19.0 / Apple M3 Max (darwin arm64)** using
+[`benchmarks/compare-crdt.mjs`](../benchmarks/compare-crdt.mjs)
+(receipt: [`benchmarks/results/crdt-comparison-2026-12-10.json`](../benchmarks/results/crdt-comparison-2026-12-10.json)):
+
+- `@barocss/doc-sync` `0.1.1` (TypeScript, 0 runtime deps, JSON wire format)
+- `yjs` `13.6.33` (JavaScript, `lib0` binary framing)
+- `@automerge/automerge` `3.5.0` (Rust WASM binary, columnar wire format)
+
+| Workload | `@barocss/doc-sync` `0.1.1` | `yjs` `13.6.33` | `@automerge/automerge` `3.5.0` |
+| --- | --- | --- | --- |
+| Sequential 5,000 single-char inserts (p50 / p95) | `43.72 ms` / `57.89 ms` (**2.8x faster than Automerge**) | `7.25 ms` / `12.08 ms` | `121.67 ms` / `124.75 ms` |
+| 100k-char remote 1-char convergence, incremental apply (p50 / p95) | `0.95 ms` / `1.91 ms` (`Doc.apply` wire decode + merge) | `0.031 ms` / `0.51 ms` | `21.60 ms` / `22.25 ms` |
+| 100k-char remote 1-char + full tree read (`toJSON`) (p50 / p95) | `25.12 ms` / `27.01 ms` (full schema AST rebuild) | `0.031 ms` / `0.51 ms` | `21.60 ms` / `22.25 ms` |
+| Concurrent 2-actor interleaved edits (200 rounds / 400 ops, p50 / p95) | `17.73 ms` / `20.18 ms` (**2.5x faster than Automerge**) | `3.60 ms` / `5.29 ms` | `45.03 ms` / `45.55 ms` |
+| 10k-char snapshot (raw / gzip) | `100.2 KB` / `663 B` (JSON) | `10.0 KB` / `142 B` (lib0 binary) | `319 B` / `310 B` (columnar RLE) |
+| 1-char delta wire size | `106 B` (JSON) | `27 B` (lib0 binary) | `107 B` (binary change) |
+| 50k-char steady-state JS heap (avg per doc) | `16.86 MB` (token-level tree) | `4.1 KB` (coalesced `Y.Text` run) | `101.4 KB` JS heap (+ WASM linear memory) |
+| Browser bundle size (minified / gzip) | `226.7 KB` / **`68.1 KB`** core (`308.9 KB` / **`90.4 KB`** all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` (CRDT primitive only) | `3,644 KB` / **`1,147 KB`** WASM binary alone |
+
+### Architectural & capability comparison
+
+| Capability | `@barocss/doc-sync` | `yjs` | `@automerge/automerge` |
+| --- | --- | --- | --- |
+| Raw unstructured text CRDT speed & wire compactness | Good (`0.95 ms` scoped 100k apply; JSON ops) | **Best** (coalesced runs, lib0 binary) | Columnar snapshots; higher per-change WASM overhead |
+| Browser cold-load footprint | **Tiny** (`68 KB` gzip core, `90 KB` gzip full UI widget, 0 WASM) | **Smallest** (`29 KB` gzip core, bring your own server/UI) | Heavy (`1.15 MB` gzip WASM binary) |
+| Schema-validated AST invariants & non-additive migration planner | **Built-in** | External / editor-side | External |
+| Drop-in Shadow DOM widgets (`<doc-sync-editor\|canvas\|sheet>`) | **Built-in** (`@barocss/doc-sync-widget`) | Separate ecosystem | Separate ecosystem |
+| AI-native collaboration (Track-Changes Proposals, 409 Section Leases, Kill-Switch, Hosted MCP) | **Built-in** (Node + Postgres + Cloudflare Durable Objects) | Not built-in | Not built-in |
+
+Reproduce locally (runs DocSync vs Yjs out of the box; pass `AUTOMERGE_PATH` to include Automerge without adding its 47 MB package to the workspace lockfile):
+
+```sh
+npm run bench:compare
+```
 
 ## Core receive materialization (`Doc.apply + Doc.toJSON`)
 

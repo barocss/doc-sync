@@ -51,12 +51,23 @@ export interface CfWebSocket {
     addEventListener(type: "error", listener: (event: unknown) => void): void;
 }
 
+export interface CfAssetFetcher {
+    fetch(request: Request): Promise<Response>;
+}
+
 export interface CfWorkerEnv {
     DOC_SYNC_ROOMS: CfDurableObjectNamespace;
+    ASSETS?: CfAssetFetcher;
+    DOC_SYNC_SANDBOX_MODE?: string;
     DOC_SYNC_TOKENS?: string;
     DOC_SYNC_JWT_SECRET?: string;
     DOC_SYNC_JWT_ISSUER?: string;
     DOC_SYNC_API_KEYS?: string;
     DOC_SYNC_PLANS?: string;
     COMPACT_EVERY?: string;
+    DOC_SYNC_LLM_MODEL?: string;
+    GEMINI_API_KEY?: string;
+    OPENAI_API_KEY?: string;
+    OPENAI_BASE_URL?: string;
+    ANTHROPIC_API_KEY?: string;
 }

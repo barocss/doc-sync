@@ -1,0 +1,134 @@
+{
+  "recorded_at": "2026-12-10T09:36:36.199Z",
+  "environment": {
+    "node": "v22.19.0",
+    "platform": "darwin arm64",
+    "cpu": "Apple M3 Max"
+  },
+  "versions": {
+    "@barocss/doc-sync": "0.1.1",
+    "yjs": "13.6.33",
+    "@automerge/automerge": "3.5.0"
+  },
+  "workloads": {
+    "sequential_5k_inserts": {
+      "chars": 5000,
+      "docSync": {
+        "samples": 7,
+        "p50_ms": 43.721,
+        "p95_ms": 57.893,
+        "min_ms": 41.546
+      },
+      "yjs": {
+        "samples": 7,
+        "p50_ms": 7.245,
+        "p95_ms": 12.079,
+        "min_ms": 6.553
+      },
+      "automerge": {
+        "samples": 5,
+        "p50_ms": 121.674,
+        "p95_ms": 124.745,
+        "min_ms": 118.504
+      }
+    },
+    "remote_100k_single_char_convergence": {
+      "initial_chars": 100000,
+      "docSync_apply_only": {
+        "samples": 15,
+        "p50_ms": 0.953,
+        "p95_ms": 1.908,
+        "min_ms": 0.776
+      },
+      "docSync_apply_and_toJSON": {
+        "samples": 15,
+        "p50_ms": 25.121,
+        "p95_ms": 27.007,
+        "min_ms": 22.942
+      },
+      "yjs": {
+        "samples": 15,
+        "p50_ms": 0.031,
+        "p95_ms": 0.512,
+        "min_ms": 0.018
+      },
+      "automerge": {
+        "samples": 15,
+        "p50_ms": 21.602,
+        "p95_ms": 22.245,
+        "min_ms": 21.214
+      }
+    },
+    "concurrent_2actors_200_rounds": {
+      "rounds": 200,
+      "total_ops": 400,
+      "docSync": {
+        "samples": 9,
+        "p50_ms": 17.731,
+        "p95_ms": 20.177,
+        "min_ms": 16.378
+      },
+      "yjs": {
+        "samples": 9,
+        "p50_ms": 3.604,
+        "p95_ms": 5.294,
+        "min_ms": 3.152
+      },
+      "automerge": {
+        "samples": 5,
+        "p50_ms": 45.03,
+        "p95_ms": 45.551,
+        "min_ms": 43.035
+      }
+    },
+    "wire_and_snapshot_10k": {
+      "chars": 10000,
+      "docSync": {
+        "snapshot_bytes": 100212,
+        "snapshot_gzip_bytes": 663,
+        "single_char_delta_bytes": 106,
+        "wire_format": "JSON"
+      },
+      "yjs": {
+        "snapshot_bytes": 10048,
+        "snapshot_gzip_bytes": 142,
+        "single_char_delta_bytes": 27,
+        "wire_format": "Binary (lib0)"
+      },
+      "automerge": {
+        "snapshot_bytes": 319,
+        "snapshot_gzip_bytes": 310,
+        "single_char_delta_bytes": 107,
+        "wire_format": "Binary (columnar)"
+      }
+    },
+    "heap_50k_doc": {
+      "chars": 50000,
+      "gc_exposed": true,
+      "docSync_bytes": 16861664,
+      "yjs_bytes": 4118,
+      "automerge_js_heap_bytes": 101443
+    },
+    "bundles": {
+      "docSync_core_client": {
+        "raw_bytes": 226702,
+        "gzip_bytes": 68094,
+        "runtime_deps": 0
+      },
+      "docSync_widget_all_in_one_cdn": {
+        "raw_bytes": 308904,
+        "gzip_bytes": 90422,
+        "includes": "CRDT + WS/P2P + Editor/Canvas/Sheet Shadow DOM widgets + AI Client"
+      },
+      "yjs": {
+        "raw_bytes": 93279,
+        "gzip_bytes": 28845,
+        "runtime_deps": 1
+      },
+      "automerge_wasm_binary": {
+        "raw_bytes": 3644225,
+        "gzip_bytes": 1147333
+      }
+    }
+  }
+}

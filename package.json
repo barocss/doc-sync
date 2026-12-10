@@ -28,6 +28,8 @@
     "dev:client": "node apps/demo/client/start.mjs",
     "check:client": "node apps/demo/client/check-browser.mjs",
     "bench:client-api": "node benchmarks/client-api.mjs",
+    "bench:compare": "npm run build && node --expose-gc benchmarks/compare-crdt.mjs",
+    "prepare:edge": "npm run build && node scripts/prepare-edge-sandbox.mjs",
     "build": "node scripts/build-packages.mjs",
     "pretest": "npm run build",
     "pretypecheck": "npm run build",

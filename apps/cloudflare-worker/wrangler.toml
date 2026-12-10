@@ -3,13 +3,23 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Configure edge secrets via:
+# Stage the widget CDN bundle before dev/deploy:
+#   npm run build && node scripts/prepare-edge-sandbox.mjs
+#
+# Optional production secrets (leave unset for open public Edge Sandbox mode):
 #   wrangler secret put DOC_SYNC_JWT_SECRET
 #   wrangler secret put DOC_SYNC_API_KEYS
+#   wrangler secret put GEMINI_API_KEY   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
 
 [vars]
 COMPACT_EVERY = "64"
 DOC_SYNC_DEFAULT_PLAN = "free"
+DOC_SYNC_SANDBOX_MODE = "true"
 
 [[durable_objects.bindings]]
 name = "DOC_SYNC_ROOMS"
