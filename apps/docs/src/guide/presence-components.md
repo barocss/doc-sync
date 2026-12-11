@@ -17,13 +17,10 @@ No component edits a document or creates an undo item.
 | `@barocss/doc-sync-presence-svelte` | Real Svelte component and readable store |
 | `@barocss/doc-sync-presence-solid` | SolidJS components and owner-scoped snapshot accessors |
 
-Install only your chosen UI adapter and its peers. All packages remain private
-at `0.0.0` in this checkout; the commands below describe package composition,
-not availability on the npm registry. Build local workspace packages first or
-install the locally packed tarballs. See [Packages and engines](./packages).
+Install only your chosen UI adapter and its peers from npm (`0.2.0`). See
+[Packages and engines](./packages) for peer ranges and local tarball verification.
 
 ```sh
-# Package composition after a registry release, or use corresponding local tarballs:
 npm install @barocss/doc-sync @barocss/doc-sync-presence-ui
 # React: add @barocss/doc-sync-presence-react react react-dom
 # Vue: add @barocss/doc-sync-presence-vue vue

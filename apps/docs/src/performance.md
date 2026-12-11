@@ -2,6 +2,39 @@
 
 Measure the layer you need. Core application time, client notification time, and visible editor latency cover different work.
 
+## Head-to-head CRDT comparison (`v0.2.0` vs Yjs & Automerge)
+
+Recorded on **Node.js 22.19.0 / Apple M3 Max (`darwin arm64`)** using
+[`benchmarks/compare-crdt.mjs`](https://github.com/barocss/doc-sync/blob/main/benchmarks/compare-crdt.mjs)
+(receipt: [`benchmarks/results/crdt-comparison-2026-12-10.json`](https://github.com/barocss/doc-sync/blob/main/benchmarks/results/crdt-comparison-2026-12-10.json)):
+
+- `@barocss/doc-sync` `v0.2.0` (TypeScript, 0 runtime dependencies, schema-validated AST, JSON wire format)
+- `yjs` `13.6.33` (JavaScript, `lib0` binary framing)
+- `@automerge/automerge` `3.5.0` (Rust WASM binary, columnar wire format)
+
+| Workload | `@barocss/doc-sync` (`v0.2.0`) | `yjs` `13.6.33` | `@automerge/automerge` `3.5.0` |
+| --- | --- | --- | --- |
+| Sequential 5,000 single-char inserts (p50 / p95) | **`4.88 ms` / `6.69 ms`** (**1.38x faster than Yjs**, **22.7x faster than Automerge**) | `6.72 ms` / `11.71 ms` | `110.55 ms` / `116.56 ms` |
+| 100k-char remote 1-char convergence, incremental apply (p50 / p95) | `0.264 ms` / `2.45 ms` (min `0.180 ms`, wire decode + merge) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
+| 100k-char remote 1-char + full tree read (`toJSON`) (p50 / p95) | **`0.175 ms` / `0.317 ms`** (**121x faster than Automerge**, schema-validated AST) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
+| Concurrent 2-actor interleaved edits (200 rounds / 400 ops, p50 / p95) | **`2.51 ms` / `3.19 ms`** (**1.47x faster than Yjs**, **16.8x faster than Automerge**) | `3.68 ms` / `5.14 ms` | `42.10 ms` / `42.98 ms` |
+| 10k-char snapshot (raw / gzip) | `100.2 KB` / `663 B` (JSON) | `10.0 KB` / `142 B` (lib0 binary) | `319 B` / `310 B` (columnar RLE) |
+| 1-char delta wire size | `106 B` (JSON) | `27 B` (lib0 binary) | `107 B` (binary change) |
+| 50k-char steady-state JS heap (avg per doc) | `15.64 MB` (per-char token tree) | `4.1 KB` (coalesced `Y.Text` run) | `101.4 KB` JS heap (+ WASM linear memory) |
+| Browser bundle size (minified / gzip) | `233.3 KB` / **`70.1 KB`** core (`308.9 KB` / **`90.7 KB`** all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` (CRDT primitive only) | `3,644 KB` / **`1,147 KB`** WASM binary alone |
+
+Reproduce locally with `npm run bench:compare`. DocSync optimizes schema-validated AST editing throughput and zero-WASM cold-load footprint, while Yjs retains the lead on 100k mid-paragraph splice latency (`0.031 ms`), per-document heap, and binary wire compactness.
+
+## SaaS cloud and multi-agent concurrency load
+
+Measured with `node scripts/bench-saas-load.mjs` against `apps/cloud-server`:
+
+| Workload | Scale | Measured Result | Integrity Check |
+| --- | --- | --- | --- |
+| Human + AI Concurrent CRDT Sync | 50 WS humans + 5 streaming AI agents (55 peers) | Ramp `97.45 ms` · Sync `88.6 ms` · `p50 64.55 ms` / `p95 80.89 ms` / `p99 81.02 ms` | 100% byte-for-byte convergence across all 55 peers |
+| Multi-Agent Section Lease Contention | 10 rounds × 10 concurrent agents (100 races) | `p95 5.18 ms/round` | 10/10 strict single-winner exclusivity, 90/90 `409 lease_conflict` |
+| AI Proposals + Live SSE Fan-Out | 100 rapid proposals with live SSE subscriber | `2,059 proposals/sec` (`48.56 ms`) · SSE `p50 0.40 ms` / `p95 0.73 ms` / `p99 1.56 ms` | 100/100 SSE frames delivered in order |
+
 ## Collection access and internal copies
 
 A structural refactor removes full result construction from cached Map/List

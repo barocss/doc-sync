@@ -63,8 +63,7 @@ persistence.
 
 ## Run the sparse API example
 
-Use Node.js 24 from the built repository root. The five npm packages remain
-private and unpublished. Run `npm ci && npm run build` first. Give each live actor a unique
+Use Node.js 22.18 or later with `@barocss/doc-sync` (`0.2.0`) installed from npm, or from the built repository root (`npm ci && npm run build`). Give each live actor a unique
 ID. Configure the same `sheetId` and extent manually on every replica; operations
 do not negotiate the extent.
 

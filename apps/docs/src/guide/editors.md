@@ -8,6 +8,7 @@ Choose a binding for an existing editor, or build a custom editor with Core. Use
 | Tiptap | `@barocss/doc-sync-tiptap`: `DocSync` extension and `createTiptapExtensions` | [Tiptap](./tiptap) |
 | Slate | `@barocss/doc-sync-slate`: `SlateBinding`, schema codec, selection helpers | [Slate](./slate) |
 | Lexical | `@barocss/doc-sync-lexical`: `LexicalBinding`, schema builder, codecs, selection helpers | [Lexical](./lexical) |
+| Drop-in widgets | `@barocss/doc-sync-widget`: `<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`, `DocSyncAiClient` | [Drop-in widgets](./widgets) |
 | Custom editor | `@barocss/doc-sync/client`: `Client`; Core `EditorHost` contract for structured bindings | [Custom editor](./custom-editor) |
 
 Define shared data rules first, then an editor-specific mapping. Run capability
@@ -15,7 +16,7 @@ checks before mounting a custom view. Read [Custom schemas and editor mappings](
 
 Choose an editor guide above for its setup and binding examples. For shared model operations, read the [Guide](./editing).
 
-Each binding is a separate npm package. Use built repository workspaces or local tarballs until registry release. Import bindings from their independent package names. See [Packages and engines](./packages) for the dependency graph and release workflow.
+Each binding and the widget package are separate public npm packages (`0.2.0`). Import each integration from its independent package name. See [Packages and engines](./packages) for the dependency graph and release workflow.
 
 Install each selected binding with its required editor peers. Core provides the shared CRDT, synchronization client, and server without native editor dependencies.
 

@@ -1,6 +1,6 @@
 # ProseMirror
 
-Use the built repository workspaces or local tarballs. These package names are not yet published on npm. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
+Install `@barocss/doc-sync` and `@barocss/doc-sync-prosemirror` (`0.2.0`) from npm with their required ProseMirror peers. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
 
 The optional binding builds a ProseMirror schema from the document schema and converts transactions to model operations. ProseMirror packages are peer dependencies of this entry point.
 

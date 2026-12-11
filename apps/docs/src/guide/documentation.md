@@ -25,8 +25,8 @@ outputs. New guide pages need a sidebar entry and descriptive cross-links.
 Every library package should state:
 
 1. Its exact name, purpose, required peers and supported runtime.
-2. Its actual availability. All ten packages currently remain private `0.0.0`
-   workspaces. Local tarball installation is not registry publication.
+2. Its actual availability. All eleven library packages are published on npm
+   (`0.2.0`), while apps, demos, benchmarks, and Rust experiments remain private workspaces.
 3. An example with imports, setup, schema/store requirements and cleanup. Mark
    dependent fragments as fragments; do not silently omit required host state.
 4. History/selection ownership, synchronization responsibilities, and whether it

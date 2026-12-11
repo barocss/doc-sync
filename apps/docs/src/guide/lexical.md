@@ -1,6 +1,6 @@
 # Lexical binding
 
-Use the built repository workspaces or local tarballs. These package names are not yet published on npm. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
+Install `@barocss/doc-sync` and `@barocss/doc-sync-lexical` (`0.2.0`) from npm with matching Lexical peers. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
 
 Use `LexicalBinding` from **`@barocss/doc-sync-lexical`**. It connects a Lexical editor to a [Client](./client). Omit the transport for local editing, or add an actor and transport for synchronization. Build the schema information first, register its node classes, and then construct the binding.
 

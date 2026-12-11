@@ -1,20 +1,25 @@
 # Public API
 
-Ten packages provide the dependency-free Core, four editor bindings and five
-optional Presence UI packages. All remain private before registry release. The demo, documentation, and benchmark workspaces are private. See [packages and engines](../guide/packages) for independent imports and peer dependencies.
+Eleven independently versioned `@barocss/*` packages are published on npm at `0.2.0`:
+the dependency-free Core, `@barocss/doc-sync-widget`, four editor bindings, and five
+optional Presence UI packages. The demo, cloud-server, documentation, and benchmark
+workspaces remain private. See [packages and engines](../guide/packages) for independent
+imports and peer dependencies.
 
 ## Entry points
 
 | Import | Main exports |
 |---|---|
-| `@barocss/doc-sync` | `Client`, `LocalClientState`, `Doc`, `History`, `commands`, model/schema/position helpers, `createGraphicHelpers`, `SpreadsheetSchema`, `SparseSheet`, `StructuralSheet`, and shared types. |
+| `@barocss/doc-sync` | `Client`, `LocalClientState`, `Doc`, `History` (v2 provenance), `commands`, model/schema/position helpers, non-additive schema migration planner, `createGraphicHelpers`, `SpreadsheetSchema`, `SparseSheet`, `StructuralSheet`, and shared types. |
 | `@barocss/doc-sync/client` | `Client`, `createEditorHost`, `BindingClient`, client options and types. |
-| `@barocss/doc-sync/sync` | `SyncClient`, `HttpTransport`, `typescriptClientEngineFactory`, `ClientEngineFactory`, `upgradeOpenEditorSchema`, `OpenEditorSchemaHost`, `ModelRange`, protocol constants and types. |
+| `@barocss/doc-sync/sync` | `SyncClient`, `HttpTransport`, WebSocket/WebRTC adapters, `typescriptClientEngineFactory`, `ClientEngineFactory`, `upgradeOpenEditorSchema`, `OpenEditorSchemaHost`, `ModelRange`, protocol constants and types. |
 | `@barocss/doc-sync/node` | `NodeHttpTransport`, `NodeHttpTransportOptions` for Node.js HTTP and SSE synchronization. |
 | `@barocss/doc-sync/editor` | Editor host contracts, `inspectEditorSchema`, `inspectSpreadsheetSchema` and capability declarations. |
-| `@barocss/doc-sync/server` | `DocHub`, `HubOptions`, `createDataHub`, `DataHubOptions`. |
+| `@barocss/doc-sync/server` | `DocHub`, `HubOptions`, `createDataHub`, `DataHubOptions`, `DurableHubStore`, `FileStorageAdapter`, `PostgresStorageAdapter`, `WsRoomHandler`, Room JWT auth, `UsageMeter`, `QuotaEnforcer`, `ThreadStore`, `WebhookDispatcher`, `VersionStore`, `AgentRunStore`, and AI proposal/lease guardrails. |
 | `@barocss/doc-sync/data` | `SharedMap`, `SharedList`, `createDataSchema`, `SharedData` and value/ID/local validator types; access through `Client.data`. |
 | `@barocss/doc-sync/presence` | `createPresenceStore`, `connectClientPresence`, validated state/target/draft types. |
+| `@barocss/doc-sync-widget` | `registerDocSyncWidget`, `DocSyncWidgetController`, `<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`, `renderEmbedSnippet`, and `createDocSyncAiClient`. |
+| `@barocss/doc-sync-widget/ai-client` | Zero-dependency headless `DocSyncAiClient` for room-scoped AI proposals, leases, and version snapshots. |
 | `@barocss/doc-sync-presence-ui` | `mountPresence`, `createPresenceProjector`, clipping and projection types. |
 | `@barocss/doc-sync-presence-react` | `PresenceProvider`, `PresenceOverlay`, primitive components, `usePresence`. |
 | `@barocss/doc-sync-presence-vue` | `PresenceProvider`, `PresenceOverlay`, primitive components, `usePresence`. |
@@ -25,20 +30,21 @@ optional Presence UI packages. All remain private before registry release. The d
 | `@barocss/doc-sync-slate` | `SlateBinding`, schema codecs and selection conversion. |
 | `@barocss/doc-sync-lexical` | `LexicalBinding`, `buildLexicalSchema`, schema nodes and selection conversion. |
 
-The core entry points and independent binding packages form the public API. Current package exports resolve compiled ESM JavaScript and declarations. Local tarball installation is verified; registry publication and release policy remain separate gates.
+The core entry points, widget package, Presence wrappers, and independent binding
+packages form the public API, distributed on npm as compiled ESM JavaScript and
+TypeScript declarations with OIDC provenance.
 
 ## Shared Map/List data
 
-Construct the existing Client with createDataSchema and access client.data.
+Construct the existing Client with `createDataSchema` and access `client.data`.
 Core `/data` supplies collection handles/types and a fixed internal encoding.
 There is no separate data Client, connection or History.
 Map keys merge independently; List entries retain opaque IDs through moves.
 Values are finite scalars or explicit same-client collection handles. Strings
 remain atomic. Business validation is optional and local. Authoritative
 application policy and complete schema-independent storage remain roadmap work.
-Use createDataHub for intrinsic pre-application data admission; plain DocHub
-remains generic. Guarded data GC is disabled until identity-aware compaction
-exists.
+Use `createDataHub` for intrinsic pre-application data admission and identity-aware
+`DataHub` GC compaction (shipped in `v0.2.0`); plain `DocHub` remains generic.
 See [Shared maps and lists](../guide/shared-data).
 
 ## Presence components

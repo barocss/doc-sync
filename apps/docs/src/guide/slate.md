@@ -1,6 +1,6 @@
 # Slate binding
 
-Use the built repository workspaces or local tarballs. These package names are not yet published on npm. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
+Install `@barocss/doc-sync` and `@barocss/doc-sync-slate` (`0.2.0`) from npm with a compatible `slate` peer. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
 
 Use `SlateBinding` from **`@barocss/doc-sync-slate`**. It connects a Slate editor to a [Client](./client). Omit the transport for local editing, or add an actor and transport for synchronization. The binding handles local edits, remote updates, selection restoration, composition drafts, and collaboration history.
 

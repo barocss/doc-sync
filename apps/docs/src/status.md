@@ -1,28 +1,43 @@
 # Verification and limits {#status-and-limits}
 
-This documentation describes the current implementation and its verification limits. A passing bounded test is not a production release or a guarantee for every editor and workload.
+This documentation describes the current implementation and its verification limits. A passing bounded test is not a blanket guarantee for every custom editor, network topology, and workload.
 
-For the ordered work and acceptance conditions, see the [roadmap](./roadmap).
+For the ordered work and acceptance conditions, see the [roadmap](./roadmap) and [v0.2.0 milestone](https://github.com/barocss/doc-sync/blob/main/docs/v0.2.0-milestone.md).
+
+## v0.2.0 public release summary
+
+All **eleven** `@barocss/*` packages are published on npm at **`0.2.0`** with compiled ESM JavaScript, TypeScript declarations, and GitHub Actions OIDC Trusted Publishing (`@barocss/doc-sync`, `@barocss/doc-sync-widget`, four editor bindings, and five Presence UI packages).
+
+- **Completed in `v0.2.0`**:
+  - `#32`: Versioned History v2 origin provenance across durable checkpoints.
+  - `#40`: `DocHub` auth/role/actor-binding/rate-limit guards, `DurableHubStore`, crash-safe `FileStorageAdapter`, `PostgresStorageAdapter` with single-writer advisory locks, PostgreSQL `LISTEN/NOTIFY` multi-pod bridge, and Cloudflare Durable Objects parity.
+  - `#41`: Non-additive schema migration planner, rollback contract, and local handoff.
+  - `#42`: `>8`-block incremental model-event optimization, verified Korean Hangul IME composition, and server preload isolation.
+  - `#43`: `DataHub` identity-aware GC compaction and `StructuralSheet` S3 `Client`/`DocHub` sync integration.
+  - `#10`: Creator-only bot planner wired into the bounded owner proposal workflow (`proposal-run` CLI, scrubbed planner env, persisted mission/base/request identity, zero direct-write fallback).
+  - CRDT hot-path optimizations (`Doc`/`Edit`/`KeyIndex`) and reproducible head-to-head benchmark vs Yjs and Automerge ([Performance evidence](./performance)).
+- **Deferred past `v0.2.0`**:
+  - `#14`: Live actual-model bounded authoring evaluation (`v0.2.1`; synthetic qualification and durable abstention are shipped).
+  - `#22`: Native Rust SDK `SchemaValue` source identity in model command inputs (experimental native Rust track; non-blocking for TypeScript/Cloud/Widget releases).
 
 ## Available behavior
 
-- Schema-defined text, inline content, lists, nested flows, tables, spans, and attributes.
-- Local-first editing, validated changes, HTTP/SSE demo transport, and snapshot/GC support.
+- Schema-defined text, inline content, lists, nested flows, tables, spans, and attributes, plus non-additive schema migration planning and rollback.
+- Local-first editing, validated changes, HTTP/SSE, WebSocket, and WebRTC transports, durable snapshot/GC support, and crash-safe File/Postgres/Cloudflare Durable Objects storage adapters.
 - A Client facade with fixed local/sync mode selected by its optional transport, common binding construction and advanced SyncClient access.
-- A memory-only TypeScript LocalClient and per-view LocalEditorHost, with edits, anchored selections, undo/redo and composition drafts. All four client-facing bindings accept LocalClient or the unified Client and create per-view hosts internally. Explicit local capture/open now preserves document, actor, IDs, clock and History through caller storage. Automatic background durability and synchronized recovery remain separate.
+- A memory-only TypeScript LocalClient and per-view LocalEditorHost, with edits, anchored selections, undo/redo and composition drafts. All four client-facing bindings accept LocalClient or the unified Client and create per-view hosts internally. Explicit local capture/open preserves document, actor, IDs, clock and History v2 provenance through caller storage.
 - Per-user undo and redo that retain independent changes under the stated ownership rules.
-- Remote cursors and selection ranges, including backward and overlapping selection.
-- Independent ProseMirror, Tiptap, Slate and Lexical binding packages, with the original compatibility subpaths.
-- Shared EditorHost/EditorSession integration that calls the selected production client engine, with preserved legacy TypeScript client/input references. TypeScript is the only delivered backend.
+- Remote cursors and selection ranges, including backward and overlapping selection, with optional DOM, React, Vue, Svelte, and SolidJS Presence UI packages.
+- Independent ProseMirror, Tiptap, Slate, and Lexical binding packages, plus `@barocss/doc-sync-widget` Shadow DOM Web Components (`<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`) and zero-dependency `DocSyncAiClient`.
+- Shared EditorHost/EditorSession integration that calls the selected production TypeScript client engine. TypeScript is the only delivered browser backend; Rust remains an experimental native SDK.
 - Identity-preserving paragraph, block and group placement, with conditional undo.
 - Required-child and maximum-count projection with retained overflow.
-- Declared nested-attribute field registers and persistent annotations.
-- Node synchronization and a private MCP server with server-checked conditional edits and compatible schema transitions.
+- Declared nested-attribute field registers, persistent annotations, `Client.data` with identity-aware `DataHub` GC compaction, and `StructuralSheet` S3 sync.
+- Node synchronization, Hosted HTTP MCP (`/v1/mcp`), and a private stdio MCP server with server-checked conditional edits and compatible schema transitions.
 - A macOS/Linux MCP checkpoint and journal with protected, bounded restart recovery for pending changes and undo/redo history. An unknown conditional outcome blocks further edits for inspection.
-- A private authenticated HTTP MCP service with fixed document/actor slots, read/write/schema grants, configured upstream credentials, and bounded capacity. Linux durable locks require `/usr/bin/flock`; OAuth, public TLS deployment, and multi-host storage are outside this service.
 - Bounded canonical child reads with revision-bound cursors and explicit output limits. Ambiguous raw/canonical groups and model-only minimum fallbacks fail closed.
 - Bot brief checks for exact UTF-16 text occurrences and ordered direct-child types, separate from model-reported completion.
-- An opt-in proposal HTTP/CLI service with separate creator and owner grants, bounded plain-text previews, durable records, inspection, rejection, explicit exact approval, and receipt-based restart reconciliation. Approval applies only a supported stored root text range; it requires an additional feature flag and `proposal_accept`. Planner integration and editor review UI remain open.
+- An opt-in proposal HTTP/CLI service with separate creator and owner grants, bounded plain-text previews, durable records, inspection, rejection, explicit exact approval, receipt-based restart reconciliation, and creator-only planner runner integration (`proposal-run`).
 - A host-based open-editor schema transition with text selection restoration. The product demo uses it with Slate, Lexical and ProseMirror after a compatible server transition.
 
 ## Explicit local save/open

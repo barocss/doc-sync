@@ -2,9 +2,11 @@
 
 This roadmap orders the work needed to turn the current library into a dependable integration. Each item has a verification condition. A passing bounded test does not by itself establish production readiness.
 
+> **v0.2.0 shipped on npm**: All eleven `@barocss/*` packages are published at `0.2.0` (`#32` History v2 provenance, `#40` durable File/Postgres/Cloudflare server runtimes, `#41` non-additive schema migration & rollback, `#42` >8-block editor optimization & Korean IME verification, `#43` DataHub GC compaction & StructuralSheet S3 sync, `#10` creator-only bot proposal runner, and `@barocss/doc-sync-widget`). See [docs/v0.2.0-milestone.md](https://github.com/barocss/doc-sync/blob/main/docs/v0.2.0-milestone.md) for current issue triage (`#14` and `#22` deferred post-`v0.2.0`).
+
 ## Current checkpoint
 
-The local working tree contains a schema-defined document CRDT, identity-preserving block and group moves, per-participant undo and redo, remote cursors and selections, and ProseMirror, Slate, and Lexical bindings. Word-style, Notion-style, and presentation schemas have bounded model and editor tests. They do not provide complete product file formats, layout, or editing experiences.
+The repository ships a schema-defined document CRDT, identity-preserving block and group moves, per-participant History v2 undo and redo, remote cursors and selections, ProseMirror, Tiptap, Slate, and Lexical bindings, and drop-in Shadow DOM widgets (`@barocss/doc-sync-widget`). Word-style, Notion-style, and presentation schemas have bounded model and editor tests. They do not provide complete product file formats, layout, or editing experiences.
 
 The local working tree also contains a Node transport and an MCP server. Protocol 3 checks a schema fingerprint. Compatible schema additions can transition without resetting the document. MCP edits check the document epoch, sequence, and schema version atomically on the demo server. Existing changes and undo history are retained under the documented rules. See [AI and headless clients](./guide/ai) and [changing a schema](./guide/schema#changing-a-schema) for the scope and limits.
 
@@ -127,9 +129,9 @@ The [recovery plan](./reference/recovery-plan) describes the implemented recover
 
 ### 9. Prepare the public release
 
-**Status: local package artifacts verified; not released.** Core and the ProseMirror, Tiptap, Slate, and Lexical bindings are separate packages. `@barocss/doc-sync` contains the dependency-free core. All ten packages remain private. Compiled JavaScript, declarations, and isolated tarball consumers are available. Define release versions, API/protocol compatibility, migrations, security, and release policy before registry publication. Plan the Protocol 2 to 3 upgrade for existing deployments.
+**Status: completed (`v0.2.0` published on npm via GitHub Actions OIDC Trusted Publishing).** All eleven independently versioned packages — `@barocss/doc-sync`, `@barocss/doc-sync-widget`, four editor bindings (ProseMirror, Tiptap, Slate, Lexical), and five Presence UI packages — are public MIT releases on npm (`0.2.0`) with compiled ESM JavaScript, TypeScript declarations, verified isolated tarball consumers (`npm run check:packages`), and Changesets rehearsal (`npm run check:release`).
 
-**Done when:** a clean consumer can install and use the package, the selected release checks pass, compatibility and migration instructions are available, and the release gates are approved. The ten packages remain private and export compiled ESM JavaScript and declarations. See [packages and engines](./guide/packages).
+**Done when:** a clean consumer can install and use the published packages from npm, all verification and release checks pass, compatibility and migration instructions are documented, and OIDC Trusted Publishing is active. See [packages and engines](./guide/packages) and [release process](./guide/releasing).
 
 ## Bot delivery sequence
 

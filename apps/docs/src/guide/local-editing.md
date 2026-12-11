@@ -10,8 +10,8 @@ uses the production TypeScript engine without a transport, server, presence
 service or MCP connection. The same schema and editing operations apply.
 
 The entry point is `@barocss/doc-sync/local`. It is part of Core, not a new
-package. Core and the binding packages remain private before registry release;
-use the built workspace or local tarballs described in [Packages and engines](./packages).
+package. Install `@barocss/doc-sync` from npm (`0.2.0`), or use the local
+workspace build described in [Packages and engines](./packages).
 
 ## Run the local editor demo
 

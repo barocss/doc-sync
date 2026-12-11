@@ -1,8 +1,27 @@
 # Getting started
 
-Use Node.js 22.18 or later. The repository has ten library packages, demo apps, a documentation app, and private benchmarks. Public package exports use compiled JavaScript and type declarations.
+Use Node.js 22.18 or later. All **eleven** `@barocss/*` library packages are published on npm at `0.2.0` with compiled ESM JavaScript and TypeScript declarations.
 
-## Run the repository
+## Install from npm
+
+Install the dependency-free core package first, and add an editor binding, Presence UI adapter, or drop-in widget only when your application needs it:
+
+```sh
+npm install @barocss/doc-sync
+# Optional drop-in Shadow DOM widgets + headless AI client:
+npm install @barocss/doc-sync-widget
+# Optional editor bindings:
+# npm install @barocss/doc-sync-prosemirror
+# npm install @barocss/doc-sync-tiptap @barocss/doc-sync-prosemirror
+# npm install @barocss/doc-sync-slate
+# npm install @barocss/doc-sync-lexical
+```
+
+See [Packages and engines](./packages) for the complete 11-package dependency graph, editor peer versions, and release workflow, or [Drop-in widgets](./widgets) for `<doc-sync-editor>`, `<doc-sync-canvas>`, and `<doc-sync-sheet>`.
+
+## Run the repository locally
+
+To run the local demos, tests, or documentation site from a clone:
 
 ```sh
 git clone https://github.com/barocss/doc-sync.git
@@ -14,8 +33,6 @@ npm run dev
 ```
 
 The demo runs at `http://localhost:5410`. Open `/pm?doc=example` to connect the demo editor and ProseMirror to the same document. Use `?doc=` to isolate test documents. The demo saves its log in the local `data/` directory.
-
-The ten packages are not published on npm yet. They remain `private: true` at version `0.0.0`. The imports in these guides resolve through the installed and built repository workspaces. See [Packages and engines](./packages) for local tarballs, editor peers, and independent binding release preparation.
 
 ## Start an editor
 

@@ -1,6 +1,6 @@
 # Tiptap
 
-Use the built repository workspaces or local tarballs. These package names are not yet published on npm. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
+Install `@barocss/doc-sync`, `@barocss/doc-sync-prosemirror`, and `@barocss/doc-sync-tiptap` (`0.2.0`) from npm with matching Tiptap `3.32.2` peers. See [Packages and engines](./packages) for Core, binding, and editor peer requirements.
 
 The `@barocss/doc-sync-tiptap` package connects a real Tiptap Editor to a [Client](./client). Omit the transport for local editing, or add an actor and transport for synchronization. Tiptap owns the editor state and applies transactions. Doc Sync converts accepted transactions to shared model operations. The tested peer version is Tiptap 3.32.2.
 
