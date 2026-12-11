@@ -66,13 +66,13 @@ Remote updates currently rebuild the native tree, which has a large-document cos
 
 ## Collaboration and safety boundaries
 
-The examples use an in-memory TypeScript client. For independent synchronized actors, use separate clients configured with unique `actor` IDs, the same compatible schema and a transport. A binding does not provide persistence, authentication, authorization or a production document server. See the [Client guide](https://barocss.github.io/doc-sync/guide/client.html) for connection and recovery contracts.
+The examples use an in-memory TypeScript client. For independent synchronized actors, use separate clients configured with unique `actor` IDs, the same compatible schema and a transport. A binding does not provide persistence, authentication, authorization or a production document server. See the [Client guide](https://doc-sync.barocss.com/guide/client.html) for connection and recovery contracts.
 
 Text-editor bindings reject graphic schemas. Schema data retention does not automatically supply native commands or rendering for every node type. Applications own rendering, URL sanitization, toolbar/plugins and their disposal. Headless and simulated browser input tests do not establish actual OS IME acceptance, production readiness or large-document latency guarantees.
 
 ## Further reading and verification
 
-- [Slate guide and React mount](https://barocss.github.io/doc-sync/guide/slate.html)
-- [Editor integration](https://barocss.github.io/doc-sync/guide/editors.html)
+- [Slate guide and React mount](https://doc-sync.barocss.com/guide/slate.html)
+- [Editor integration](https://doc-sync.barocss.com/guide/editors.html)
 - Repository tests: `npm test --workspace @barocss/doc-sync-slate`
 - Artifact/type checks: `npm run check:packages` and `npm run typecheck`

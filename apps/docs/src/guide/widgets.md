@@ -15,15 +15,17 @@ Required peer dependency: `@barocss/doc-sync` (`^0.2.0`).
 The package also builds a single-file CDN bundle (`dist/cdn.js`, ~91 KB gzipped, zero runtime framework dependencies) that registers `<doc-sync-editor>`, `<doc-sync-canvas>`, and `<doc-sync-sheet>`:
 
 ```html
-<script src="https://your-server.example/cdn/v1/doc-sync-widget.js"></script>
+<script src="https://docsync.cloud/cdn/v1/doc-sync-widget.js"></script>
 <doc-sync-editor
-  server-url="https://your-server.example"
+  server-url="https://docsync.cloud"
   room-id="launch-spec"
   auth-endpoint="/api/docsync-token"
   theme="auto"
   features="presence,threads,proposals,versions"
 ></doc-sync-editor>
 ```
+
+For self-hosted deployments, replace `https://docsync.cloud` with your own `apps/cloud-server` or `apps/cloudflare-worker` origin.
 
 ### Multi-modal components
 
@@ -63,7 +65,7 @@ If you already mount ProseMirror, Tiptap, Slate, or Lexical, import `createDocSy
 import {createDocSyncAiClient} from "@barocss/doc-sync-widget";
 
 const ai = createDocSyncAiClient({
-    serverUrl: "https://your-server.example",
+    serverUrl: "https://docsync.cloud",
     roomId: "contract-1",
     actor: "alice",
     authEndpoint: "/api/docsync-token",
@@ -78,6 +80,7 @@ await ai.createVersion("Updated intro text", "Post-AI snapshot");
 
 ## Server and edge templates
 
+- **Managed cloud domain**: `https://docsync.cloud` (with optional `sync.docsync.cloud` and `cdn.docsync.cloud` custom routes).
 - **Node.js + PostgreSQL**: `apps/cloud-server` provides Room JWT authorization (`/v1/rooms/:roomId/authorize`), WebSocket CRDT rooms, SSE room event streams, Hosted HTTP MCP (`/v1/mcp`), AI proposals/leases/Kill-Switch, Stripe billing webhooks, and the `/desk` admin console.
 - **Cloudflare Workers + Durable Objects**: `apps/cloudflare-worker` deploys an edge sandbox with live `/demo`, `/ws`, `/cdn/v1/doc-sync-widget.js`, `/v1/rooms/:id/ask-ai`, and `/v1/mcp` parity.
 - **Host framework starters**: See `examples/nextjs-host`, `examples/react-host`, and `examples/vue-host` in the repository for delegated Room JWT proxy integration.

@@ -18,6 +18,9 @@ primary_region = "nrt"
   PORT = "8080"
   COMPACT_EVERY = "64"
   DOC_SYNC_DEFAULT_PLAN = "free"
+  DOC_SYNC_PUBLIC_URL = "https://docsync.cloud"
+  DOC_SYNC_DOCS_URL = "https://doc-sync.barocss.com/"
+  DOC_SYNC_ROOT_PAGE = "landing"
 
 [http_service]
   internal_port = 8080

@@ -104,15 +104,15 @@ export default defineConfig({
     title: "doc-sync",
     description: "Schema-defined collaborative documents. Guides, APIs, convergence rules, and verification limits.",
     lang: "en-US",
-    base: "/doc-sync/",
+    base: "/",
     srcDir: "src",
     outDir: "dist",
     cleanUrls: false,
     lastUpdated: true,
     head: [
         ["meta", {name: "theme-color", content: "#2563eb"}],
-        ["script", {src: "/doc-sync/pre-hydration.js"}],
-        ["link", {rel: "icon", type: "image/svg+xml", href: "/doc-sync/favicon.svg"}],
+        ["script", {src: "/pre-hydration.js"}],
+        ["link", {rel: "icon", type: "image/svg+xml", href: "/favicon.svg"}],
     ],
     themeConfig: {
         siteTitle: "doc-sync",

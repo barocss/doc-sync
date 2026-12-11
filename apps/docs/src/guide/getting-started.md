@@ -102,4 +102,4 @@ npm run docs:check
 npm run docs:preview
 ```
 
-The documentation build writes to `apps/docs/dist`. The public site uses the `/doc-sync/` base path. The build copies three authoritative reference pages from `docs/`: the state specification, collaboration-intent rules, and editing API design. Edit those originals rather than their generated copies.
+The documentation build writes to `apps/docs/dist`. The public site is published at `https://doc-sync.barocss.com/` with the `/` root base path. The build copies three authoritative reference pages from `docs/`: the state specification, collaboration-intent rules, and editing API design. Edit those originals rather than their generated copies.

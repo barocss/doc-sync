@@ -53,6 +53,16 @@ export function parseCloudServerEnv(env: Readonly<Record<string, string | undefi
     const llmProvider = createLlmProviderFromEnv(env);
     const defaultPlanRaw = env.DOC_SYNC_DEFAULT_PLAN?.trim();
     const compactEvery = env.COMPACT_EVERY ? Number(env.COMPACT_EVERY) : 64;
+    const rootPageRaw = env.DOC_SYNC_ROOT_PAGE?.trim();
+    let rootPage: "playground" | "landing" | undefined;
+    if (rootPageRaw) {
+        if (rootPageRaw !== "playground" && rootPageRaw !== "landing") {
+            throw new Error("DOC_SYNC_ROOT_PAGE must be playground|landing");
+        }
+        rootPage = rootPageRaw;
+    }
+    const publicUrl = env.DOC_SYNC_PUBLIC_URL?.trim() || undefined;
+    const docsUrl = env.DOC_SYNC_DOCS_URL?.trim() || undefined;
 
     let quota: QuotaEnforcer | undefined;
     if (defaultPlanRaw) {
@@ -78,6 +88,9 @@ export function parseCloudServerEnv(env: Readonly<Record<string, string | undefi
             stripePortalUrl,
             llmProvider,
             compactEvery,
+            rootPage,
+            publicUrl,
+            docsUrl,
         },
     };
 }

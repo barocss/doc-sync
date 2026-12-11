@@ -18,7 +18,7 @@ npm install @barocss/doc-sync
 Install an editor binding, Presence wrapper, or drop-in widget only when your application needs it.
 Each package README lists its peers and lifecycle requirements.
 
-[Documentation](https://barocss.github.io/doc-sync/) ·
+[Documentation](https://doc-sync.barocss.com/) ·
 [Getting started](apps/docs/src/guide/getting-started.md) ·
 [Benchmarks](docs/benchmarks.md) ·
 [Cloudflare Edge Sandbox](apps/cloudflare-worker/README.md) ·
@@ -126,7 +126,7 @@ local consumers; it does not publish them.
 ### Using Tiptap
 
 The Tiptap binding is implemented as `@barocss/doc-sync-tiptap`, with `DocSync`
-and `createTiptapExtensions`. Start with the [Tiptap guide](https://barocss.github.io/doc-sync/guide/tiptap.html)
+and `createTiptapExtensions`. Start with the [Tiptap guide](https://doc-sync.barocss.com/guide/tiptap.html)
 or its [package README](packages/doc-sync-tiptap/README.md). Run
 `node apps/demo/tiptap/start.mjs` after the workspace build for its two-editor demo.
 It uses Tiptap 3.32.2 and the separate ProseMirror binding; its generated schema

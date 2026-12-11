@@ -94,7 +94,7 @@ client.dispose();
 ```
 
 This fragment requires an application server; `DocHub` is not an HTTP server by
-itself. See [server and sync setup](https://barocss.github.io/doc-sync/guide/sync.html).
+itself. See [server and sync setup](https://doc-sync.barocss.com/guide/sync.html).
 Mode is fixed at construction. Disconnection does not turn a synchronized client
 into a local one or guarantee durability. A single client shared by views is one
 actor with one History; distinct collaborators need distinct clients/actors.
@@ -103,7 +103,7 @@ actor with one History; distinct collaborators need distinct clients/actors.
 committed again. `model()` is borrowed immutable state. `subscribe(observer)`
 returns an unsubscribe function; do not mutate synchronously from post-commit
 notifications. Dispose view bindings first and their shared client only when its
-owner closes. [Client contract](https://barocss.github.io/doc-sync/guide/client.html).
+owner closes. [Client contract](https://doc-sync.barocss.com/guide/client.html).
 
 ## Schema and supported boundaries
 
@@ -123,9 +123,9 @@ owner closes. [Client contract](https://barocss.github.io/doc-sync/guide/client.
 - Low-level `Doc.apply()` replication alone does not implement network sequencing,
   reconnect recovery, persistence or GC protection.
 
-See [schema guide](https://barocss.github.io/doc-sync/guide/schema.html),
-[schema transitions](https://barocss.github.io/doc-sync/guide/schema-transition.html),
-[shared data](https://barocss.github.io/doc-sync/guide/shared-data.html), and
+See [schema guide](https://doc-sync.barocss.com/guide/schema.html),
+[schema transitions](https://doc-sync.barocss.com/guide/schema-transition.html),
+[shared data](https://doc-sync.barocss.com/guide/shared-data.html), and
 [ENGINE-CONTRACT.md](./ENGINE-CONTRACT.md).
 
 ## Verification and contributing
@@ -135,4 +135,4 @@ From the repository root, run `npm run check:readmes`, `npm run typecheck`,
 README examples are executed by the first command; package checks test compiled
 exports and isolated local consumers. Neither constitutes long-duration load,
 real-model or browser/IME qualification. See the
-[documentation maintenance guide](https://barocss.github.io/doc-sync/guide/documentation.html).
+[documentation maintenance guide](https://doc-sync.barocss.com/guide/documentation.html).

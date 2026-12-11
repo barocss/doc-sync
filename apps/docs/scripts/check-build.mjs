@@ -4,7 +4,7 @@ import {join, relative, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
 const dist = fileURLToPath(new URL("../dist/", import.meta.url));
-const base = "/doc-sync/";
+const base = "/";
 const files = [];
 const walk = directory => {
     for (const name of readdirSync(directory)) {
@@ -23,7 +23,7 @@ const failures = [];
 let links = 0;
 for (const path of pages) {
     const html = readFileSync(path, "utf8");
-    const pageUrl = new URL(base + relative(dist, path).replaceAll("\\", "/"), "https://barocss.github.io");
+    const pageUrl = new URL(base + relative(dist, path).replaceAll("\\", "/"), "https://doc-sync.barocss.com");
     assert.match(html, /<html[^>]*lang="en-US"/);
     assert.doesNotMatch(html, /\/Users\/user\/|\.openai\/|source_repository_credential|HANDOFF\.md/);
     const prose = html.replace(/<(script|style|pre|code)\b[^>]*>[\s\S]*?<\/\1>/gi, "").replace(/<[^>]+>/g, "");

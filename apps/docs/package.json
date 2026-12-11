@@ -10,7 +10,7 @@
     "prepare:content": "node scripts/prepare-content.mjs && node scripts/prepare-diagrams.mjs && node scripts/prepare-full-schema.mjs && node scripts/generate-bot-gallery.mjs",
     "dev": "npm run prepare:content && vitepress dev --host 127.0.0.1",
     "build": "npm run prepare:content && vitepress build",
-    "preview": "vite preview --outDir dist --base /doc-sync/ --host 127.0.0.1",
+    "preview": "vite preview --outDir dist --base / --host 127.0.0.1",
     "test": "node --test test/*.test.mjs",
     "check:build": "node scripts/check-build.mjs"
   },

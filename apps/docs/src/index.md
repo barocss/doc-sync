@@ -41,8 +41,8 @@ console.log(client.model());
 Use [`@barocss/doc-sync-widget`](./guide/widgets) to drop collaborative rich-text editors (`<doc-sync-editor>`), whiteboards (`<doc-sync-canvas>`), or spreadsheets (`<doc-sync-sheet>`) with Presence, Threads, AI Track-Changes proposals, and Version snapshots into any web app:
 
 ```html
-<script src="https://your-server.example/cdn/v1/doc-sync-widget.js"></script>
-<doc-sync-editor server-url="https://your-server.example" room-id="launch-spec" actor="alice" features="presence,threads,proposals"></doc-sync-editor>
+<script src="https://docsync.cloud/cdn/v1/doc-sync-widget.js"></script>
+<doc-sync-editor server-url="https://docsync.cloud" room-id="launch-spec" actor="alice" features="presence,threads,proposals"></doc-sync-editor>
 ```
 
 ## Choose an editor binding

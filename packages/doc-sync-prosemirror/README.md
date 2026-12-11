@@ -72,13 +72,13 @@ Build a replacement view/schema after an accepted compatible schema transition, 
 
 ## Collaboration and safety boundaries
 
-The examples use an in-memory TypeScript client. For independent synchronized actors, use separate clients configured with unique `actor` IDs, the same compatible schema and a transport. A binding does not provide persistence, authentication, authorization or a production document server. See the [Client guide](https://barocss.github.io/doc-sync/guide/client.html) for connection and recovery contracts.
+The examples use an in-memory TypeScript client. For independent synchronized actors, use separate clients configured with unique `actor` IDs, the same compatible schema and a transport. A binding does not provide persistence, authentication, authorization or a production document server. See the [Client guide](https://doc-sync.barocss.com/guide/client.html) for connection and recovery contracts.
 
 Text-editor bindings reject graphic schemas. Schema data retention does not automatically supply native commands or rendering for every node type. Applications own rendering, URL sanitization, toolbar/plugins and their disposal. Headless and simulated browser input tests do not establish actual OS IME acceptance, production readiness or large-document latency guarantees.
 
 ## Further reading and verification
 
-- [ProseMirror guide](https://barocss.github.io/doc-sync/guide/prosemirror.html)
-- [Schema transitions](https://barocss.github.io/doc-sync/guide/schema-transition.html)
+- [ProseMirror guide](https://doc-sync.barocss.com/guide/prosemirror.html)
+- [Schema transitions](https://doc-sync.barocss.com/guide/schema-transition.html)
 - [Complete demo](https://github.com/barocss/doc-sync/blob/main/apps/demo/ui/pm-app.ts)
 - Repository checks: `npm run typecheck`, `npm run check:packages`; core tests include ProseMirror integration scenarios.

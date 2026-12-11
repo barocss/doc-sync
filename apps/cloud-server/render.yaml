@@ -16,6 +16,12 @@ services:
         value: "64"
       - key: DOC_SYNC_DEFAULT_PLAN
         value: free
+      - key: DOC_SYNC_PUBLIC_URL
+        value: https://docsync.cloud
+      - key: DOC_SYNC_DOCS_URL
+        value: https://doc-sync.barocss.com/
+      - key: DOC_SYNC_ROOT_PAGE
+        value: landing
       - key: DATABASE_URL
         sync: false
       - key: DOC_SYNC_JWT_SECRET

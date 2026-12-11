@@ -85,8 +85,8 @@ participant names or drafts as HTML.
 
 ## Documentation and verification
 
-- [Presence components, connection and projection guide](https://barocss.github.io/doc-sync/guide/presence-components.html)
-- [Package composition and engine boundaries](https://barocss.github.io/doc-sync/guide/packages.html)
+- [Presence components, connection and projection guide](https://doc-sync.barocss.com/guide/presence-components.html)
+- [Package composition and engine boundaries](https://doc-sync.barocss.com/guide/packages.html)
 - [Source and tests](https://github.com/barocss/doc-sync/tree/main/packages/doc-sync-presence-solid)
 - Run `npm run dev:presence` from the repository root for the five-framework playground.
 

@@ -177,6 +177,12 @@ export interface CloudServerOptions {
     compactEvery?: number;
     /** Schema applied to rooms opened by this server. */
     schema?: Schema;
+    /** Page served at `GET /` (`"playground"` default for local/test compatibility; `"landing"` for production `docsync.cloud`). */
+    rootPage?: "playground" | "landing";
+    /** Public canonical origin of the cloud deployment (e.g., `"https://docsync.cloud"`). */
+    publicUrl?: string;
+    /** Public documentation site URL linked from the landing page (default: `"https://doc-sync.barocss.com/"`). */
+    docsUrl?: string;
 }
 
 export interface CloudServerHandle {
@@ -526,6 +532,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             sessionSecret,
             apiKeyStore,
             auditLog,
+            rootPage: options.rootPage ?? "playground",
+            publicUrl: options.publicUrl,
+            docsUrl: options.docsUrl,
         });
     });
 
@@ -617,6 +626,9 @@ interface HttpContext {
     sessionSecret: string;
     apiKeyStore: ApiKeyStore;
     auditLog: AuditLogStore;
+    rootPage: "playground" | "landing";
+    publicUrl?: string;
+    docsUrl?: string;
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string | string[]>): void {
@@ -2279,7 +2291,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
     if (req.method === "GET" && (url.pathname === "/landing" || url.pathname === "/landing/")) {
         res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
-        res.end(renderLandingHtml({storageKind: ctx.storageKind, authMode: ctx.authMode}));
+        res.end(renderLandingHtml({storageKind: ctx.storageKind, authMode: ctx.authMode, publicUrl: ctx.publicUrl, docsUrl: ctx.docsUrl}));
         return;
     }
 
@@ -2393,9 +2405,19 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
         return;
     }
 
-    if (req.method === "GET" && url.pathname === "/") {
+    if (req.method === "GET" && (url.pathname === "/playground" || url.pathname === "/playground/")) {
         res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
         res.end(renderPlaygroundHtml(ctx.storageKind, ctx.authEnabled));
+        return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/") {
+        res.writeHead(200, {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"});
+        if (ctx.rootPage === "landing") {
+            res.end(renderLandingHtml({storageKind: ctx.storageKind, authMode: ctx.authMode, publicUrl: ctx.publicUrl, docsUrl: ctx.docsUrl}));
+        } else {
+            res.end(renderPlaygroundHtml(ctx.storageKind, ctx.authEnabled));
+        }
         return;
     }
 

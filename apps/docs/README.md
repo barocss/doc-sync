@@ -32,6 +32,6 @@ VitePress is pinned to `2.0.0-alpha.20`, the version used by the current officia
 
 ## GitHub Pages
 
-The public URL is <https://barocss.github.io/doc-sync/>. The repository Pages source is GitHub Actions. `.github/workflows/docs-pages.yml` builds and checks changes on pull requests, then deploys successful builds from `main` and manual dispatches. Pull requests never deploy.
+The public URL is <https://doc-sync.barocss.com/>. The repository Pages source is GitHub Actions. `.github/workflows/docs-pages.yml` builds and checks changes on pull requests, then deploys successful builds from `main` and manual dispatches. Pull requests never deploy.
 
-The workflow uploads only `apps/docs/dist`. It uses GitHub's Pages artifact and OIDC deployment actions. It does not require a third-party hosting account or deployment token. Keep `base: "/doc-sync/"` in the VitePress config so assets, search, and deep links work under the repository path.
+The workflow uploads only `apps/docs/dist` (including `CNAME` copied from `apps/docs/src/public/CNAME`). It uses GitHub's Pages artifact and OIDC deployment actions. It does not require a third-party hosting account or deployment token. Keep `base: "/"` in the VitePress config so assets, search, and deep links work at the root of the custom domain.

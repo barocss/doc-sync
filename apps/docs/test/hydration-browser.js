@@ -1,5 +1,5 @@
 async page=>{
- const origin=new URL('/doc-sync/',page.url()).href,results=[],errors=[];page.on('pageerror',e=>errors.push({url:page.url(),message:e.message}));page.on('console',m=>{if(m.type()==='error'||m.type()==='warning')errors.push({url:page.url(),type:m.type(),message:m.text()})});
+ const origin=new URL('/',page.url()).href,results=[],errors=[];page.on('pageerror',e=>errors.push({url:page.url(),message:e.message}));page.on('console',m=>{if(m.type()==='error'||m.type()==='warning')errors.push({url:page.url(),type:m.type(),message:m.text()})});
  for(const slug of ['slate','lexical','prosemirror']){
   let release;const gate=new Promise(resolve=>release=resolve);let intercepted;const reached=new Promise(resolve=>intercepted=resolve);
   const route=async r=>{if(r.request().url().includes(`guide_${slug}.md`)&&r.request().url().includes('.lean.js')){intercepted(r.request().url());await gate;}try{await r.continue()}catch{} };

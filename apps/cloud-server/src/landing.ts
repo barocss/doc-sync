@@ -1,5 +1,7 @@
-/** Render the self-serve SaaS landing & interactive multi-modal onboarding page at `/landing`. */
-export function renderLandingHtml(params: {authMode: string; storageKind: string}): string {
+/** Render the self-serve SaaS landing & interactive multi-modal onboarding page at `/landing` (or `/` when `rootPage: "landing"`). */
+export function renderLandingHtml(params: {authMode: string; storageKind: string; docsUrl?: string; publicUrl?: string}): string {
+    const docsUrl = params.docsUrl || "https://doc-sync.barocss.com/";
+    const publicUrlJson = JSON.stringify(params.publicUrl?.replace(/\/+$/, "") || "");
     return `<!doctype html>
 <html lang="en">
 <head>
@@ -71,6 +73,7 @@ export function renderLandingHtml(params: {authMode: string; storageKind: string
     <nav>
       <div class="brand"><span class="logo-dot"></span> DocSync Cloud</div>
       <div class="nav-links">
+        <a href="${docsUrl}" target="_blank" rel="noopener">Docs</a>
         <a href="/demo">Live Multi-Modal Demo</a>
         <a href="/desk">Channel Desk</a>
         <a href="/cdn/v1/doc-sync-widget.js">CDN Bundle</a>
@@ -157,7 +160,7 @@ export function renderLandingHtml(params: {authMode: string; storageKind: string
 
     <footer>
       <span>DocSync Cloud &middot; storage: ${params.storageKind} &middot; auth: ${params.authMode}</span>
-      <span><a href="/healthz">/healthz</a> &middot; <a href="/demo">/demo</a> &middot; <a href="/desk">/desk</a></span>
+      <span><a href="${docsUrl}" target="_blank" rel="noopener">Docs</a> &middot; <a href="/healthz">/healthz</a> &middot; <a href="/demo">/demo</a> &middot; <a href="/desk">/desk</a></span>
     </footer>
   </div>
 
@@ -165,7 +168,7 @@ export function renderLandingHtml(params: {authMode: string; storageKind: string
     const liveSurface = document.getElementById("liveSurface");
     const snippetBox = document.getElementById("snippetBox");
     const tabs = Array.from(document.querySelectorAll(".tab"));
-    const origin = location.origin;
+    const origin = ${publicUrlJson} || location.origin;
 
     function selectSurface(surface) {
       tabs.forEach(t => t.classList.toggle("active", t.dataset.surface === surface));

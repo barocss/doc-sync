@@ -70,13 +70,13 @@ For synchronization, connect and receive the initial snapshot before mounting. T
 
 ## Collaboration and safety boundaries
 
-The examples use an in-memory TypeScript client. For independent synchronized actors, use separate clients configured with unique `actor` IDs, the same compatible schema and a transport. A binding does not provide persistence, authentication, authorization or a production document server. See the [Client guide](https://barocss.github.io/doc-sync/guide/client.html) for connection and recovery contracts.
+The examples use an in-memory TypeScript client. For independent synchronized actors, use separate clients configured with unique `actor` IDs, the same compatible schema and a transport. A binding does not provide persistence, authentication, authorization or a production document server. See the [Client guide](https://doc-sync.barocss.com/guide/client.html) for connection and recovery contracts.
 
 Text-editor bindings reject graphic schemas. Schema data retention does not automatically supply native commands or rendering for every node type. Applications own rendering, URL sanitization, toolbar/plugins and their disposal. Headless and simulated browser input tests do not establish actual OS IME acceptance, production readiness or large-document latency guarantees.
 
 ## Further reading and verification
 
-- [Tiptap guide](https://barocss.github.io/doc-sync/guide/tiptap.html)
-- [ProseMirror conversion rules](https://barocss.github.io/doc-sync/guide/prosemirror.html)
+- [Tiptap guide](https://doc-sync.barocss.com/guide/tiptap.html)
+- [ProseMirror conversion rules](https://doc-sync.barocss.com/guide/prosemirror.html)
 - Two-editor demo, from repository root: `node apps/demo/tiptap/start.mjs`
 - Repository checks: `npm run typecheck`, `npm run check:packages`; core tests include Tiptap integration scenarios.
