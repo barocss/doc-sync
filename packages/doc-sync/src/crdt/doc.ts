@@ -1273,10 +1273,11 @@ export class Doc {
                 return;
             }
             case "del": {
-                this.isolateTargetIds(op.ids);
                 const at = keyOf(op.at);
+                const ids = op.ids;
+                this.isolateTargetIds(ids);
 
-                op.ids.forEach(id => {
+                ids.forEach(id => {
                     const item = this.live(id);
 
                     if (!item) {
@@ -1297,10 +1298,11 @@ export class Doc {
                 return;
             }
             case "undel": {
-                this.isolateTargetIds(op.ids);
                 const cancels = op.cancels.map(keyOf);
+                const ids = op.ids;
+                this.isolateTargetIds(ids);
 
-                op.ids.forEach(id => {
+                ids.forEach(id => {
                     const item = this.live(id);
 
                     if (item) {
@@ -1315,8 +1317,9 @@ export class Doc {
                 return;
             }
             case "set": {
-                this.isolateTargetIds(op.ids);
-                op.ids.forEach(id => {
+                const ids = op.ids;
+                this.isolateTargetIds(ids);
+                ids.forEach(id => {
                     const item = this.live(id);
                     const current = item?.attrs.get(op.key);
 
@@ -3341,8 +3344,9 @@ export class Doc {
     private run(ops: Op[]): Op[] {
         ops.forEach(op => {
             if (op.t === "set") {
-                this.isolateTargetIds(op.ids);
-                this.priors.set(op, op.ids.map(id => {
+                const ids = op.ids;
+                this.isolateTargetIds(ids);
+                this.priors.set(op, ids.map(id => {
                     const prior = this.live(id)?.attrs.get(op.key);
 
                     return {id, value: prior?.value, at: prior?.at};

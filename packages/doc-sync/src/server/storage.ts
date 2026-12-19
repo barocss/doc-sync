@@ -478,4 +478,14 @@ export class DurableHubStore {
             }
         });
     }
+
+    /** Close all open hubs in this store and release all held ownership leases for graceful pod shutdown. */
+    async closeAll(): Promise<void> {
+        const docIds = new Set<string>([
+            ...this.hubs.keys(),
+            ...this.fencingTokens.keys(),
+            ...this.queues.keys(),
+        ]);
+        await Promise.all([...docIds].map(docId => this.close(docId)));
+    }
 }

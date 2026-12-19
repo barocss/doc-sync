@@ -642,6 +642,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
             sseClients.clear();
             await roomEvents.close();
             await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+            await store.closeAll();
             if (closePool) await closePool();
         },
     };

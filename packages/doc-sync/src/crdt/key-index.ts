@@ -130,7 +130,7 @@ export class KeyIndex<T extends object> {
                 tail.count += count;
             } else {
                 ranges.push({start, count, value, values: null});
-                this.join(ranges, ranges.length - 2);
+                this.join(ranges, ranges.length - 2, true);
             }
             return this;
         }
@@ -186,7 +186,7 @@ export class KeyIndex<T extends object> {
         ranges.splice(firstIdx, removeCount, ...replacement);
 
         for (let idx = Math.min(ranges.length - 2, firstIdx + replacement.length - 1); idx >= Math.max(0, firstIdx - 1); idx -= 1) {
-            this.join(ranges, idx);
+            this.join(ranges, idx, true);
         }
         return this;
     }
@@ -224,12 +224,12 @@ export class KeyIndex<T extends object> {
         this.size += 1;
         actor.size += 1;
         const right = ranges[at + 1];
-        if (left && offset === left.count && ((!left.values && left.value === value) || left.count < LIMIT)) {
+        if (left && offset === left.count && left.count < LIMIT) {
             if (left.values) left.values.push(value);
             else if (left.value !== value) { left.values = Array<T>(left.count).fill(left.value); left.values.push(value); }
             left.count += 1;
             this.join(ranges, at);
-        } else if (right && id + 1 === right.start && ((!right.values && right.value === value) || right.count < LIMIT)) {
+        } else if (right && id + 1 === right.start && right.count < LIMIT) {
             if (right.values) right.values.unshift(value);
             else if (right.value !== value) { right.values = Array<T>(right.count).fill(right.value); right.values.unshift(value); }
             right.start = id;
@@ -278,10 +278,10 @@ export class KeyIndex<T extends object> {
         return lo - 1;
     }
 
-    private join(ranges: Range<T>[], at: number): void {
+    private join(ranges: Range<T>[], at: number, unlimited = false): void {
         const left = ranges[at], right = ranges[at + 1];
         if (!right || left.start + left.count !== right.start) return;
-        // Uniform ranges (`values === null` with identical target `Item`) merge without size cap!
+        if (!unlimited && left.count + right.count > LIMIT) return;
         if (!left.values && !right.values && left.value === right.value) {
             left.count += right.count;
             ranges.splice(at + 1, 1);

@@ -504,3 +504,36 @@ test("Rich VersionStore (Memory & Postgres) and DurableHubStore.restoreModel los
     alice.dispose();
     bob.dispose();
 });
+
+test("DurableHubStore.closeAll releases all held room leases on graceful pod shutdown for immediate pod handoff", async () => {
+    const now = 1_700_000_000_000;
+    const {sql} = createSharedPostgresState();
+    const storageA = new PostgresStorageAdapter({sql});
+    const storageB = new PostgresStorageAdapter({sql});
+    const fence = new PostgresRoomOwnershipFence({sql, now: () => now});
+    await storageA.ensureSchema();
+    await fence.ensureSchema();
+
+    const podA = new DurableHubStore(storageA, {fence, ownerId: "pod-1", leaseTtlMs: 30_000});
+    const podB = new DurableHubStore(storageB, {fence, ownerId: "pod-2", leaseTtlMs: 30_000});
+
+    await podA.open("room-alpha", {schema: DEMO_SCHEMA});
+    await podA.open("room-beta", {schema: DEMO_SCHEMA});
+    assert.equal(podA.fencingToken("room-alpha"), 1);
+    assert.equal(podA.fencingToken("room-beta"), 1);
+
+    // Before closeAll(), podB cannot take over while 30s TTL has not elapsed
+    await assert.rejects(() => podB.open("room-alpha", {schema: DEMO_SCHEMA}), RoomFencingError);
+
+    // Graceful shutdown of podA releases all room leases immediately (0ms elapsed)
+    await podA.closeAll();
+    assert.equal(podA.fencingToken("room-alpha"), null);
+    assert.equal(podA.fencingToken("room-beta"), null);
+
+    // podB immediately acquires monotonically incremented fencingToken = 2 without waiting 30s
+    await podB.open("room-alpha", {schema: DEMO_SCHEMA});
+    await podB.open("room-beta", {schema: DEMO_SCHEMA});
+    assert.equal(podB.fencingToken("room-alpha"), 2);
+    assert.equal(podB.fencingToken("room-beta"), 2);
+    await podB.closeAll();
+});
