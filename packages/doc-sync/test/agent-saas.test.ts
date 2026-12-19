@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type {SqlExecutor} from "../src/server/index.ts";
 import {
     LeaseConflictError,
     LeaseManager,
@@ -20,8 +21,8 @@ import {
     createOpenAiProvider,
     formatAuditLogsCsv,
     runAgentPipeline,
-} from "../src/server/index.ts";
-import type {LlmProvider, PgNotifyClient, SqlExecutor} from "../src/server/index.ts";
+} from "../../doc-sync-cloud/src/index.ts";
+import type {LlmProvider, PgNotifyClient} from "../../doc-sync-cloud/src/index.ts";
 import {createCloudServer} from "../../../apps/cloud-server/src/server.ts";
 
 test("MemoryProposalStore manages AI track-changes proposals and prevents double-review", async () => {

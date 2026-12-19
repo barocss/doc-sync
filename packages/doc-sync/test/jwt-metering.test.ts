@@ -5,14 +5,16 @@ import type {Schema} from "../src/crdt/schema.ts";
 import {
     DurableHubStore,
     MemoryStorageAdapter,
-    UsageMeter,
     WsRoomHandler,
+} from "../src/server/index.ts";
+import {
+    UsageMeter,
     createJwtAuthenticator,
     formatScopedDocId,
     signRoomJwt,
     verifyRoomJwt,
-} from "../src/server/index.ts";
-import type {UsageRollupBucket} from "../src/server/index.ts";
+} from "../../doc-sync-cloud/src/index.ts";
+import type {UsageRollupBucket} from "../../doc-sync-cloud/src/index.ts";
 import {SOCKET_READY_STATE, WebSocketTransport} from "../src/sync/index.ts";
 import type {MessageSocket} from "../src/sync/index.ts";
 

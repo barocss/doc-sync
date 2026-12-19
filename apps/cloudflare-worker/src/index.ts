@@ -1,8 +1,22 @@
+import type {NodeJSON} from "../../../packages/doc-sync/src/crdt/model.ts";
 import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
 import {BUILTIN_GRAPHIC_SCHEMA} from "../../../packages/doc-sync/src/graphic/schema.ts";
 import {
     DurableHubStore,
     GuardError,
+    TokenBucketRateLimiter,
+    WsRoomHandler,
+    assertRole,
+    createStaticTokenAuthenticator,
+    extractBearerToken,
+} from "../../../packages/doc-sync/src/server/index.ts";
+import type {
+    AgentPolicy,
+    Authenticator,
+    DocumentRole,
+    StaticTokenGrant,
+} from "../../../packages/doc-sync/src/server/index.ts";
+import {
     LeaseConflictError,
     LeaseManager,
     MemoryAgentRunStore,
@@ -11,35 +25,26 @@ import {
     MemoryVersionStore,
     QuotaEnforcer,
     RoomEventBus,
-    TokenBucketRateLimiter,
     UsageMeter,
-    WsRoomHandler,
-    assertRole,
     createJwtAuthenticator,
     createLlmProviderFromEnv,
-    createStaticTokenAuthenticator,
-    extractBearerToken,
     signRoomJwt,
     summarizeAgentRuns,
-} from "../../../packages/doc-sync/src/server/index.ts";
+} from "../../../packages/doc-sync-cloud/src/index.ts";
 import type {
-    AgentPolicy,
     AgentRunStatus,
     AgentRunStore,
     AnchorRange,
-    Authenticator,
-    DocumentRole,
     LlmProvider,
     PlanQuota,
     PlanTier,
     ProposalOperation,
     ProposalStatus,
     ProposalStore,
-    StaticTokenGrant,
     ThreadStatus,
     ThreadStore,
     VersionStore,
-} from "../../../packages/doc-sync/src/server/index.ts";
+} from "../../../packages/doc-sync-cloud/src/index.ts";
 import {CfWebSocketAdapter} from "./cf-socket.ts";
 import {DurableObjectStorageAdapter} from "./do-storage.ts";
 import type {CfDurableObjectState, CfWebSocket, CfWorkerEnv} from "./cf-types.ts";
@@ -504,12 +509,19 @@ export class DocSyncRoomDurableObject {
             }
             if (versionsList && request.method === "POST") {
                 const body = (await request.json()) as Record<string, unknown>;
+                const liveHub = this.store.peek(scopedRoomId);
+                const providedModel = body.model && typeof body.model === "object" && !Array.isArray(body.model)
+                    ? (body.model as NodeJSON)
+                    : null;
                 const version = await this.versions.createVersion({
                     roomId: scopedRoomId,
                     tenantId,
                     projectId,
                     label: typeof body.label === "string" ? body.label : undefined,
-                    text: typeof body.text === "string" ? body.text : "",
+                    text: typeof body.text === "string" ? body.text : undefined,
+                    model: providedModel ?? (liveHub && liveHub.getSchema() ? liveHub.doc.toJSON() : null),
+                    checkpoint: liveHub ? liveHub.checkpoint() : null,
+                    schemaVersion: liveHub?.schemaVersion ?? null,
                     author: actor ?? (typeof body.author === "string" ? body.author : "anonymous"),
                 });
                 return jsonResponse(201, {version});
@@ -518,7 +530,22 @@ export class DocSyncRoomDurableObject {
                 const versionId = decodeURIComponent(versionRestore[1]);
                 const version = await this.versions.getVersion(scopedRoomId, versionId);
                 if (!version) return jsonResponse(404, {error: "version_not_found"});
-                return jsonResponse(200, {version, restoredText: version.text});
+                let appliedOnServer = false;
+                let opCount = 0;
+                if (version.model) {
+                    const restored = await this.store.restoreModel(scopedRoomId, version.model, {
+                        actor: "~version-restore",
+                    });
+                    appliedOnServer = true;
+                    opCount = restored.opCount;
+                }
+                return jsonResponse(200, {
+                    version,
+                    restoredText: version.text,
+                    restoredModel: version.model,
+                    appliedOnServer,
+                    opCount,
+                });
             }
 
             // Ask AI: POST /v1/rooms/:id/ask-ai (acquires lease -> calls edge LLM/fallback -> creates Track-Changes proposal -> publishes SSE)

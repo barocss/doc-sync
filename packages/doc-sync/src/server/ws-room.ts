@@ -1,4 +1,15 @@
-import {isSupportedWsProtocol, parseWsClientFrame, SOCKET_READY_STATE} from "../sync/ws-protocol.ts";
+import {
+    BINARY_WIRE_CAPABILITY,
+    encodeBinaryWsServerFrame,
+    isBinaryBuffer,
+    payloadByteLength,
+} from "../crdt/binary-codec.ts";
+import {
+    isSupportedWsProtocol,
+    parseWsClientFrame,
+    sendSocketPayload,
+    SOCKET_READY_STATE,
+} from "../sync/ws-protocol.ts";
 import type {MessageSocket, WsClientFrame, WsServerFrame} from "../sync/ws-protocol.ts";
 import type {ServerEvent} from "../sync/protocol.ts";
 import {
@@ -16,12 +27,22 @@ import type {
     TokenBucketRateLimiter,
 } from "./guard.ts";
 import type {HubOptions} from "./hub.ts";
-import type {UsageMeter} from "./metering.ts";
-import type {QuotaEnforcer} from "./quota.ts";
+import {RoomFencingError} from "./storage.ts";
 import type {DurableHubStore} from "./storage.ts";
 
-const UTF8_ENCODER = new TextEncoder();
 const DEFAULT_OPEN_ROLES: ReadonlySet<DocumentRole> = new Set<DocumentRole>(["read", "write"]);
+
+/** Structural hook for optional multi-tenant connection & operation metering (implemented by `@barocss/doc-sync-cloud` `UsageMeter`). */
+export interface RoomUsageMeterLike {
+    recordConnectionOpen(tenantId: string, projectId: string, docId: string): void;
+    recordConnectionClose(tenantId: string, projectId: string): void;
+    recordOps(tenantId: string, projectId: string, docId: string, opCount: number): void;
+}
+
+/** Structural hook for optional concurrent connection quota enforcement (implemented by `@barocss/doc-sync-cloud` `QuotaEnforcer`). */
+export interface RoomQuotaEnforcerLike {
+    assertConnectionAllowed(tenantId: string, projectId?: string): void;
+}
 
 class WsRoomError extends Error {
     readonly status: number;
@@ -50,10 +71,12 @@ export interface WsRoomHandlerOptions {
     payloadLimits?: Partial<PayloadLimits>;
     /** Maximum serialized frame size in bytes (default: 512 KiB). */
     maxFrameBytes?: number;
-    /** Optional in-memory batch usage meter for multi-tenant connection and op tracking. */
-    meter?: UsageMeter;
+    /** Enable `"binary-v1"` (`"DSB1"`) wire frame negotiation when requested by clients (default: `true`). */
+    allowBinary?: boolean;
+    /** Optional batch usage meter for multi-tenant connection and op tracking. */
+    meter?: RoomUsageMeterLike;
     /** Optional plan quota enforcer for concurrent connections. */
-    quota?: QuotaEnforcer;
+    quota?: RoomQuotaEnforcerLike;
 }
 
 export interface ActiveRoomSummary {
@@ -70,6 +93,7 @@ type SessionState = {
     logicalRoomId: string;
     actor: string;
     auth: AuthContext;
+    binary: boolean;
     unsubscribe: () => void;
     left: boolean;
 };
@@ -87,8 +111,9 @@ export class WsRoomHandler {
     private readonly presenceLimiter?: TokenBucketRateLimiter;
     private readonly payloadLimits?: Partial<PayloadLimits>;
     private readonly maxFrameBytes: number;
-    private readonly meter?: UsageMeter;
-    private readonly quota?: QuotaEnforcer;
+    private readonly allowBinary: boolean;
+    private readonly meter?: RoomUsageMeterLike;
+    private readonly quota?: RoomQuotaEnforcerLike;
     private readonly activeSessions = new Map<MessageSocket, SessionState | null>();
 
     constructor(options: WsRoomHandlerOptions) {
@@ -99,6 +124,7 @@ export class WsRoomHandler {
         this.presenceLimiter = options.presenceLimiter;
         this.payloadLimits = options.payloadLimits;
         this.maxFrameBytes = options.maxFrameBytes ?? 512 * 1024;
+        this.allowBinary = options.allowBinary !== false;
         this.meter = options.meter;
         this.quota = options.quota;
     }
@@ -145,13 +171,18 @@ export class WsRoomHandler {
     attach(socket: MessageSocket): () => void {
         this.activeSessions.set(socket, null);
         let session: SessionState | null = null;
+        let binaryWire = false;
         let closed = false;
         let queue: Promise<void> = Promise.resolve();
 
         const sendFrame = (frame: WsServerFrame): void => {
             if (closed || socket.readyState !== SOCKET_READY_STATE.OPEN) return;
             try {
-                socket.send(JSON.stringify(frame));
+                if (binaryWire) {
+                    sendSocketPayload(socket, encodeBinaryWsServerFrame(frame));
+                } else {
+                    socket.send(JSON.stringify(frame));
+                }
             } catch {
                 // Socket write errors are handled by close cleanup.
             }
@@ -168,15 +199,16 @@ export class WsRoomHandler {
                 this.meter?.recordConnectionClose(current.auth.tenantId ?? "default", current.auth.projectId ?? "default");
                 if (!current.left) {
                     current.left = true;
-                    void this.store.open(current.docId).then(hub => {
-                        hub.disconnect(current.actor);
-                        hub.leave(current.actor);
-                    }).catch(() => undefined);
+                    const openHub = this.store.peek(current.docId);
+                    if (openHub) {
+                        openHub.disconnect(current.actor);
+                        openHub.leave(current.actor);
+                    }
                 }
             }
         };
 
-        const handleFrame = async (frame: WsClientFrame): Promise<void> => {
+        const handleFrame = async (frame: WsClientFrame, inboundWasBinary: boolean): Promise<void> => {
             if (closed) return;
 
             if (frame.type === "ping") {
@@ -242,7 +274,16 @@ export class WsRoomHandler {
                 }
 
                 const effectiveDocId = auth.scopedDocId ?? frame.docId;
-                const hub = await this.store.open(effectiveDocId, this.hubOptions?.(effectiveDocId));
+                let hub;
+                try {
+                    hub = await this.store.open(effectiveDocId, this.hubOptions?.(effectiveDocId));
+                } catch (error) {
+                    this.sendError(sendFrame, error);
+                    if (error instanceof RoomFencingError) {
+                        socket.close(4009, "room_fenced");
+                    }
+                    return;
+                }
                 if (closed) return;
 
                 if (frame.schemaVersion && hub.schemaVersion && frame.schemaVersion !== hub.schemaVersion) {
@@ -256,9 +297,23 @@ export class WsRoomHandler {
                     return;
                 }
 
+                const wantsBinary =
+                    this.allowBinary &&
+                    (inboundWasBinary || Boolean(frame.capabilities?.includes(BINARY_WIRE_CAPABILITY)));
+                binaryWire = wantsBinary;
+
                 hub.connect(frame.actor, frame.since);
-                const hello = hub.hello(frame.since, frame.epoch);
-                const backlog = hello.type === "hello" && hello.snapshot === null
+                const rawHello = hub.hello(frame.since, frame.epoch);
+                const hello: ServerEvent =
+                    rawHello.type === "hello" && binaryWire
+                        ? {
+                            ...rawHello,
+                            capabilities: rawHello.capabilities?.includes(BINARY_WIRE_CAPABILITY)
+                                ? [...rawHello.capabilities]
+                                : [...(rawHello.capabilities ?? []), BINARY_WIRE_CAPABILITY],
+                        }
+                        : rawHello;
+                const backlog = rawHello.type === "hello" && rawHello.snapshot === null
                     ? hub.since(frame.since)
                     : [];
 
@@ -271,6 +326,7 @@ export class WsRoomHandler {
                     logicalRoomId: frame.docId,
                     actor: frame.actor,
                     auth,
+                    binary: binaryWire,
                     unsubscribe,
                     left: false,
                 };
@@ -317,6 +373,9 @@ export class WsRoomHandler {
                     sendFrame({type: "ok", requestId: frame.requestId});
                 } catch (error) {
                     this.sendError(sendFrame, error, frame.requestId);
+                    if (error instanceof RoomFencingError) {
+                        socket.close(4009, "room_fenced");
+                    }
                 }
                 return;
             }
@@ -330,6 +389,9 @@ export class WsRoomHandler {
                     sendFrame({type: "ok", requestId: frame.requestId});
                 } catch (error) {
                     this.sendError(sendFrame, error, frame.requestId);
+                    if (error instanceof RoomFencingError) {
+                        socket.close(4009, "room_fenced");
+                    }
                 }
                 return;
             }
@@ -342,6 +404,9 @@ export class WsRoomHandler {
                     hub.setPresence(frame.presence);
                 } catch (error) {
                     this.sendError(sendFrame, error);
+                    if (error instanceof RoomFencingError) {
+                        socket.close(4009, "room_fenced");
+                    }
                 }
                 return;
             }
@@ -352,14 +417,17 @@ export class WsRoomHandler {
                     return;
                 }
                 session.left = true;
-                const hub = await this.store.open(session.docId);
-                hub.disconnect(session.actor);
-                hub.leave(session.actor);
+                const hub = this.store.peek(session.docId);
+                if (hub) {
+                    hub.disconnect(session.actor);
+                    hub.leave(session.actor);
+                }
             }
         };
 
         socket.onmessage = event => {
-            if (typeof event.data === "string" && UTF8_ENCODER.encode(event.data).byteLength > this.maxFrameBytes) {
+            const byteLen = payloadByteLength(event.data);
+            if (byteLen > this.maxFrameBytes) {
                 sendFrame({
                     type: "error",
                     status: 413,
@@ -368,12 +436,13 @@ export class WsRoomHandler {
                 });
                 return;
             }
-            const frame = parseWsClientFrame(event.data);
+            const inboundWasBinary = isBinaryBuffer(event.data);
+            const frame = parseWsClientFrame(event.data, {maxByteLength: this.maxFrameBytes});
             if (!frame) {
                 sendFrame({type: "error", status: 400, code: "invalid_frame", message: "Malformed client frame"});
                 return;
             }
-            queue = queue.then(() => handleFrame(frame)).catch(error => {
+            queue = queue.then(() => handleFrame(frame, inboundWasBinary)).catch(error => {
                 this.sendError(sendFrame, error);
             });
         };
@@ -398,6 +467,16 @@ export class WsRoomHandler {
                 code: error.code,
                 message: error.message,
                 ...(error.retryAfterSec !== undefined ? {retryAfterSec: error.retryAfterSec} : {}),
+            });
+            return;
+        }
+        if (error instanceof RoomFencingError) {
+            sendFrame({
+                type: "error",
+                ...(requestId ? {requestId} : {}),
+                status: error.status,
+                code: error.code,
+                message: error.message,
             });
             return;
         }

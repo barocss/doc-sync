@@ -1,11 +1,11 @@
+import type {ActiveRoomSummary} from "../../../packages/doc-sync/src/server/index.ts";
 import type {
-    ActiveRoomSummary,
     AgentRunRecord,
     AgentRunSummary,
     QuotaStatus,
     UsageRollupBucket,
     WebhookDeliveryRecord,
-} from "../../../packages/doc-sync/src/server/index.ts";
+} from "../../../packages/doc-sync-cloud/src/index.ts";
 
 export interface DeskOverviewTenant {
     tenantId: string;

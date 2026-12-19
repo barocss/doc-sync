@@ -1,4 +1,5 @@
 import type {WidgetAnchorRange, WidgetLease, WidgetProposal, WidgetVersion} from "./controller.ts";
+import {isTokenExpiringSoon} from "./controller.ts";
 
 export interface DocSyncAiRun {
     id: string;
@@ -58,8 +59,10 @@ export class DocSyncAiClient {
         this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     }
 
-    async resolveToken(): Promise<string> {
-        if (this.activeToken) return this.activeToken;
+    async resolveToken(forceRefresh = false): Promise<string> {
+        if (!forceRefresh && this.activeToken && (!this.authEndpoint || !isTokenExpiringSoon(this.activeToken))) {
+            return this.activeToken;
+        }
         if (this.authEndpoint) {
             const res = await this.fetchImpl(this.authEndpoint, {
                 method: "POST",
@@ -72,7 +75,7 @@ export class DocSyncAiClient {
             this.activeToken = data.token;
             return data.token;
         }
-        return "";
+        return this.activeToken ?? "";
     }
 
     async askAi(
@@ -168,11 +171,18 @@ export class DocSyncAiClient {
     }
 
     async releaseLease(leaseId: string): Promise<boolean> {
-        const headers = await this.headers();
-        const res = await this.fetchImpl(
+        let headers = await this.headers();
+        let res = await this.fetchImpl(
             `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/leases/${encodeURIComponent(leaseId)}`,
             {method: "DELETE", headers},
         );
+        if (res.status === 401 && this.authEndpoint) {
+            headers = await this.headers(false, true);
+            res = await this.fetchImpl(
+                `${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/leases/${encodeURIComponent(leaseId)}`,
+                {method: "DELETE", headers},
+            );
+        }
         return res.ok;
     }
 
@@ -183,15 +193,21 @@ export class DocSyncAiClient {
         return data.versions;
     }
 
-    async createVersion(text: string, label?: string): Promise<WidgetVersion> {
+    async createVersion(text: string, label?: string, model?: Record<string, unknown> | null): Promise<WidgetVersion> {
         const data = await this.request<{version: WidgetVersion}>(`/v1/rooms/${encodeURIComponent(this.roomId)}/versions`, {
             method: "POST",
-            body: {text, label, author: this.actor},
+            body: {text, label, ...(model !== undefined ? {model} : {}), author: this.actor},
         });
         return data.version;
     }
 
-    async restoreVersion(versionId: string): Promise<{version: WidgetVersion; restoredText: string}> {
+    async restoreVersion(versionId: string): Promise<{
+        version: WidgetVersion;
+        restoredText: string;
+        restoredModel?: Record<string, unknown> | null;
+        appliedOnServer?: boolean;
+        opCount?: number;
+    }> {
         return this.request(
             `/v1/rooms/${encodeURIComponent(this.roomId)}/versions/${encodeURIComponent(versionId)}/restore`,
             {method: "POST", body: {}},
@@ -247,22 +263,30 @@ export class DocSyncAiClient {
         return () => es.close();
     }
 
-    private async headers(json = false): Promise<Record<string, string>> {
+    private async headers(json = false, forceRefresh = false): Promise<Record<string, string>> {
         const h: Record<string, string> = {};
         if (json) h["content-type"] = "application/json";
-        const token = await this.resolveToken();
+        const token = await this.resolveToken(forceRefresh);
         if (token) h.authorization = `Bearer ${token}`;
         return h;
     }
 
     private async request<T>(path: string, init?: {method?: string; body?: unknown}): Promise<T> {
         const hasBody = init?.body !== undefined;
-        const headers = await this.headers(hasBody);
-        const res = await this.fetchImpl(`${this.serverUrl}${path}`, {
+        let headers = await this.headers(hasBody);
+        let res = await this.fetchImpl(`${this.serverUrl}${path}`, {
             method: init?.method ?? "GET",
             headers,
             ...(hasBody ? {body: JSON.stringify(init.body)} : {}),
         });
+        if (res.status === 401 && this.authEndpoint) {
+            headers = await this.headers(hasBody, true);
+            res = await this.fetchImpl(`${this.serverUrl}${path}`, {
+                method: init?.method ?? "GET",
+                headers,
+                ...(hasBody ? {body: JSON.stringify(init.body)} : {}),
+            });
+        }
         const data = (await res.json().catch(() => ({}))) as {message?: string} & T;
         if (!res.ok) {
             throw new Error(data.message ?? `DocSyncAiClient request failed (${res.status})`);

@@ -61,7 +61,7 @@ export interface WidgetProposal {
     proposedText: string;
     rationale: string;
     confidence: number | null;
-    status: "pending" | "accepted" | "rejected" | "superseded";
+    status: "pending" | "accepted" | "rejected" | "superseded" | "reverted";
     createdAt: number;
     reviewedBy: string | null;
 }
@@ -80,6 +80,8 @@ export interface WidgetVersion {
     roomId: string;
     label: string;
     text: string;
+    model?: Record<string, unknown> | null;
+    schemaVersion?: string | null;
     author: string;
     isAgent: boolean;
     proposalId: string | null;
@@ -145,6 +147,25 @@ function pickColor(actor: string): string {
         hash = (hash * 31 + actor.charCodeAt(i)) >>> 0;
     }
     return PEER_PALETTE[hash % PEER_PALETTE.length];
+}
+
+/**
+ * Check whether a JWT token is missing, expired, or expiring within `skewSec` seconds.
+ * Non-JWT static/opaque tokens without a 3-segment structure return `false`.
+ */
+export function isTokenExpiringSoon(token: string | undefined, skewSec = 30, nowMs = Date.now()): boolean {
+    if (!token) return true;
+    const parts = token.split(".");
+    if (parts.length !== 3) return false;
+    try {
+        const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+        const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+        const json = JSON.parse(atob(padded)) as {exp?: unknown};
+        if (typeof json.exp !== "number" || !Number.isFinite(json.exp)) return false;
+        return nowMs / 1000 >= json.exp - skewSec;
+    } catch {
+        return false;
+    }
 }
 
 function toWebSocketUrl(serverUrl: string): string {
@@ -539,7 +560,7 @@ export class DocSyncWidgetController {
     }
 
     /** Fetch AI edit proposals for this room. */
-    async refreshProposals(status?: "pending" | "accepted" | "rejected"): Promise<WidgetProposal[]> {
+    async refreshProposals(status?: "pending" | "accepted" | "rejected" | "reverted"): Promise<WidgetProposal[]> {
         if (!this.serverUrl) return this.state.proposals;
         const headers = await this.buildAuthHeaders();
         const query = status ? `?status=${encodeURIComponent(status)}` : "";
@@ -677,14 +698,15 @@ export class DocSyncWidgetController {
         return data.versions;
     }
 
-    /** Save a named time-travel snapshot of the current CRDT document text. */
+    /** Save a named time-travel snapshot of the current CRDT document model and text. */
     async createVersion(label?: string): Promise<WidgetVersion> {
         if (!this.serverUrl) throw new Error("Versions API requires serverUrl");
         const headers = await this.buildAuthHeaders(true);
+        const model = this.client ? this.client.model() : null;
         const res = await this.fetchImpl(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/versions`, {
             method: "POST",
             headers,
-            body: JSON.stringify({label, text: this.state.text, author: this.actor}),
+            body: JSON.stringify({label, text: this.state.text, model, author: this.actor}),
         });
         if (!res.ok) throw new Error(`Failed to save version snapshot (${res.status})`);
         const data = (await res.json()) as {version: WidgetVersion};
@@ -693,7 +715,7 @@ export class DocSyncWidgetController {
         return data.version;
     }
 
-    /** Restore a saved version snapshot and atomically sync the restored text to all peers. */
+    /** Restore a saved version snapshot (rich CRDT model on server when available, else plain-text diff fallback). */
     async restoreVersion(versionId: string): Promise<WidgetVersion> {
         if (!this.serverUrl) throw new Error("Versions API requires serverUrl");
         const headers = await this.buildAuthHeaders(true);
@@ -702,8 +724,8 @@ export class DocSyncWidgetController {
             {method: "POST", headers, body: JSON.stringify({})},
         );
         if (!res.ok) throw new Error(`Failed to restore version (${res.status})`);
-        const data = (await res.json()) as {version: WidgetVersion; restoredText: string};
-        if (data.restoredText !== this.state.text) {
+        const data = (await res.json()) as {version: WidgetVersion; restoredText: string; appliedOnServer?: boolean};
+        if (!data.appliedOnServer && data.restoredText !== this.state.text) {
             this.applyTextDiff(data.restoredText);
         }
         return data.version;
@@ -783,7 +805,10 @@ export class DocSyncWidgetController {
     private async startEventStream(): Promise<void> {
         if (typeof EventSource === "undefined" || !this.serverUrl) return;
         this.stopEventStream();
-        const token = this.activeToken || (this.authEndpoint || this.staticToken ? await this.resolveToken().catch(() => "") : "");
+        const needsRefresh = Boolean(this.authEndpoint) && isTokenExpiringSoon(this.activeToken);
+        const token = !needsRefresh && this.activeToken
+            ? this.activeToken
+            : (this.authEndpoint || this.staticToken ? await this.resolveToken().catch(() => "") : "");
         const qs = token ? `?token=${encodeURIComponent(token)}` : "";
         const es = new EventSource(`${this.serverUrl}/v1/rooms/${encodeURIComponent(this.roomId)}/events${qs}`);
         const eventTypes = [
@@ -821,7 +846,10 @@ export class DocSyncWidgetController {
     private async buildAuthHeaders(json = false): Promise<Record<string, string>> {
         const headers: Record<string, string> = {};
         if (json) headers["content-type"] = "application/json";
-        const token = this.activeToken || (this.authEndpoint || this.staticToken ? await this.resolveToken() : "");
+        const needsRefresh = Boolean(this.authEndpoint) && isTokenExpiringSoon(this.activeToken);
+        const token = !needsRefresh && this.activeToken
+            ? this.activeToken
+            : (this.authEndpoint || this.staticToken ? await this.resolveToken() : "");
         if (token) {
             headers.authorization = `Bearer ${token}`;
         }

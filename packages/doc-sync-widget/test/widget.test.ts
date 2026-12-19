@@ -374,6 +374,77 @@ test("Cloud server serves standalone single-file CDN bundle (/cdn/v1/doc-sync-wi
         const html = await landingRes.text();
         assert.equal(html.includes("/cdn/v1/doc-sync-widget.js"), true);
         assert.equal(html.includes("DocSync Cloud"), true);
+
+        const playgroundRes = await fetch(`${bound.url}/`);
+        assert.equal(playgroundRes.status, 200);
+        const playgroundHtml = await playgroundRes.text();
+        assert.equal(playgroundHtml.includes("client.subscribe("), true);
+        assert.equal(playgroundHtml.includes('client.on("change"'), false);
+    } finally {
+        await app.close();
+    }
+});
+
+test("DocSyncAiClient and isTokenExpiringSoon automatically refresh expired Room JWTs and filter reverted proposals", async () => {
+    const app = await createCloudServer({
+        jwtSecret: "jwt-refresh-test-secret",
+        apiKeys: [{key: "sk_live_refresh", tenantId: "acme", projectId: "refresh-proj"}],
+    });
+    const bound = await app.listen(0, "127.0.0.1");
+
+    let authCalls = 0;
+    const shortLivedToken = [
+        btoa(JSON.stringify({alg: "HS256", typ: "JWT"})).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+        btoa(JSON.stringify({sub: "alice", exp: Math.floor(Date.now() / 1000) + 5})).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+        "forged-or-expiring",
+    ].join(".");
+
+    const delegatedFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://host.local/api/docsync-token") {
+            authCalls += 1;
+            if (authCalls === 1) {
+                return new Response(JSON.stringify({token: shortLivedToken}), {
+                    status: 200,
+                    headers: {"content-type": "application/json"},
+                });
+            }
+            const payload = JSON.parse(String(init?.body ?? "{}")) as {roomId: string; actor: string};
+            return fetch(`${bound.url}/v1/rooms/${encodeURIComponent(payload.roomId)}/authorize`, {
+                method: "POST",
+                headers: {"content-type": "application/json", authorization: "Bearer sk_live_refresh"},
+                body: JSON.stringify({actor: payload.actor, roles: ["read", "write"]}),
+            });
+        }
+        return fetch(input, init);
+    };
+
+    const ai = createDocSyncAiClient({
+        serverUrl: bound.url,
+        roomId: "jwt-refresh-room",
+        actor: "alice",
+        authEndpoint: "https://host.local/api/docsync-token",
+        fetchImpl: delegatedFetch,
+    });
+
+    try {
+        // First resolve gets the expiring (<30s left) token; next API call detects expiry and refreshes automatically!
+        await ai.resolveToken();
+        assert.equal(authCalls, 1);
+
+        const asked = await ai.askAi("Draft intro", {originalText: "v1"});
+        assert.equal(authCalls, 2);
+        await ai.acceptProposal(asked.proposal.id, "Approve");
+        await ai.revertProposal(asked.proposal.id, "Revert");
+
+        // Fresh 900s token is reused without extra authEndpoint calls
+        const revertedList = await ai.listProposals("reverted");
+        assert.equal(authCalls, 2);
+        assert.equal(revertedList.length, 1);
+        assert.equal(revertedList[0].status, "reverted");
+
+        const pendingList = await ai.listProposals("pending");
+        assert.equal(pendingList.length, 0);
     } finally {
         await app.close();
     }

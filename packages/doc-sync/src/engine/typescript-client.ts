@@ -1,11 +1,11 @@
 import {Doc, MAIN} from "../crdt/doc.ts";
-import type {Op, Snapshot} from "../crdt/doc.ts";
+import type {DocOptions, Op, Snapshot} from "../crdt/doc.ts";
 import {pathAt, posOfPath, resolvePath, withPathMemo} from "../crdt/edit.ts";
 import {deleteRange} from "../crdt/commands.ts";
 import {isFieldSpec} from "../crdt/fields.ts";
 import {History} from "../crdt/history.ts";
 import type {RecordOptions} from "../crdt/history.ts";
-import {applyEdits, diffModels, runsToUnits, canonMarks} from "../crdt/model.ts";
+import {applyEdits, diffModels, runsToChunks, canonMarks} from "../crdt/model.ts";
 import type {EditOp, ModelPath, NodeJSON, Run} from "../crdt/model.ts";
 import {attrValueOk} from "../crdt/schema.ts";
 import type {Schema} from "../crdt/schema.ts";
@@ -88,10 +88,12 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
     private readonly sessions = new Set<EngineInputSession>();
     private guardWrapper: (() => void) | null = null;
     private readonly actor: string;
-    constructor(actor: string, schema: Schema) {
+    private readonly docOptions: DocOptions;
+    constructor(actor: string, schema: Schema, options: DocOptions = {}) {
         this.actor = actor;
         if (typeof actor !== "string") throw new Error("Invalid engine actor");
-        this.definition = ownSchema(schema); this.doc = new Doc(actor, this.definition);
+        this.docOptions = {runCompression: options.runCompression === true};
+        this.definition = ownSchema(schema); this.doc = new Doc(actor, this.definition, this.docOptions);
     }
     private alive(): void { if (this.disposed) throw new Error("Engine is disposed"); }
     identity() { this.alive(); return {engine: ENGINE, contractVersion: ENGINE_CONTRACT_VERSION, actor: this.actor, schemaVersion: schemaVersion(this.definition), capabilities: [...CAPABILITIES]}; }
@@ -119,7 +121,7 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
     typescriptHistory() { this.alive(); return this.history; }
     replaceTypeScriptDocument(doc: Doc): void { this.alive(); this.doc = doc; this.generation = ++nextGeneration; this.guardWrapper = null; this.attach(); }
     replaceTypeScriptHistory(history: History): void { this.alive(); this.history = history; }
-    private clone(doc = this.doc): Doc { return Doc.fromSnapshot(this.actor, doc.snapshot(), doc.schema); }
+    private clone(doc = this.doc): Doc { return Doc.fromSnapshot(this.actor, doc.snapshot(), doc.schema, {runCompression: doc.runCompression}); }
     private inspect<T>(doc: Doc, read: (view: Doc) => T): T {
         const result = doc.inspectStored(read);
         return result.needsProjection ? doc.withReadProjection(read) : result.value as T;
@@ -147,14 +149,14 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
             if (typeof edit.content === "string") allocation = edit.content.length;
             else {
                 if (!Array.isArray(edit.content) || edit.content.some(run => !("text" in run) || typeof run.text !== "string" || !run.marks || typeof run.marks !== "object")) return false;
-                const units = runsToUnits(this.definition, edit.content as Run[]);
+                const units = runsToChunks(this.definition, edit.content as Run[]);
                 for (const unit of units) { if (!("ch" in unit)) return false; canonMarks(this.definition, unit.marks); allocation += unit.ch.length; }
             }
         } else if (edit.op === "delete") {
-            if (!Number.isSafeInteger(edit.count) || edit.count < 0 || edit.count > block.chars.length - pos.o) return false;
+            if (!Number.isSafeInteger(edit.count) || edit.count < 0 || edit.count > block.text.length - pos.o) return false;
             allocation = 1;
         } else if (edit.op === "update") {
-            if (!Number.isSafeInteger(edit.length) || edit.length! < 0 || edit.length! > block.chars.length - pos.o ||
+            if (!Number.isSafeInteger(edit.length) || edit.length! < 0 || edit.length! > block.text.length - pos.o ||
                 !edit.attrs || typeof edit.attrs !== "object" || Array.isArray(edit.attrs)) return false;
             const schema = doc.schema ?? this.definition, entries = Object.entries(edit.attrs);
             for (const [key, value] of entries) {
@@ -194,7 +196,7 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
                 if (!physical(block) || !read.takesText(block.type)) return false;
                 const source = schema.nodes[block.type];
                 if (source?.shape !== "text") return false;
-                const type = pos.o === block.chars.length && source.next ? source.next : block.type;
+                const type = pos.o === block.text.length && source.next ? source.next : block.type;
                 const target = schema.nodes[type];
                 if (target?.shape !== "text" || !root.children.includes(type)) return false;
                 for (const [key, spec] of Object.entries(target.attrs ?? {})) {
@@ -325,7 +327,7 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
     allocationFloor() { this.alive(); return this.doc.clock.lamport; }
     prepareSnapshot(snapshot: Snapshot, schema = this.definition): EnginePreparedDocument {
         this.alive(); const definition = schema === this.definition ? schema : ownSchema(schema);
-        const value = {} as EnginePreparedDocument; this.prepared.set(value, {doc: Doc.fromSnapshot(this.actor, copy(snapshot), definition), schema: definition}); return value;
+        const value = {} as EnginePreparedDocument; this.prepared.set(value, {doc: Doc.fromSnapshot(this.actor, copy(snapshot), definition, this.docOptions), schema: definition}); return value;
     }
     private document(value: EnginePreparedDocument): Prepared { this.alive(); const state = this.prepared.get(value); if (!state) throw new Error("Foreign or consumed prepared document"); return state; }
     replayPrepared(value: EnginePreparedDocument, writer: string, ops: Op[]): void { const {doc} = this.document(value); this.validateWire(doc, writer, ops).forEach(op => doc.apply(op)); }
@@ -342,14 +344,14 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
         if (value.format !== "doc-sync-typescript-checkpoint-v1" || value.identity?.engine !== ENGINE || value.identity.contractVersion !== ENGINE_CONTRACT_VERSION || value.identity.actor !== this.actor || value.identity.schemaVersion !== schemaVersion(this.definition)) invalid("engine, actor or schema mismatch");
         if (!Array.isArray(value.identity.capabilities) || value.identity.capabilities.length !== CAPABILITIES.length || CAPABILITIES.some(capability => !value.identity.capabilities.includes(capability))) invalid("capabilities mismatch");
         if (!Number.isSafeInteger(value.revision) || value.revision < 0) invalid("revision");
-        const doc = Doc.fromSnapshot(this.actor, value.document as Snapshot, this.definition), history = History.fromSnapshot(value.history);
+        const doc = Doc.fromSnapshot(this.actor, value.document as Snapshot, this.definition, this.docOptions), history = History.fromSnapshot(value.history);
         validateCheckpointDocument(doc, history.snapshot(), value.document as Snapshot, this.actor, invalid);
         const handle = {} as EnginePreparedState; this.states.set(handle, {doc, history, schema: this.definition}); return handle;
     }
     installCheckpoint(value: EnginePreparedState): void { this.alive(); const state = this.states.get(value); if (!state) throw new Error("Foreign or consumed prepared state"); this.replaceTypeScriptDocument(state.doc); this.history = state.history; this.states.delete(value); }
-    previewSchema(next: Schema): NodeJSON { this.alive(); assertCompatibleSchema(this.definition, next); return Doc.fromSnapshot(this.actor, this.doc.snapshot(), next).toJSON(); }
+    previewSchema(next: Schema): NodeJSON { this.alive(); assertCompatibleSchema(this.definition, next); return Doc.fromSnapshot(this.actor, this.doc.snapshot(), next, this.docOptions).toJSON(); }
     upgradeSchema(next: Schema): void { this.alive(); assertCompatibleSchema(this.definition, next); const prepared = this.prepareSnapshot(this.snapshot(), next); this.installPrepared(prepared); }
-    reset(): void { this.alive(); this.replaceTypeScriptDocument(new Doc(this.actor, this.definition)); this.history.clear(); }
+    reset(): void { this.alive(); this.replaceTypeScriptDocument(new Doc(this.actor, this.definition, this.docOptions)); this.history.clear(); }
     beginEvents(ops?: Op[]): EngineEventCapture {
         this.alive();
         // Prove the complete copied batch before any scoped read can materialize
@@ -387,7 +389,7 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
         const current = () => { live.alive(); session.reserveClock(); return draft ?? live; };
         const session: EngineInputSession & {typescriptDocument(): Doc} = {
             get active() { return draft !== null; },
-            begin() { live.assertEditing(); if (draft) return; draft = new TypeScriptClientEngine(live.actor, live.definition); draft.replaceTypeScriptDocument(live.clone()); draft.setEditHooks({guard: () => live.assertEditing(), listener: null}); pending = []; live.sessions.add(session); },
+            begin() { live.assertEditing(); if (draft) return; draft = new TypeScriptClientEngine(live.actor, live.definition, live.docOptions); draft.replaceTypeScriptDocument(live.clone()); draft.setEditHooks({guard: () => live.assertEditing(), listener: null}); pending = []; live.sessions.add(session); },
             reserveClock() { live.alive(); if (draft) { const floor = Math.max(live.doc.clock.lamport, draft.doc.clock.lamport); live.doc.clock.lamport = floor; draft.doc.clock.lamport = floor; } },
             stamp: () => current().stamp(), model: () => current().model(),
             apply: (edits, options) => { if (draft) live.assertEditing(); return current().apply(edits, options); },
@@ -404,4 +406,6 @@ class TypeScriptClientEngine implements ClientEngine, TypeScriptClientCompatibil
     }
     dispose(): void { if (this.disposed) return; for (const session of this.sessions) session.cancel(); this.sessions.clear(); this.disposed = true; }
 }
-export const typescriptClientEngineFactory: ClientEngineFactory = Object.freeze({engine: ENGINE, contractVersion: ENGINE_CONTRACT_VERSION, create: (actor: string, schema: Schema): ClientEngine => new TypeScriptClientEngine(actor, schema)});
+export const createTypeScriptClientEngineFactory = (options: DocOptions = {}): ClientEngineFactory =>
+    Object.freeze({engine: ENGINE, contractVersion: ENGINE_CONTRACT_VERSION, create: (actor: string, schema: Schema): ClientEngine => new TypeScriptClientEngine(actor, schema, options)});
+export const typescriptClientEngineFactory: ClientEngineFactory = createTypeScriptClientEngineFactory();

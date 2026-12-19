@@ -1,4 +1,4 @@
-import type {SqlExecutor} from "./postgres-storage.ts";
+import type {SqlExecutor} from "@barocss/doc-sync/server";
 
 export type AgentRunStatus =
     | "queued"

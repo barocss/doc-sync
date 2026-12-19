@@ -13,7 +13,7 @@ const output = join(root, 'output/binding-packages');
 mkdirSync(output, {recursive: true});
 const temp = mkdtempSync(join(tmpdir(), 'doc-sync-pack-'));
 const cache = process.env.DOC_SYNC_NPM_CACHE ?? '/tmp/doc-sync-binding-npm-cache';
-const names = ['doc-sync', 'doc-sync-prosemirror', 'doc-sync-slate', 'doc-sync-lexical', 'doc-sync-tiptap', 'doc-sync-presence-ui', 'doc-sync-presence-react', 'doc-sync-presence-vue', 'doc-sync-presence-svelte', 'doc-sync-presence-solid', 'doc-sync-widget'];
+const names = ['doc-sync', 'doc-sync-cloud', 'doc-sync-prosemirror', 'doc-sync-slate', 'doc-sync-lexical', 'doc-sync-tiptap', 'doc-sync-presence-ui', 'doc-sync-presence-react', 'doc-sync-presence-vue', 'doc-sync-presence-svelte', 'doc-sync-presence-solid', 'doc-sync-widget'];
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const run = (cmd, args, cwd = root) => execFileSync(cmd, args, {cwd, encoding: 'utf8', env: {...process.env, NODE_PATH: '', NODE_OPTIONS: '', npm_config_cache: cache}, maxBuffer: 16 * 1024 * 1024});
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -337,6 +337,31 @@ const store=core.createPresenceStore({actor:'packed'});store.updateLocal({activi
     for (const unrelated of ['prosemirror-model','slate','lexical',...['react','vue','svelte','solid-js'].filter(peer=>!peers.includes(peer))]) assert(!existsSync(join(directory,'node_modules',unrelated)), `${name} installed unrelated ${unrelated}`);
     cases.push({name,status:'PASS',directory,types:'PASS',ssrImport:'PASS',unrelatedPeersAbsent:true});
 }
+
+const cloudConsumer = consumer('doc-sync-cloud', ['doc-sync', 'doc-sync-cloud']);
+script(cloudConsumer, `import assert from 'node:assert/strict';
+import {DurableHubStore, MemoryStorageAdapter, WsRoomHandler} from '@barocss/doc-sync/server';
+import {MemoryVersionStore, QuotaEnforcer, UsageMeter, createJwtAuthenticator, signRoomJwt} from '@barocss/doc-sync-cloud';
+const meter = new UsageMeter();
+const quota = new QuotaEnforcer({defaultPlan: 'pro', meter});
+const handler = new WsRoomHandler({store: new DurableHubStore(new MemoryStorageAdapter()), authenticator: createJwtAuthenticator({secret: 'pack-test-secret'}), meter, quota});
+assert.equal(handler.connectionCount, 0);
+const versions = new MemoryVersionStore();
+const v = await versions.createVersion({roomId: 'r1', author: 'alice', model: {type: 'document', children: [{type: 'paragraph', runs: [{text: 'rich'}]}]}});
+assert.equal(v.text, 'rich');
+const signed = await signRoomJwt({secret: 'pack-test-secret', actor: 'alice', tenantId: 'acme', projectId: 'docs', roomId: 'r1', roles: ['read', 'write']});
+assert.ok(signed.token);
+`);
+types(cloudConsumer, `import {DurableHubStore, MemoryStorageAdapter, WsRoomHandler} from '@barocss/doc-sync/server';
+import {MemoryVersionStore, QuotaEnforcer, UsageMeter, createJwtAuthenticator, type VersionRecord} from '@barocss/doc-sync-cloud';
+const meter = new UsageMeter();
+const quota = new QuotaEnforcer({meter});
+const handler = new WsRoomHandler({store: new DurableHubStore(new MemoryStorageAdapter()), authenticator: createJwtAuthenticator({secret: 's'}), meter, quota});
+const versions = new MemoryVersionStore();
+const checkVersion = (v: VersionRecord) => [v.model, v.checkpoint, v.schemaVersion];
+void [handler, versions, checkVersion];`);
+for (const unrelated of ['prosemirror-model','slate','lexical','react','vue','svelte','solid-js']) assert(!existsSync(join(cloudConsumer,'node_modules',unrelated)), `doc-sync-cloud installed unrelated ${unrelated}`);
+cases.push({name:'doc-sync-cloud',status:'PASS',directory:cloudConsumer,types:'PASS',unrelatedPeersAbsent:true});
 
 const widgetConsumer = consumer('doc-sync-widget', ['doc-sync', 'doc-sync-widget']);
 script(widgetConsumer, `import assert from 'node:assert/strict';

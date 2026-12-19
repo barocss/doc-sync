@@ -1,14 +1,16 @@
 import * as Y from "yjs";
-import {Doc} from "@barocss/doc-sync";
+import {Doc, decodeBinaryOps, encodeBinaryOps} from "@barocss/doc-sync";
 import type {EditOp, Op, Run, Schema} from "@barocss/doc-sync";
 import type {TraceOp} from "./trace.ts";
 
 /**
  * 측정할 엔진. 모두 같은 꼴로 감싼다 — 로컬 편집 하나 → 전선에 실을 것(payload), 받은 payload 적용, 문단 글, 저장·불러오기.
  *
- *   ours  이 라이브러리. Doc.edit(모델 연산) → 전선 연산(JSON 문자열로 보낸다). 받는 쪽은 Doc.apply
- *   yjs   y-prosemirror 와 같은 꼴 — XmlFragment 안에 paragraph XmlElement, 그 안에 XmlText.
- *         Yjs 에는 나누기가 없어 y-prosemirror 처럼 뒷글을 지우고 새 문단에 다시 넣는다 (합치기도 마찬가지)
+ *   ours          이 라이브러리 기본 모드 (JSON 전선 + 문자 단위 RGA)
+ *   ours-run      Run-Length 블록 분할 RGA + O(1) 문단 경로 캐시 (JSON 전선)
+ *   ours-run-bin  Run-Length 블록 분할 RGA + O(1) 문단 경로 캐시 + DSB1 이진 전선·스냅샷
+ *   yjs           y-prosemirror 와 같은 꼴 — XmlFragment 안에 paragraph XmlElement, 그 안에 XmlText.
+ *                 Yjs 에는 나누기가 없어 y-prosemirror 처럼 뒷글을 지우고 새 문단에 다시 넣는다 (합치기도 마찬가지)
  */
 
 export type Payload = string | Uint8Array;
@@ -79,6 +81,30 @@ class OursReplica implements Replica {
     }
 }
 
+class OursBinaryReplica implements Replica {
+    readonly doc: Doc;
+
+    constructor(doc: Doc) {
+        this.doc = doc;
+    }
+
+    local(op: TraceOp): Payload {
+        return encodeBinaryOps(this.doc.edit([toEdit(op)]).ops);
+    }
+
+    remote(payload: Payload): void {
+        decodeBinaryOps(payload as Uint8Array).forEach(op => this.doc.apply(op));
+    }
+
+    paragraphs(): string[] {
+        return (this.doc.toJSON().children ?? []).map(n => textOf(n.runs));
+    }
+
+    encode(): Payload {
+        return this.doc.toBinary();
+    }
+}
+
 export const ours: Engine = {
     name: "ours",
     create: actor => new OursReplica(new Doc(actor, BENCH_SCHEMA)),
@@ -100,6 +126,52 @@ export const ours: Engine = {
         };
     },
     bytes: payload => Buffer.byteLength(payload as string),
+};
+
+export const oursRun: Engine = {
+    name: "ours-run",
+    create: actor => new OursReplica(new Doc(actor, BENCH_SCHEMA, {runCompression: true})),
+    load: (actor, saved) => new OursReplica(Doc.fromSnapshot(actor, JSON.parse(saved as string), BENCH_SCHEMA, {runCompression: true})),
+    server: () => {
+        const doc = new Doc("server", BENCH_SCHEMA, {runCompression: true});
+
+        return {
+            submit(payload: Payload): void {
+                const ops = JSON.parse(payload as string) as Op[];
+                const problem = doc.check(ops);
+
+                if (problem) {
+                    throw new Error(problem);
+                }
+
+                ops.forEach(op => doc.apply(op));
+            },
+        };
+    },
+    bytes: payload => Buffer.byteLength(payload as string),
+};
+
+export const oursRunBin: Engine = {
+    name: "ours-run-bin",
+    create: actor => new OursBinaryReplica(new Doc(actor, BENCH_SCHEMA, {runCompression: true})),
+    load: (actor, saved) => new OursBinaryReplica(Doc.fromBinary(actor, saved as Uint8Array, BENCH_SCHEMA, {runCompression: true})),
+    server: () => {
+        const doc = new Doc("server", BENCH_SCHEMA, {runCompression: true});
+
+        return {
+            submit(payload: Payload): void {
+                const ops = decodeBinaryOps(payload as Uint8Array);
+                const problem = doc.check(ops);
+
+                if (problem) {
+                    throw new Error(problem);
+                }
+
+                ops.forEach(op => doc.apply(op));
+            },
+        };
+    },
+    bytes: payload => (payload as Uint8Array).byteLength,
 };
 
 class YjsReplica implements Replica {
@@ -195,4 +267,4 @@ export const yjs: Engine = {
     bytes: payload => (payload as Uint8Array).byteLength,
 };
 
-export const ENGINES: Engine[] = [ours, yjs];
+export const ENGINES: Engine[] = [ours, oursRun, oursRunBin, yjs];

@@ -1,5 +1,5 @@
-import {extractBearerToken} from "./guard.ts";
-import type {AgentPolicy, AuthContext, AuthRequest, Authenticator, DocumentRole} from "./guard.ts";
+import {extractBearerToken} from "@barocss/doc-sync/server";
+import type {AgentPolicy, AuthContext, AuthRequest, Authenticator, DocumentRole} from "@barocss/doc-sync/server";
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder();

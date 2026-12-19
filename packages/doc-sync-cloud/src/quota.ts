@@ -1,4 +1,4 @@
-import {GuardError} from "./guard.ts";
+import {GuardError} from "@barocss/doc-sync/server";
 import type {UsageMeter} from "./metering.ts";
 
 export type PlanTier = "free" | "starter" | "pro" | "enterprise";

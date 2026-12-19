@@ -1,6 +1,6 @@
 import type {AuditLogStore} from "./control-plane.ts";
 import {constantTimeEqual} from "./control-plane.ts";
-import {GuardError} from "./guard.ts";
+import {GuardError} from "@barocss/doc-sync/server";
 import type {PlanTier, QuotaEnforcer} from "./quota.ts";
 
 const UTF8_ENCODER = new TextEncoder();

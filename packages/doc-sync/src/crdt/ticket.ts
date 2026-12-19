@@ -49,6 +49,20 @@ export class Clock {
         return {lamport: this.lamport, actor: this.actor};
     }
 
+    /** 연속된 count 개의 Lamport 이름표를 한 번에 할당하고 첫 이름표를 돌려준다 */
+    nextSpan(count = 1): Ticket {
+        if (!Number.isSafeInteger(count) || count < 1) {
+            throw new Error("Clock span must be a positive safe integer");
+        }
+        if (!Number.isSafeInteger(this.lamport) || this.lamport < 0 || this.lamport > Number.MAX_SAFE_INTEGER - count) {
+            throw new Error("Lamport clock exhausted its safe integer range");
+        }
+        const first = this.lamport + 1;
+        this.lamport += count;
+
+        return {lamport: first, actor: this.actor};
+    }
+
     /** 남의 이름표를 보면 시계를 그 뒤로 당긴다 */
     observe(t: Ticket): void {
         this.lamport = Math.max(this.lamport, t.lamport);

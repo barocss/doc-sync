@@ -1,6 +1,6 @@
-import type {Client} from "../client/index.ts";
-import type {Schema} from "../crdt/schema.ts";
-import {WebSocketTransport} from "../sync/ws-transport.ts";
+import {Client} from "@barocss/doc-sync/client";
+import type {Schema} from "@barocss/doc-sync";
+import {WebSocketTransport} from "@barocss/doc-sync/sync";
 import type {SectionLease} from "./agent-leases.ts";
 import type {ProposalOperation, ProposalRecord, ProposalStatus} from "./agent-proposals.ts";
 import type {AgentRunRecord, AgentRunStatus, UpdateAgentRunInput} from "./agent-runs.ts";
@@ -120,7 +120,7 @@ export class AgentParticipant {
             token: this.tokenProvider,
             reconnect: this.reconnect,
         });
-        void import("../client/index.ts").then(({Client}) => {
+        void Promise.resolve().then(() => {
             if (seq !== this.connectSeq) return;
             const client = new Client({
                 schema: this.schema,

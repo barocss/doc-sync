@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {Client} from "../src/client/index.ts";
+import type {SqlExecutor} from "../src/server/index.ts";
 import {
     PLAN_QUOTAS,
     PostgresApiKeyStore,
@@ -14,8 +15,7 @@ import {
     createAgentParticipant,
     signStripeWebhookPayload,
     verifyStripeWebhookSignature,
-} from "../src/server/index.ts";
-import type {SqlExecutor} from "../src/server/index.ts";
+} from "../../doc-sync-cloud/src/index.ts";
 import {WebSocketTransport} from "../src/sync/index.ts";
 import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../../../apps/cloud-server/src/server.ts";
 
@@ -262,6 +262,14 @@ function createMockCollabSql(): SqlExecutor & {ddlCalls: string[]} {
                 subs.set(String(id), {id, tenant_id, project_id, url, secret, events_json, enabled});
                 return {rows: []};
             }
+            if (normalized.startsWith("SELECT id FROM doc_sync_webhook_subscriptions WHERE id = $1")) {
+                const row = subs.get(String(params[0]));
+                return {rows: row ? ([{id: row.id}] as Row[]) : []};
+            }
+            if (normalized.startsWith("DELETE FROM doc_sync_webhook_subscriptions WHERE id = $1")) {
+                subs.delete(String(params[0]));
+                return {rows: []};
+            }
             if (normalized.startsWith("SELECT * FROM doc_sync_webhook_subscriptions")) {
                 const tenantFilter = params[0];
                 return {
@@ -388,6 +396,11 @@ test("PostgresThreadStore and PostgresWebhookOutbox persist threads, comments, r
     const delivered = await outbox.listDeliveries({status: "delivered", tenantId: "acme"});
     assert.equal(delivered.length, 1);
     assert.equal(delivered[0].lastStatusCode, 200);
+
+    // Deleting subscription removes it durably from outbox
+    assert.equal(await outbox.deleteSubscription("sub-1"), true);
+    assert.equal(await outbox.deleteSubscription("sub-1"), false);
+    assert.equal((await outbox.listSubscriptions("acme")).length, 0);
 });
 
 test("AgentParticipant streams CRDT edits live and replies to @mentions in anchor threads", async () => {

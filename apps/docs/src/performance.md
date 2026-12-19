@@ -2,38 +2,49 @@
 
 Measure the layer you need. Core application time, client notification time, and visible editor latency cover different work.
 
-## Head-to-head CRDT comparison (`v0.2.0` vs Yjs & Automerge)
+## v0.3.0 CRDT engine, DSB1 binary codec, and Yjs v13.6.33 comparison
 
-Recorded on **Node.js 22.19.0 / Apple M3 Max (`darwin arm64`)** using
-[`benchmarks/compare-crdt.mjs`](https://github.com/barocss/doc-sync/blob/main/benchmarks/compare-crdt.mjs)
-(receipt: [`benchmarks/results/crdt-comparison-2026-12-10.json`](https://github.com/barocss/doc-sync/blob/main/benchmarks/results/crdt-comparison-2026-12-10.json)):
+`benchmarks/run.ts` measures deterministic multi-paragraph editing traces (`seed=1`, Node.js `v22.23.5`) across four targets:
 
-- `@barocss/doc-sync` `v0.2.0` (TypeScript, 0 runtime dependencies, schema-validated AST, JSON wire format)
-- `yjs` `13.6.33` (JavaScript, `lib0` binary framing)
-- `@automerge/automerge` `3.5.0` (Rust WASM binary, columnar wire format)
+- `ours`: Default 1-item-per-character `Doc` with JSON wire operations and JSON snapshots.
+- `ours-run`: `Doc` with `runCompression: true` (Run-Length Block-Splitting RGA), `O(1)` `LineLayoutCache`, and incremental `split`/`merge` `blockCache` over JSON wire/snapshots.
+- `ours-run-bin`: `Doc` with `runCompression: true`, `O(1)` `LineLayoutCache`, and the `"DSB1"` binary wire (`encodeBinaryOps`) and snapshot (`encodeBinarySnapshot`) codec.
+- `yjs`: Head-to-head comparison against `yjs` `v13.6.33` (`Y.Doc` + `Y.Array<Y.XmlText>` paragraph tree matching the `y-prosemirror` structural representation, binary updates, and `Y.encodeStateAsUpdate`).
 
-| Workload | `@barocss/doc-sync` (`v0.2.0`) | `yjs` `13.6.33` | `@automerge/automerge` `3.5.0` |
-| --- | --- | --- | --- |
-| Sequential 5,000 single-char inserts (p50 / p95) | **`4.88 ms` / `6.69 ms`** (**1.38x faster than Yjs**, **22.7x faster than Automerge**) | `6.72 ms` / `11.71 ms` | `110.55 ms` / `116.56 ms` |
-| 100k-char remote 1-char convergence, incremental apply (p50 / p95) | `0.264 ms` / `2.45 ms` (min `0.180 ms`, wire decode + merge) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
-| 100k-char remote 1-char + full tree read (`toJSON`) (p50 / p95) | **`0.175 ms` / `0.317 ms`** (**121x faster than Automerge**, schema-validated AST) | **`0.031 ms` / `0.299 ms`** | `21.23 ms` / `21.49 ms` |
-| Concurrent 2-actor interleaved edits (200 rounds / 400 ops, p50 / p95) | **`2.51 ms` / `3.19 ms`** (**1.47x faster than Yjs**, **16.8x faster than Automerge**) | `3.68 ms` / `5.14 ms` | `42.10 ms` / `42.98 ms` |
-| 10k-char snapshot (raw / gzip) | `100.2 KB` / `663 B` (JSON) | `10.0 KB` / `142 B` (lib0 binary) | `319 B` / `310 B` (columnar RLE) |
-| 1-char delta wire size | `106 B` (JSON) | `27 B` (lib0 binary) | `107 B` (binary change) |
-| 50k-char steady-state JS heap (avg per doc) | `15.64 MB` (per-char token tree) | `4.1 KB` (coalesced `Y.Text` run) | `101.4 KB` JS heap (+ WASM linear memory) |
-| Browser bundle size (minified / gzip) | `233.3 KB` / **`70.1 KB`** core (`308.9 KB` / **`90.7 KB`** all-in-one Widget CDN) | `93.3 KB` / `28.8 KB` (CRDT primitive only) | `3,644 KB` / **`1,147 KB`** WASM binary alone |
+### 100,031 characters · 625 paragraphs · 41,549 edits
 
-Reproduce locally with `npm run bench:compare`. DocSync optimizes schema-validated AST editing throughput and zero-WASM cold-load footprint, while Yjs retains the lead on 100k mid-paragraph splice latency (`0.031 ms`), per-document heap, and binary wire compactness.
+| Target | Local edit p50 / p95 / total | Remote apply total | Server hub total | `toJSON()` read | Wire bytes/op (1-char) | Snapshot size (save / load) | Live JS heap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v0.1` baseline (archived) | `0.0435 / 0.182 / 10,033.9 ms` | `2,011.4 ms` | `1,999.7 ms` | `46.58 ms` | `107 B (100 B)` | `1,648 KB` (`21.4 / 55.8 ms`) | `35,619 KB` |
+| `ours` (JSON, 1-char items) | `0.0180 / 0.072 / 1,718 ms` | `1,224 ms` | `1,193 ms` | `0.509 ms` | `107 B (100 B)` | `1,610 KB` (`22 / 180 ms`) | `31,271 KB` |
+| `ours-run` (Run-RGA + `O(1)` cache) | `0.0019 / 0.015 / 249 ms` | `65 ms` | `99 ms` | `0.415 ms` | `107 B (100 B)` | `680 KB` (`5.708 / 33 ms`) | `6,515 KB` |
+| `ours-run-bin` (Run-RGA + `DSB1` binary) | `0.0025 / 0.016 / 273 ms` | `52 ms` (`p50 0.0007 ms`) | `92 ms` | `0.390 ms` | `20 B` (`16 B`; `9 B` in WS) | `309 KB` (`10 / 34 ms`) | `6,577 KB` |
+| `yjs` (`v13.6.33`) | `0.0035 / 0.0086 / 194 ms` | `179 ms` (`p50 0.0031 ms`) | `N/A` | `0.930 ms` | `23 B (18 B)` | `283 KB` (`3.935 / 12 ms`) | `3,419 KB` |
 
-## SaaS cloud and multi-agent concurrency load
+### 10,147 characters · 54 paragraphs · 4,261 edits
 
-Measured with `node scripts/bench-saas-load.mjs` against `apps/cloud-server`:
+| Target | Local edit p50 / p95 / total | Remote apply total | Server hub total | `toJSON()` read | Wire bytes/op (1-char) | Snapshot size (save / load) | Live JS heap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ours` | `0.0072 / 0.024 / 63 ms` | `13 ms` | `21 ms` | `0.074 ms` | `105 B (98 B)` | `164 KB` (`3.783 / 24 ms`) | `3,252 KB` |
+| `ours-run` | `0.0034 / 0.0095 / 22 ms` | `7.495 ms` | `13 ms` | `0.058 ms` | `105 B (98 B)` | `67 KB` (`0.642 / 5.433 ms`) | `671 KB` |
+| `ours-run-bin` | `0.0041 / 0.010 / 25 ms` | `8.102 ms` | `9.809 ms` | `0.055 ms` | `19 B (15 B)` | `31 KB` (`1.959 / 5.383 ms`) | `684 KB` |
+| `yjs` (`v13.6.33`) | `0.0062 / 0.013 / 35 ms` | `29 ms` | `N/A` | `0.104 ms` | `20 B (15 B)` | `27 KB` (`0.565 / 1.994 ms`) | `457 KB` |
 
-| Workload | Scale | Measured Result | Integrity Check |
-| --- | --- | --- | --- |
-| Human + AI Concurrent CRDT Sync | 50 WS humans + 5 streaming AI agents (55 peers) | Ramp `97.45 ms` · Sync `88.6 ms` · `p50 64.55 ms` / `p95 80.89 ms` / `p99 81.02 ms` | 100% byte-for-byte convergence across all 55 peers |
-| Multi-Agent Section Lease Contention | 10 rounds × 10 concurrent agents (100 races) | `p95 5.18 ms/round` | 10/10 strict single-winner exclusivity, 90/90 `409 lease_conflict` |
-| AI Proposals + Live SSE Fan-Out | 100 rapid proposals with live SSE subscriber | `2,059 proposals/sec` (`48.56 ms`) · SSE `p50 0.40 ms` / `p95 0.73 ms` / `p99 1.56 ms` | 100/100 SSE frames delivered in order |
+### Structural split/merge, range deletes, and 5,000-paragraph scaling
+
+| Workload | `doc-sync v0.3.0` (`ours-run-bin`) | Comparison baseline | Effect |
+| --- | ---: | ---: | --- |
+| 50,000-char paragraph mid-point split + merge (`Enter` + `Backspace` at 25,000) | `0.020 ms` · **`222 B`** wire payload | `yjs` (`y-prosemirror` block split/join): `0.215 ms` · `96,732 B` | **436× smaller wire payload**, **10.7× faster**, preserves tail anchors/comments |
+| 50,000-char contiguous range delete wire frame | **`12–31 B`** (`TicketSpan` RLE) | JSON `Op` array: `1,488,950 B` (exceeds 512 KiB WS frame cap) | **>48,000× smaller**; fits comfortably inside standard WebSocket frames |
+| 1,000 local keystrokes at paragraph 2,500 of a 5,000-paragraph document | **`4.74 ms`** (`O(1)` `LineLayoutCache`) | Pre-cache `O(B)` top-level block scan: `607.05 ms` | **128× faster**; flat constant-time path lookup regardless of paragraph count |
+
+Reproduce locally from the repository root:
+
+```sh
+node benchmarks/run.ts --chars 10000,100000 --targets ours,ours-run,ours-run-bin,yjs
+```
+
+These measurements cover the in-process CRDT engine, `DocHub` ordering/validation, and wire/snapshot serialization on Node.js `v22.23.5`. They exclude browser DOM layout, OS IME composition, and WAN round-trip time. Notice where `yjs` retains an advantage (about 1.9× lower JS heap at 100k chars and faster cold binary snapshot encoding because `doc-sync` maintains per-mark LWW causal attribution and an incremental canonical tree cache that makes `toJSON()` 2.4× faster).
 
 ## Collection access and internal copies
 

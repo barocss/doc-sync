@@ -8,7 +8,7 @@ import type {Op, Snapshot} from "../crdt/doc.ts";
 import type {RecordOptions} from "../crdt/history.ts";
 import type {EditOp, NodeJSON} from "../crdt/model.ts";
 import type {Schema} from "../crdt/schema.ts";
-import {typescriptClientEngineFactory} from "../engine/typescript-client.ts";
+import {createTypeScriptClientEngineFactory, typescriptClientEngineFactory} from "../engine/typescript-client.ts";
 import {ENGINE_CONTRACT_VERSION} from "../engine/contract.ts";
 import type {EngineCheckpoint} from "../engine/contract.ts";
 import type {ClientEngine, ClientEngineFactory, EnginePreparedDocument, EngineEventCapture, TypeScriptClientCompatibility} from "../engine/client-contract.ts";
@@ -35,6 +35,8 @@ export type ClientOptions = {
     schema: Schema;
     /** Authoritative production engine. The immutable draft factory is not compatible. */
     engineFactory?: ClientEngineFactory;
+    /** Opt-in run-length block-splitting RGA storage when using the default TypeScript engine. */
+    runCompression?: boolean;
     /** 받은 뒤 ack 를 보내기까지 기다리는 시간 (ms). 0 이면 바로 */
     ackDelay?: number;
     /** Persist the current checkpoint before a change or acknowledgement can leave this client. */
@@ -247,7 +249,7 @@ export class SyncClient {
         this.currentSchema = ownedSchema(options.schema);
         this.ackDelay = options.ackDelay ?? 0;
         this.beforeSend = options.beforeSend;
-        this.engineFactory = options.engineFactory ?? typescriptClientEngineFactory;
+        this.engineFactory = options.engineFactory ?? (options.runCompression ? createTypeScriptClientEngineFactory({runCompression: true}) : typescriptClientEngineFactory);
         if (!this.engineFactory || this.engineFactory.contractVersion !== ENGINE_CONTRACT_VERSION || typeof this.engineFactory.create !== "function") throw new Error("Incompatible client engine factory");
         this.engine = this.engineFactory.create(actor, this.schema);
         try {

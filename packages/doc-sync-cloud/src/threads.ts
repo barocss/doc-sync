@@ -1,4 +1,4 @@
-import {GuardError} from "./guard.ts";
+import {GuardError} from "@barocss/doc-sync/server";
 
 /** Immutable CRDT token anchor range captured via `engine.captureSelection()`. */
 export interface AnchorRange {

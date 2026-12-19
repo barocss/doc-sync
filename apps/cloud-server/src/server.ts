@@ -3,19 +3,41 @@ import type {IncomingMessage, Server, ServerResponse} from "node:http";
 import {readFile} from "node:fs/promises";
 import {extname, normalize, resolve} from "node:path";
 import {fileURLToPath} from "node:url";
+import type {NodeJSON} from "../../../packages/doc-sync/src/crdt/model.ts";
 import type {Schema} from "../../../packages/doc-sync/src/crdt/schema.ts";
 import {BUILTIN_GRAPHIC_SCHEMA} from "../../../packages/doc-sync/src/graphic/schema.ts";
 import {
-    DESK_SESSION_COOKIE,
     DurableHubStore,
     GuardError,
+    MemoryStorageAdapter,
+    PostgresRoomOwnershipFence,
+    PostgresStorageAdapter,
+    RoomFencingError,
+    TokenBucketRateLimiter,
+    WsRoomHandler,
+    assertRole,
+    createStaticTokenAuthenticator,
+    extractBearerToken,
+} from "../../../packages/doc-sync/src/server/index.ts";
+import type {
+    AgentPolicy,
+    Authenticator,
+    DocumentRole,
+    HubCheckpoint,
+    HubOptions,
+    RoomOwnershipFence,
+    SqlExecutor,
+    StaticTokenGrant,
+    StorageAdapter,
+} from "../../../packages/doc-sync/src/server/index.ts";
+import {
+    DESK_SESSION_COOKIE,
     LeaseConflictError,
     LeaseManager,
     MemoryAgentRunStore,
     MemoryApiKeyStore,
     MemoryAuditLogStore,
     MemoryProposalStore,
-    MemoryStorageAdapter,
     MemoryThreadStore,
     MemoryVersionStore,
     PostgresAgentRunStore,
@@ -23,23 +45,17 @@ import {
     PostgresAuditLogStore,
     PostgresProposalStore,
     PostgresRoomEventBridge,
-    PostgresStorageAdapter,
     PostgresThreadStore,
     PostgresVersionStore,
     PostgresWebhookOutbox,
     QuotaEnforcer,
     RoomEventBus,
     StripeBillingHandler,
-    TokenBucketRateLimiter,
     UsageMeter,
     WebhookDispatcher,
-    WsRoomHandler,
-    assertRole,
     createAgentParticipant,
     createJwtAuthenticator,
     createLocalFallbackProvider,
-    createStaticTokenAuthenticator,
-    extractBearerToken,
     formatAuditLogsCsv,
     parseCookieHeader,
     runAgentPipeline,
@@ -47,32 +63,26 @@ import {
     signRoomJwt,
     summarizeAgentRuns,
     verifyDeskSessionToken,
-} from "../../../packages/doc-sync/src/server/index.ts";
+} from "../../../packages/doc-sync-cloud/src/index.ts";
 import type {
-    AgentPolicy,
     AgentRunStatus,
     AgentRunStore,
     AnchorRange,
     ApiKeyRecord,
     ApiKeyStore,
     AuditLogStore,
-    Authenticator,
-    DocumentRole,
     LlmProvider,
     PgNotifyClient,
     PlanTier,
     ProposalOperation,
     ProposalStatus,
     ProposalStore,
-    SqlExecutor,
-    StaticTokenGrant,
-    StorageAdapter,
     ThreadStatus,
     ThreadStore,
     VersionStore,
     WebhookEventType,
     WebhookSubscription,
-} from "../../../packages/doc-sync/src/server/index.ts";
+} from "../../../packages/doc-sync-cloud/src/index.ts";
 import {renderDemoHtml} from "./demo.ts";
 import {buildDeskOverview, renderDeskHtml} from "./desk.ts";
 import {renderLandingHtml} from "./landing.ts";
@@ -173,8 +183,18 @@ export interface CloudServerOptions {
     stripePriceToPlan?: Readonly<Record<string, PlanTier>>;
     /** Optional Stripe Customer Portal URL exposed via Channel Desk and `POST /v1/billing/portal-session`. */
     stripePortalUrl?: string;
+    /** Optional distributed room ownership fence for multi-pod single-writer enforcement. */
+    fence?: RoomOwnershipFence;
+    /** Optional unique server pod identifier used when acquiring room ownership leases. */
+    ownerId?: string;
+    /** Optional room ownership lease TTL in milliseconds (default: 30_000). */
+    leaseTtlMs?: number;
     /** Automatic checkpoint compaction interval (default: 64). */
     compactEvery?: number;
+    /** Store PostgreSQL checkpoints and WAL records in `"DSB1"` binary `BYTEA` format (default: `true`). */
+    binaryStorage?: boolean;
+    /** Enable run-length block-splitting RGA compression on opened room hubs (default: `true`). */
+    runCompression?: boolean;
     /** Schema applied to rooms opened by this server. */
     schema?: Schema;
     /** Page served at `GET /` (`"playground"` default for local/test compatibility; `"landing"` for production `docsync.cloud`). */
@@ -403,6 +423,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const sseClients = new Set<ServerResponse>();
     const webhooks = options.webhooks ?? new WebhookDispatcher({subscriptions: options.webhookSubscriptions});
     let webhookOutbox: PostgresWebhookOutbox | undefined;
+    let fence: RoomOwnershipFence | undefined = options.fence;
     let storage: StorageAdapter;
     let storageKind: "postgres" | "memory" | "custom";
     let closePool: (() => Promise<void>) | null = null;
@@ -413,10 +434,21 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     } else if (options.databaseUrl) {
         const pg = await createPostgresExecutor(options.databaseUrl);
         closePool = pg.close;
-        const pgAdapter = new PostgresStorageAdapter({sql: pg.sql, advisoryLocks: true});
+        const pgEncoding = options.binaryStorage === false ? "json" : "binary";
+        const pgAdapter = new PostgresStorageAdapter({
+            sql: pg.sql,
+            advisoryLocks: true,
+            checkpointEncoding: pgEncoding,
+            walEncoding: pgEncoding,
+        });
         await pgAdapter.ensureSchema();
         storage = pgAdapter;
         storageKind = "postgres";
+        if (!fence) {
+            const pgFence = new PostgresRoomOwnershipFence({sql: pg.sql});
+            await pgFence.ensureSchema();
+            fence = pgFence;
+        }
         if (!options.threads) {
             const pgThreads = new PostgresThreadStore({sql: pg.sql});
             await pgThreads.ensureSchema();
@@ -452,6 +484,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         for (const persisted of await webhookOutbox.listSubscriptions()) {
             webhooks.addSubscription(persisted);
         }
+        webhooks.restoreDeliveries(await webhookOutbox.listDeliveries());
+        const outboxRef = webhookOutbox;
+        webhooks.setDeliveryObserver(record => outboxRef.saveDelivery(record));
         if (!options.roomEvents) {
             const listenClient = await pg.connectListener();
             await roomEvents.attachBridge(new PostgresRoomEventBridge({
@@ -468,7 +503,16 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
         await apiKeyStore.seedKey(entry);
     }
 
-    const store = new DurableHubStore(storage, {compactEvery: options.compactEvery ?? 64});
+    const store = new DurableHubStore(storage, {
+        compactEvery: options.compactEvery ?? 64,
+        fence,
+        ownerId: options.ownerId,
+        leaseTtlMs: options.leaseTtlMs,
+    });
+    const hubOptionsForDoc = (docId: string): HubOptions => ({
+        schema: resolveCloudRoomSchema(docId, schema),
+        runCompression: options.runCompression !== false,
+    });
 
     let authenticator: Authenticator | undefined;
     let authMode: "jwt" | "static" | "custom" | "open";
@@ -498,7 +542,7 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
     const handler = new WsRoomHandler({
         store,
         authenticator,
-        hubOptions: docId => ({schema: resolveCloudRoomSchema(docId, schema)}),
+        hubOptions: hubOptionsForDoc,
         changeLimiter: new TokenBucketRateLimiter({capacity: 120, refillPerSec: 40}),
         presenceLimiter: new TokenBucketRateLimiter({capacity: 60, refillPerSec: 30}),
         meter,
@@ -507,6 +551,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
 
     const server = createServer((req, res) => {
         void handleHttp(req, res, {
+            store,
+            storage,
+            hubOptions: hubOptionsForDoc,
             handler,
             meter,
             quota,
@@ -601,6 +648,9 @@ export async function createCloudServer(options: CloudServerOptions = {}): Promi
 }
 
 interface HttpContext {
+    store: DurableHubStore;
+    storage: StorageAdapter;
+    hubOptions: (docId: string) => HubOptions;
     handler: WsRoomHandler;
     meter: UsageMeter;
     quota?: QuotaEnforcer;
@@ -781,18 +831,38 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             }
 
             if (versionsListMatch && req.method === "POST") {
-                const raw = await readJsonBody(req, 128 * 1024);
+                const raw = await readJsonBody(req, 512 * 1024);
                 if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
                     throw new HttpError(400, "invalid_body", "Version snapshot payload must be a JSON object");
                 }
                 const body = raw as Record<string, unknown>;
                 const author = resolved.actor ?? (typeof body.author === "string" && body.author.trim() ? body.author.trim() : "anonymous");
+
+                let liveHub = ctx.store.peek(resolved.scopedRoomId);
+                if (!liveHub && await ctx.storage.load(resolved.scopedRoomId)) {
+                    liveHub = await ctx.store.open(resolved.scopedRoomId, ctx.hubOptions(resolved.scopedRoomId));
+                }
+                const providedModel = body.model && typeof body.model === "object" && !Array.isArray(body.model)
+                    ? (body.model as NodeJSON)
+                    : null;
+                const providedCheckpoint = body.checkpoint && typeof body.checkpoint === "object" && !Array.isArray(body.checkpoint)
+                    ? (body.checkpoint as HubCheckpoint)
+                    : null;
+                const capturedModel = providedModel ?? (liveHub && liveHub.getSchema() ? liveHub.doc.toJSON() : null);
+                const capturedCheckpoint = providedCheckpoint ?? (liveHub ? liveHub.checkpoint() : null);
+                const capturedSchemaVersion = typeof body.schemaVersion === "string"
+                    ? body.schemaVersion
+                    : (liveHub?.schemaVersion ?? null);
+
                 const version = await ctx.versions.createVersion({
                     roomId: resolved.scopedRoomId,
                     tenantId: resolved.tenantId,
                     projectId: resolved.projectId,
                     label: typeof body.label === "string" ? body.label : undefined,
-                    text: typeof body.text === "string" ? body.text : "",
+                    text: typeof body.text === "string" ? body.text : undefined,
+                    model: capturedModel,
+                    checkpoint: capturedCheckpoint,
+                    schemaVersion: capturedSchemaVersion,
                     author,
                     isAgent: typeof body.isAgent === "boolean" ? body.isAgent : author.startsWith("agent-"),
                     proposalId: typeof body.proposalId === "string" ? body.proposalId : null,
@@ -803,7 +873,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     actor: author,
                     action: "version.created",
                     targetId: version.id,
-                    metadata: {roomId, label: version.label},
+                    metadata: {roomId, label: version.label, hasRichModel: Boolean(version.model)},
                 });
                 ctx.roomEvents.publish(resolved.scopedRoomId, "version.created", {version});
                 sendJson(res, 201, {version});
@@ -817,20 +887,38 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(404, "version_not_found", `Version "${versionId}" not found in room "${roomId}"`);
                 }
                 const actor = resolved.actor ?? "reviewer";
+                let appliedOnServer = false;
+                let opCount = 0;
+                if (version.model) {
+                    const restored = await ctx.store.restoreModel(resolved.scopedRoomId, version.model, {
+                        actor: "~version-restore",
+                        hubOptions: ctx.hubOptions(resolved.scopedRoomId),
+                    });
+                    appliedOnServer = true;
+                    opCount = restored.opCount;
+                }
                 await ctx.auditLog.record({
                     tenantId: resolved.tenantId,
                     projectId: resolved.projectId,
                     actor,
                     action: "version.restored",
                     targetId: version.id,
-                    metadata: {roomId, label: version.label},
+                    metadata: {roomId, label: version.label, appliedOnServer, opCount},
                 });
-                ctx.roomEvents.publish(resolved.scopedRoomId, "version.restored", {version, restoredBy: actor});
-                sendJson(res, 200, {version, restoredText: version.text});
+                ctx.roomEvents.publish(resolved.scopedRoomId, "version.restored", {version, restoredBy: actor, appliedOnServer});
+                sendJson(res, 200, {
+                    version,
+                    restoredText: version.text,
+                    restoredModel: version.model,
+                    appliedOnServer,
+                    opCount,
+                });
                 return;
             }
         } catch (error) {
             if (error instanceof HttpError) {
+                sendJson(res, error.status, {error: error.code, message: error.message});
+            } else if (error instanceof RoomFencingError) {
                 sendJson(res, error.status, {error: error.code, message: error.message});
             } else if (error instanceof GuardError) {
                 sendJson(res, error.status, {error: error.code, message: error.message});
@@ -1207,7 +1295,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
 
             if (proposalsListMatch && req.method === "GET") {
                 const statusParam = url.searchParams.get("status");
-                const status = statusParam === "pending" || statusParam === "accepted" || statusParam === "rejected" || statusParam === "superseded"
+                const status = statusParam === "pending" || statusParam === "accepted" || statusParam === "rejected" || statusParam === "superseded" || statusParam === "reverted"
                     ? (statusParam as ProposalStatus)
                     : undefined;
                 const agentId = url.searchParams.get("agentId") ?? undefined;
@@ -1629,6 +1717,9 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
                     throw new HttpError(404, "webhook_not_found", `Webhook "${id}" not found`);
                 }
                 ctx.webhooks.removeSubscription(id);
+                if (ctx.webhookOutbox) {
+                    await ctx.webhookOutbox.deleteSubscription(id);
+                }
                 await ctx.auditLog.record({
                     tenantId: existing.tenantId,
                     projectId: existing.projectId ?? projectId,
@@ -2095,7 +2186,7 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse, ctx: HttpCo
             if (rpc.method === "initialize") {
                 reply({
                     protocolVersion: "2024-11-05",
-                    serverInfo: {name: "doc-sync-cloud-mcp", version: "0.1.0"},
+                    serverInfo: {name: "doc-sync-cloud-mcp", version: "0.2.0"},
                     capabilities: {tools: {}},
                 });
                 return;
@@ -2512,6 +2603,7 @@ function renderPlaygroundHtml(storageKind: string, authEnabled: boolean): string
     tokenEl.value = params.get("token") || "";
 
     let client = null;
+    let unsubscribe = null;
     let applyingRemote = false;
 
     function readText(c) {
@@ -2520,6 +2612,7 @@ function renderPlaygroundHtml(storageKind: string, authEnabled: boolean): string
     }
 
     function connect() {
+      if (unsubscribe) { unsubscribe(); unsubscribe = null; }
       if (client) { client.disconnect(); client = null; }
       const docId = roomEl.value.trim() || "demo-room";
       const actor = actorEl.value.trim() || "anon";
@@ -2534,16 +2627,18 @@ function renderPlaygroundHtml(storageKind: string, authEnabled: boolean): string
       });
 
       client = new Client({schema, actor, transport});
-      client.on("change", () => {
-        const next = readText(client);
-        if (editorEl.value !== next) {
-          applyingRemote = true;
-          const pos = editorEl.selectionStart;
-          editorEl.value = next;
-          editorEl.setSelectionRange(pos, pos);
-          applyingRemote = false;
-        }
-        statusEl.textContent = "synced (" + next.length + " chars)";
+      unsubscribe = client.subscribe({
+        update: () => {
+          const next = readText(client);
+          if (editorEl.value !== next) {
+            applyingRemote = true;
+            const pos = editorEl.selectionStart;
+            editorEl.value = next;
+            editorEl.setSelectionRange(pos, pos);
+            applyingRemote = false;
+          }
+          statusEl.textContent = "synced (" + next.length + " chars)";
+        },
       });
       client.connect();
       statusEl.textContent = "connecting...";

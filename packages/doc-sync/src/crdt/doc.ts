@@ -7,8 +7,10 @@ import {decodeFieldKey, encodeFieldKey, fieldSpecAt, fieldValueOk, flattenFieldP
 import {Placements} from "./placement.ts";
 import {KeyIndex} from "./key-index.ts";
 import type {MoveOp, Placement, PlacementProjection} from "./placement.ts";
+import {decodeBinarySnapshot, encodeBinarySnapshot} from "./binary-codec.ts";
+import type {BinaryDecodeOptions} from "./binary-codec.ts";
 import {compileEdits, resolvePath} from "./edit.ts";
-import {applyEdits, canonMarks, canonical, canonicalWithTextCache, canonicalBlock, diffModels, unitsToRuns, withGroupBoundary} from "./model.ts";
+import {applyEdits, canonMarks, canonical, canonicalAttrValue, canonicalWithTextCache, canonicalBlock, diffModels, unitsToRuns, withGroupBoundary} from "./model.ts";
 import {acceptsText, attrValueOk, checkSchema, diagnoseAtomicAttributePatterns, diagnoseAtomicAttributeBounds, diagnoseAtomicAttributeEnums, diagnoseMarkNameConflicts, gridParts, groupOf, inlineTypes, storedTypes} from "./schema.ts";
 import {Clock, ROOT, compareTicket, keyOf, ticketOf} from "./ticket.ts";
 import type {EditOp, Marks, NodeJSON, Run, Unit} from "./model.ts";
@@ -19,11 +21,12 @@ const PLACEMENT_CAPABILITY = Object.freeze(["placement-v1"]);
 const CARDINALITY_CAPABILITY = Object.freeze(["cardinality-v1"]);
 const FIELDS_CAPABILITY = Object.freeze(["fields-v1"]);
 const ANNOTATIONS_CAPABILITY = Object.freeze(["annotations-v1"]);
+const TEXT_RUNS_CAPABILITY = Object.freeze(["text-runs-v1"]);
 
 const BLOCK_NODE_SHAPES = Object.freeze(["flow", "container", "grid", "atom"]);
 const STORED_NODE_SHAPES = Object.freeze(["text", "flow", "container", "grid", "atom"]);
 const CHILD_NODE_SHAPES = Object.freeze(["text", "flow", "container", "atom", "grid"]);
-const SUPPORTED_SNAPSHOT_CAPABILITIES = Object.freeze(["placement-v1", "cardinality-v1", "fields-v1", "annotations-v1"]);
+const SUPPORTED_SNAPSHOT_CAPABILITIES = Object.freeze(["placement-v1", "cardinality-v1", "fields-v1", "annotations-v1", "text-runs-v1"]);
 /** Primitive values are immutable. Keep host cloning (and rejection) for all other values. */
 const copyStoredValue = <T>(value: T): T => {
     const kind = typeof value;
@@ -33,7 +36,30 @@ const copyStoredValue = <T>(value: T): T => {
 
 const isAxis = (slot: string): boolean => slot === "rows" || slot === "cols";
 const cachedBlockShape = (list: Block[]): string[] =>
-    list.map(b => [b.kind, b.marker.key, b.type, JSON.stringify(b.attrs), ...(b.kind === "text" ? [b.virtual, b.text, b.chars.map(c => c.key).join(","), b.aliases.map(a => a.key).join(",")] : [])].join("|"));
+    list.map(b => [b.kind, b.marker.key, b.type, JSON.stringify(b.attrs), ...(b.kind === "text" ? [b.virtual, b.text, b.chars.map(c => `${c.key}:${c.span}`).join(","), b.aliases.map(a => a.key).join(",")] : [])].join("|"));
+
+/** Insert batch into arr at index without spreading huge arrays onto the V8 call stack. */
+const insertItemsAt = (arr: Item[], at: number, batch: Item[]): void => {
+    const m = batch.length;
+    if (m === 0) return;
+    if (m <= 4096) {
+        arr.splice(at, 0, ...batch);
+        return;
+    }
+    const oldLen = arr.length;
+    arr.length = oldLen + m;
+    for (let k = oldLen - 1; k >= at; k -= 1) {
+        arr[k + m] = arr[k];
+    }
+    for (let k = 0; k < m; k += 1) {
+        arr[at + k] = batch[k];
+    }
+};
+
+export type DocOptions = {
+    /** Opt-in run-length block-splitting RGA storage for contiguous same-actor/same-mark text runs. */
+    runCompression?: boolean;
+};
 
 
 export type {EditOp, Marks, ModelPath, NodeJSON, Run} from "./model.ts";
@@ -240,15 +266,16 @@ export type Snapshot = {format?: 2; capabilities?: string[]; moves?: MoveOp[]; l
  * 줄 하나의 블록 목록과, 글자 하나만 바뀌었을 때 고쳐 쓰기 위한 찾아보기.
  * Internal references point to the current immutable text block, including virtual blocks.
  */
-type TextRef = {block: TextBlock; exposed: boolean; lastAt: number};
+export type LineLayoutEntry = {group: string | null; key: string; flats: number[]};
+export type LineLayout = {visible: number[]; entries: LineLayoutEntry[]};
+type TextRef = {block: TextBlock; index: number};
 type BlockCache = {
     blocks: Block[];
     of: Map<Item, TextRef>;
     byMarker: Map<Item, TextRef>;
-    blocksExposed: boolean;
-    allExposed: boolean;
-    visibleCache?: number[];
-    entriesCache?: Array<{group: string | null; key: string; flats: number[]}>;
+    boundaries: Set<string>;
+    shared: boolean;
+    layout?: LineLayout;
 };
 
 const charOf = (item: Item): string => (item.kind === "char" ? item.ch : "\ufffc");
@@ -316,16 +343,14 @@ const newItem = (id: Ticket, origin: string | null, kind: Item["kind"], line: Li
     compact: false,
     span: 1,
     line,
-    index: -1,
-    indexAt: 0,
 });
 
 export class Doc {
     readonly clock: Clock;
     /** 스키마. 없으면 저장·적용·GC 만 한다 (서버가 스키마 없이 돌 때) */
     readonly schema: Schema | null;
-    private readonly _hasCardinality: boolean;
-    private readonly _spanMarks: readonly string[];
+    /** 연속 문자열을 단일 RGA 런 블록으로 저장·분할할지 여부 (기본값 false) */
+    readonly runCompression: boolean;
     /** 머리 키 → 줄. 본문이 맨 앞 */
     private readonly lineMap = new Map<string, Line>();
     /** 이름표 → 토큰. 압축으로 합쳐진 글자의 이름표는 그것을 대신하는 묶음 토큰을 가리킨다 */
@@ -339,13 +364,12 @@ export class Doc {
     private visibleCache = new Map<string, boolean>();
     private modelCache: NodeJSON | null = null;
     private textModels = new WeakMap<TextBlock, NodeJSON>();
-    private plainBlocks = new WeakSet<TextBlock>();
     private canonicalTexts = new WeakMap<NodeJSON, NodeJSON>();
     private revision = 0;
     private readonly placements = new Placements();
     private readonly movementPriors = new WeakMap<Op, {parent: Ticket; after: Ticket | null; at: Ticket}>();
 
-    constructor(actor: string, schema: Schema | null = null) {
+    constructor(actor: string, schema: Schema | null = null, options: DocOptions = {}) {
         if (schema && (schema.domain !== undefined || Object.values(schema.nodes).some(spec => spec.shape === "container" || spec.shape === "flow" && spec.childRules !== undefined))) {
             const problems = checkSchema(schema);
             if (problems.length) throw new Error(`Invalid schema: ${problems.join("; ")}`);
@@ -356,8 +380,7 @@ export class Doc {
         }
         this.clock = new Clock(actor);
         this.schema = schema;
-        this._hasCardinality = !!schema && Object.values(schema.nodes).some(spec => spec.shape === "flow" && Object.keys(spec.childRules ?? {}).length > 0);
-        this._spanMarks = schema ? Object.values(schema.nodes).flatMap(spec => spec.shape === "span" ? [spec.mark] : []) : [];
+        this.runCompression = options.runCompression === true;
 
         const main: Line = {key: MAIN, owner: null, slot: "", items: [], inserted: 0};
         const root = newItem(ROOT, null, "node", main);
@@ -393,6 +416,254 @@ export class Doc {
     /** Non-mutating membership and a constant-time allocation upper bound. */
     hasStoredToken(key: string): boolean { return this.byKey.has(key); }
     storedTokenCount(): number { return this.byKey.size; }
+
+    /** Guarded KeyIndex span query (preserves Map monkey-patch compatibility in tests). */
+    private indexHasAnyInSpan(actorName: string, start: number, count: number): boolean {
+        const index = this.byKey as KeyIndex<Item> & {hasAnyInSpan?: KeyIndex<Item>["hasAnyInSpan"]};
+        if (typeof index.hasAnyInSpan === "function") {
+            return index.hasAnyInSpan(actorName, start, count);
+        }
+        for (let i = 0; i < count; i += 1) {
+            if (this.byKey.has(keyOf({lamport: start + i, actor: actorName}))) return true;
+        }
+        return false;
+    }
+
+    /** Guarded KeyIndex span assignment (preserves Map monkey-patch compatibility in tests). */
+    private indexSetSpan(actorName: string, start: number, count: number, item: Item): void {
+        const index = this.byKey as KeyIndex<Item> & {setSpan?: KeyIndex<Item>["setSpan"]};
+        if (typeof index.setSpan === "function") {
+            index.setSpan(actorName, start, count, item);
+            return;
+        }
+        for (let i = 0; i < count; i += 1) {
+            this.byKey.set(keyOf({lamport: start + i, actor: actorName}), item);
+        }
+    }
+
+    /** Last logical Ticket covered by `item` (`id.lamport + span - 1`). */
+    tailTicketOf(item: Item): Ticket {
+        return item.span > 1 ? {lamport: item.id.lamport + item.span - 1, actor: item.id.actor} : item.id;
+    }
+
+    /** Split a live multi-char run `item` into `[0..offset)` and `[offset..span)` in-place. */
+    private splitItemAt(item: Item, offset: number): [Item, Item] {
+        const line = item.line;
+        const idx = this.indexOf(item);
+        const rightId: Ticket = {lamport: item.id.lamport + offset, actor: item.id.actor};
+        const rightOrigin = keyOf({lamport: rightId.lamport - 1, actor: item.id.actor});
+        const rightSpan = item.span - offset;
+        const right = newItem(rightId, rightOrigin, "char", line);
+        right.ch = item.ch.slice(offset);
+        right.span = rightSpan;
+        if (item.attrs !== NO_ATTRS && item.attrs.size > 0) {
+            const nextAttrs = attrsFor(right);
+            for (const [k, entry] of item.attrs) {
+                const at = compareTicket(entry.at, item.id) === 0 ? rightId : entry.at;
+                nextAttrs.set(k, {value: copyStoredValue(entry.value), at});
+            }
+        }
+        if (item.dels !== NO_DELS && item.dels.size > 0) {
+            const nextDels = delsFor(right);
+            for (const d of item.dels) nextDels.add(d);
+        }
+        if (item.cancels !== NO_DELS && item.cancels.size > 0) {
+            const nextCancels = cancelsFor(right);
+            for (const c of item.cancels) nextCancels.add(c);
+        }
+
+        const cache = this.blockCache.get(line.key);
+        const block = (cache ?? this.previousBlocks.get(line.key))?.of.get(item)?.block;
+        if (block) this.textModels.delete(block);
+
+        item.ch = item.ch.slice(0, offset);
+        item.span = offset;
+
+        line.items.splice(idx + 1, 0, right);
+        line.inserted += 1;
+        right.index = idx + 1;
+        right.indexAt = line.inserted;
+        this.indexSetSpan(rightId.actor, rightId.lamport, rightSpan, right);
+
+        const activeBlock = cache?.of.get(item)?.block;
+        const charIdx = activeBlock ? activeBlock.chars.indexOf(item) : -1;
+        if (cache && activeBlock && charIdx >= 0 && !this.usesProjection && !this.isContainer(line.key)) {
+            const ref = cache.byMarker.get(activeBlock.marker)!;
+            cache.of.set(right, ref);
+            this.replaceBlock(
+                cache,
+                activeBlock,
+                [...activeBlock.chars.slice(0, charIdx + 1), right, ...activeBlock.chars.slice(charIdx + 1)],
+                activeBlock.text,
+            );
+        } else {
+            this.blockCache.delete(line.key);
+        }
+        this.posCache.delete(line.key);
+        return [item, right];
+    }
+
+    /** Incrementally update `blockCache` when appending `addedText` onto an existing live run `origin`. */
+    private updateCacheOnCoalesce(line: Line, origin: Item, oldSpan: number, addedText: string): void {
+        const cache = this.blockCache.get(line.key);
+        const block = (cache ?? this.previousBlocks.get(line.key))?.of.get(origin)?.block;
+        if (block) this.textModels.delete(block);
+        this.posCache.delete(line.key);
+        if (!cache || this.usesProjection || this.isContainer(line.key)) {
+            this.blockCache.delete(line.key);
+            return;
+        }
+        const activeBlock = cache.of.get(origin)?.block;
+        if (!activeBlock) {
+            this.blockCache.delete(line.key);
+            return;
+        }
+        if (activeBlock.chars.at(-1) === origin) {
+            this.replaceBlock(cache, activeBlock, activeBlock.chars, activeBlock.text + addedText);
+            return;
+        }
+        const idx = activeBlock.chars.indexOf(origin);
+        if (idx < 0) {
+            this.blockCache.delete(line.key);
+            return;
+        }
+        let endOffset = oldSpan;
+        for (let k = 0; k < idx; k += 1) endOffset += activeBlock.chars[k].span;
+        this.replaceBlock(
+            cache,
+            activeBlock,
+            activeBlock.chars,
+            activeBlock.text.slice(0, endOffset) + addedText + activeBlock.text.slice(endOffset),
+        );
+    }
+
+    /** Ensure `originKey` sits at the right boundary of its Item before RGA sibling insertion. */
+    private ensureOriginBoundary(originKey: string): Item | undefined {
+        const origin = this.get(originKey);
+        if (!origin || origin.compact || origin.kind !== "char" || origin.span <= 1) {
+            return origin;
+        }
+        const t = ticketOf(originKey);
+        const offset = t.lamport - origin.id.lamport;
+        if (offset >= 0 && offset < origin.span - 1) {
+            const [left] = this.splitItemAt(origin, offset + 1);
+            return left;
+        }
+        return origin;
+    }
+
+    /** Check whether `op.marks` matches `origin`'s birth marks so a new char chunk can coalesce onto `origin`. */
+    private canAppendMarksToRun(origin: Item, marks?: Record<string, unknown>): boolean {
+        const entries = marks ? Object.entries(marks) : [];
+        if (origin.attrs.size !== entries.length) return false;
+        for (const [, entry] of origin.attrs) {
+            if (compareTicket(entry.at, origin.id) !== 0) return false;
+        }
+        for (const [k, v] of entries) {
+            const existing = origin.attrs.get(k);
+            if (!existing || JSON.stringify(existing.value) !== JSON.stringify(v)) return false;
+        }
+        return true;
+    }
+
+    /** Isolate any contiguous sub-spans of live multi-char runs targeted by `del` / `undel` / `set`. */
+    private isolateTargetIds(ids: readonly Ticket[]): void {
+        let i = 0;
+        while (i < ids.length) {
+            const id = ids[i];
+            const item = this.byKey.get(keyOf(id));
+            if (!item || item.compact || item.kind !== "char" || item.span <= 1) {
+                i += 1;
+                continue;
+            }
+            const startOff = id.lamport - item.id.lamport;
+            let j = i + 1;
+            let prevLamport = id.lamport;
+            const limitLamport = item.id.lamport + item.span;
+            while (
+                j < ids.length &&
+                ids[j].actor === id.actor &&
+                ids[j].lamport === prevLamport + 1 &&
+                ids[j].lamport < limitLamport
+            ) {
+                prevLamport = ids[j].lamport;
+                j += 1;
+            }
+            const endOff = prevLamport - item.id.lamport + 1;
+            let target = item;
+            let adjEnd = endOff;
+            if (startOff > 0) {
+                [, target] = this.splitItemAt(target, startOff);
+                adjEnd -= startOff;
+            }
+            if (adjEnd < target.span) {
+                this.splitItemAt(target, adjEnd);
+            }
+            i = j;
+        }
+    }
+
+    /** Coalesce adjacent compatible live `char` items into maximal runs. Returns merged item count. */
+    coalesceRuns(): number {
+        this.editGuard?.();
+        let mergedCount = 0;
+        for (const line of this.lineMap.values()) {
+            if (line.items.length <= 2) continue;
+            const out: Item[] = [];
+            let lineMerged = 0;
+            for (const item of line.items) {
+                const prev = out.at(-1);
+                if (
+                    prev &&
+                    !prev.compact &&
+                    !item.compact &&
+                    prev.kind === "char" &&
+                    item.kind === "char" &&
+                    prev.dels.size === 0 &&
+                    item.dels.size === 0 &&
+                    prev.cancels.size === 0 &&
+                    item.cancels.size === 0 &&
+                    prev.id.actor === item.id.actor &&
+                    prev.id.lamport + prev.span === item.id.lamport &&
+                    item.origin === keyOf(this.tailTicketOf(prev)) &&
+                    this.sameRunAttrs(prev, item)
+                ) {
+                    prev.ch += item.ch;
+                    prev.span += item.span;
+                    this.indexSetSpan(item.id.actor, item.id.lamport, item.span, prev);
+                    lineMerged += 1;
+                    continue;
+                }
+                out.push(item);
+            }
+            if (lineMerged > 0) {
+                mergedCount += lineMerged;
+                line.items.length = 0;
+                insertItemsAt(line.items, 0, out);
+                this.reindex(line);
+            }
+        }
+        if (mergedCount > 0) {
+            this.modelCache = null;
+            this.revision += 1;
+            this.dirty();
+            this.byKey.compact();
+        }
+        return mergedCount;
+    }
+
+    private sameRunAttrs(left: Item, right: Item): boolean {
+        if (left.attrs.size !== right.attrs.size) return false;
+        for (const [k, leftEntry] of left.attrs) {
+            const rightEntry = right.attrs.get(k);
+            if (!rightEntry) return false;
+            const bothBirth = compareTicket(leftEntry.at, left.id) === 0 && compareTicket(rightEntry.at, right.id) === 0;
+            const sameStamp = compareTicket(leftEntry.at, rightEntry.at) === 0;
+            if (!bothBirth && !sameStamp) return false;
+            if (JSON.stringify(leftEntry.value) !== JSON.stringify(rightEntry.value)) return false;
+        }
+        return true;
+    }
 
     /** Reuse live read caches, but stop before a read creates implicit storage. */
     inspectStored<T>(read: (doc: Doc) => T): {value: T | undefined; needsProjection: boolean} {
@@ -495,7 +766,8 @@ export class Doc {
             const stored = this.byKey.get(key);
             if (stored) {
                 const physicalOrigin = stored.kind === "char" && key !== stored.key ? keyOf({lamport: id.lamport - 1, actor: id.actor}) : stored.origin;
-                if (isHead(stored) || stored.kind !== kind || physicalOrigin !== origin || stored.born !== born || stored.boundary !== boundary || kind === "char" && !stored.compact && stored.ch !== ch) return true;
+                const storedCh = stored.kind === "char" && stored.span > 1 ? stored.ch[id.lamport - stored.id.lamport] : stored.ch;
+                if (isHead(stored) || stored.kind !== kind || physicalOrigin !== origin || stored.born !== born || stored.boundary !== boundary || kind === "char" && !stored.compact && storedCh !== ch) return true;
             }
             births.set(key, signature); return false;
         };
@@ -639,9 +911,10 @@ export class Doc {
                 }
 
                 const line = origin.line;
+                const freshTextSpan = op.t === "text" && op.text.length > 0 && !births.size && !this.indexHasAnyInSpan(op.id.actor, op.id.lamport, op.text.length);
                 if (op.t === "node") {
                     if (birthConflict(op.id, "node", keyOf(op.origin), op.type, op.boundary ?? "")) return "Conflicting token birth identity";
-                } else {
+                } else if (!freshTextSpan || ops.length > 1) {
                     for (let i = 0; i < op.text.length; i++) {
                         const id = {lamport: op.id.lamport + i, actor: op.id.actor};
                         const source = i ? keyOf({lamport: id.lamport - 1, actor: id.actor}) : keyOf(op.origin);
@@ -677,8 +950,10 @@ export class Doc {
                         return "여기에는 글자를 넣을 수 없다";
                     }
 
-                    for (let i = 0; i < op.text.length; i += 1) {
-                        created.set(keyOf({lamport: op.id.lamport + i, actor: op.id.actor}), {kind: "char", born: "", origin: i ? keyOf({lamport: op.id.lamport + i - 1, actor: op.id.actor}) : keyOf(op.origin), head: false, line});
+                    if (!freshTextSpan || ops.length > 1) {
+                        for (let i = 0; i < op.text.length; i += 1) {
+                            created.set(keyOf({lamport: op.id.lamport + i, actor: op.id.actor}), {kind: "char", born: "", origin: i ? keyOf({lamport: op.id.lamport + i - 1, actor: op.id.actor}) : keyOf(op.origin), head: false, line});
+                        }
                     }
 
                     continue;
@@ -830,71 +1105,182 @@ export class Doc {
                 return;
             }
             case "text": {
-                if (op.text.length > MAX_INCREMENTAL_TEXT) {
-                    const line = (this.lookupTicket(op.origin) ?? this.get(keyOf(op.origin)))?.line;
-
+                const len = op.text.length;
+                if (!len) return;
+                const originKey0 = keyOf(op.origin);
+                if (len > MAX_INCREMENTAL_TEXT) {
+                    const line = this.get(originKey0)?.line;
                     if (line) {
                         this.blockCache.delete(line.key);
                         this.posCache.delete(line.key);
                     }
                 }
 
-                // 연달아 친 글자는 바로 앞 글자 뒤에 차례로 들어간다 — 기준 자리를 한 번만 찾는다
-                const markEntries = op.marks ? Object.entries(op.marks) : null;
-                const hasMarks = !!markEntries?.length;
-                const baseLamport = op.id.lamport;
-                const actor = op.id.actor;
-                let at = -1;
-                let prevItem: Item | undefined = this.lookupTicket(op.origin);
-                let prevKey = prevItem && prevItem.id.lamport === op.origin.lamport && prevItem.id.actor === op.origin.actor ? prevItem.key : keyOf(op.origin);
+                const markEntries = op.marks ? Object.entries(op.marks) : [];
+                if (!this.indexHasAnyInSpan(op.id.actor, op.id.lamport, len)) {
+                    const origin = this.ensureOriginBoundary(originKey0);
+                    if (!origin) {
+                        throw new Error(`기준 토큰 ${originKey0} 이 아직 없다 — 인과 순서가 깨졌다`);
+                    }
+                    const sharedOrigin = originKey0 === origin.key ? origin.key : originKey0;
+                    const line = origin.line;
+                    const originIdx = this.indexOf(origin);
+                    let at = originIdx + 1;
+                    while (at < line.items.length && compareTicket(line.items[at].id, op.id) > 0) {
+                        at += 1;
+                    }
 
-                for (let i = 0; i < op.text.length; i += 1) {
-                    const id = {lamport: baseLamport + i, actor};
-                    const item = newItem(id, prevKey, "char", null as unknown as Line);
-
-                    item.ch = op.text[i];
-                    if (hasMarks) {
-                        const attrs = attrsFor(item);
-                        for (let m = 0; m < markEntries!.length; m += 1) {
-                            const [k, v] = markEntries![m];
-                            attrs.set(k, {value: copyStoredValue(v), at: id});
+                    if (this.runCompression) {
+                        if (
+                            at === originIdx + 1 &&
+                            !origin.compact &&
+                            origin.kind === "char" &&
+                            origin.dels.size === 0 &&
+                            origin.cancels.size === 0 &&
+                            origin.id.actor === op.id.actor &&
+                            origin.id.lamport + origin.span === op.id.lamport &&
+                            originKey0 === keyOf(this.tailTicketOf(origin)) &&
+                            this.canAppendMarksToRun(origin, op.marks)
+                        ) {
+                            const oldSpan = origin.span;
+                            origin.ch += op.text;
+                            origin.span += len;
+                            this.indexSetSpan(op.id.actor, op.id.lamport, len, origin);
+                            this.updateCacheOnCoalesce(line, origin, oldSpan, op.text);
+                        } else {
+                            const item = newItem(op.id, sharedOrigin, "char", line);
+                            item.ch = op.text;
+                            item.span = len;
+                            if (markEntries.length) {
+                                const attrs = attrsFor(item);
+                                for (const [k, v] of markEntries) attrs.set(k, {value: copyStoredValue(v), at: op.id});
+                            }
+                            line.items.splice(at, 0, item);
+                            line.inserted += 1;
+                            item.index = at;
+                            item.indexAt = line.inserted;
+                            this.indexSetSpan(op.id.actor, op.id.lamport, len, item);
+                            if (len <= MAX_INCREMENTAL_TEXT) this.charAdded(item);
+                            else {
+                                this.blockCache.delete(line.key);
+                                this.posCache.delete(line.key);
+                            }
+                        }
+                    } else if (len === 1) {
+                        const item = newItem(op.id, sharedOrigin, "char", line);
+                        item.ch = op.text;
+                        if (markEntries.length) {
+                            const attrs = attrsFor(item);
+                            for (const [k, v] of markEntries) attrs.set(k, {value: copyStoredValue(v), at: op.id});
+                        }
+                        line.items.splice(at, 0, item);
+                        line.inserted += 1;
+                        item.index = at;
+                        item.indexAt = line.inserted;
+                        this.byKey.set(item.key, item);
+                        this.charAdded(item);
+                    } else {
+                        const batch = new Array<Item>(len);
+                        for (let i = 0; i < len; i += 1) {
+                            const id: Ticket = {lamport: op.id.lamport + i, actor: op.id.actor};
+                            const item = newItem(id, i === 0 ? sharedOrigin : batch[i - 1].key, "char", line);
+                            item.ch = op.text[i];
+                            if (markEntries.length) {
+                                const attrs = attrsFor(item);
+                                for (const [k, v] of markEntries) attrs.set(k, {value: copyStoredValue(v), at: id});
+                            }
+                            batch[i] = item;
+                        }
+                        insertItemsAt(line.items, at, batch);
+                        line.inserted += len;
+                        for (let i = 0; i < len; i += 1) {
+                            const item = batch[i];
+                            item.index = at + i;
+                            item.indexAt = line.inserted;
+                            this.byKey.set(item.key, item);
+                        }
+                        if (len <= MAX_INCREMENTAL_TEXT) {
+                            for (let i = 0; i < len; i += 1) this.charAdded(batch[i]);
+                        } else {
+                            this.blockCache.delete(line.key);
+                            this.posCache.delete(line.key);
                         }
                     }
-                    at = this.integrate(item, i === 0 ? -1 : at, prevItem);
-                    prevKey = item.key;
-                    prevItem = item.line ? item : undefined;
-                    // 중복 토큰의 임시 Item은 줄에 들어가지 않는다. 기존 토큰은 캐시에 이미 있다.
-                    if (item.line) this.charAdded(item);
+                } else {
+                    // Partial or duplicate replay path
+                    let at = -1;
+                    for (let i = 0; i < len; i += 1) {
+                        const id: Ticket = {lamport: op.id.lamport + i, actor: op.id.actor};
+                        const tokenKey = keyOf(id);
+                        const existing = this.byKey.get(tokenKey);
+                        if (existing) {
+                            at = this.indexOf(existing);
+                            continue;
+                        }
+                        const originKey = i === 0 ? originKey0 : keyOf({lamport: id.lamport - 1, actor: id.actor});
+                        const origin = this.ensureOriginBoundary(originKey);
+                        if (!origin) {
+                            throw new Error(`기준 토큰 ${originKey} 이 아직 없다 — 인과 순서가 깨졌다`);
+                        }
+                        if (
+                            this.runCompression &&
+                            !origin.compact &&
+                            origin.kind === "char" &&
+                            origin.dels.size === 0 &&
+                            origin.cancels.size === 0 &&
+                            origin.id.actor === id.actor &&
+                            origin.id.lamport + origin.span === id.lamport &&
+                            originKey === keyOf(this.tailTicketOf(origin)) &&
+                            this.canAppendMarksToRun(origin, op.marks)
+                        ) {
+                            const originIdx = this.indexOf(origin);
+                            const nextSibling = origin.line.items[originIdx + 1];
+                            if (!nextSibling || compareTicket(nextSibling.id, id) <= 0) {
+                                const oldSpan = origin.span;
+                                origin.ch += op.text[i];
+                                origin.span += 1;
+                                this.byKey.set(tokenKey, origin);
+                                this.updateCacheOnCoalesce(origin.line, origin, oldSpan, op.text[i]);
+                                at = originIdx;
+                                continue;
+                            }
+                        }
+                        const item = newItem(id, originKey, "char", null as unknown as Line);
+                        item.ch = op.text[i];
+                        for (const [k, v] of markEntries) attrsFor(item).set(k, {value: copyStoredValue(v), at: id});
+                        at = this.integrate(item, -1);
+                        if (item.line) this.charAdded(item);
+                    }
                 }
 
-                this.clock.observe({lamport: baseLamport + op.text.length - 1, actor});
+                this.clock.observe({lamport: op.id.lamport + len - 1, actor: op.id.actor});
 
                 return;
             }
             case "node": {
-                const originItem = this.lookupTicket(op.origin);
-                const originKey = originItem && originItem.id.lamport === op.origin.lamport && originItem.id.actor === op.origin.actor ? originItem.key : keyOf(op.origin);
+                const originKey = keyOf(op.origin);
+                this.ensureOriginBoundary(originKey);
                 const item = newItem(op.id, originKey, "node", null as unknown as Line);
 
                 item.born = op.type;
                 item.boundary = op.boundary ?? "";
                 attrsFor(item).set("$type", {value: op.type, at: op.id});
                 Object.entries(op.attrs ?? {}).forEach(([k, v]) => attrsFor(item).set(k, {value: copyStoredValue(v), at: op.id}));
-                this.integrate(item, -1, originItem);
-                item.line && this.structureChanged(item);
+                this.integrate(item, -1);
+                item.line && this.textMarkerAdded(item);
                 this.clock.observe(op.id);
 
                 return;
             }
             case "del": {
+                this.isolateTargetIds(op.ids);
                 const at = keyOf(op.at);
-                const ids = op.ids;
 
-                for (let i = 0; i < ids.length; i += 1) {
-                    const item = this.live(ids[i]);
+                op.ids.forEach(id => {
+                    const item = this.live(id);
 
                     if (!item) {
-                        continue;
+                        return;
                     }
 
                     const was = isAlive(item);
@@ -902,14 +1288,16 @@ export class Doc {
                     delsFor(item).add(at);
 
                     if (was && !isAlive(item)) {
-                        item.kind === "char" || this.isInline(item) ? this.charRemoved(item) : this.structureChanged(item);
+                        if (item.kind === "char" || this.isInline(item)) this.charRemoved(item);
+                        else this.textMarkerRemoved(item);
                     }
-                }
+                });
                 this.clock.observe(op.at);
 
                 return;
             }
             case "undel": {
+                this.isolateTargetIds(op.ids);
                 const cancels = op.cancels.map(keyOf);
 
                 op.ids.forEach(id => {
@@ -927,42 +1315,20 @@ export class Doc {
                 return;
             }
             case "set": {
-                const ids = op.ids;
-                let lastLineKey = "";
-                let lastLineCache: BlockCache | undefined;
+                this.isolateTargetIds(op.ids);
+                op.ids.forEach(id => {
+                    const item = this.live(id);
+                    const current = item?.attrs.get(op.key);
 
-                for (let i = 0; i < ids.length; i += 1) {
-                    const item = this.live(ids[i]);
-                    if (!item) {
-                        continue;
-                    }
-                    const current = item.attrs.get(op.key);
-
-                    if (!current || compareTicket(op.at, current.at) > 0) {
+                    if (item && (!current || compareTicket(op.at, current.at) > 0)) {
                         // 글자 서식은 Block 객체를 바꾸지 않는다. 실제 LWW 쓰기일 때 그 문단의 모델만 비운다.
-                        const lineKey = item.line.key;
-                        if (lineKey !== lastLineKey) {
-                            lastLineKey = lineKey;
-                            lastLineCache = this.blockCache.get(lineKey) ?? this.previousBlocks.get(lineKey);
-                        }
-                        const block = lastLineCache?.of.get(item)?.block;
+                        const block = (this.blockCache.get(item.line.key) ?? this.previousBlocks.get(item.line.key))?.of.get(item)?.block;
 
-                        if (block) {
-                            this.textModels.delete(block);
-                            this.plainBlocks.delete(block);
-                        }
-                        const key = op.key;
-                        const value = op.value;
-                        attrsFor(item).set(key, {
-                            value: value === null || typeof value !== "object" ? value : copyStoredValue(value),
-                            at: op.at,
-                        });
-                        if (item.kind !== "char") {
-                            this.structureChanged(item);
-                            lastLineKey = "";
-                        }
+                        block && this.textModels.delete(block);
+                        attrsFor(item).set(op.key, {value: copyStoredValue(op.value), at: op.at});
+                        item.kind !== "char" && this.structureChanged(item);
                     }
-                }
+                });
                 this.clock.observe(op.at);
 
                 return;
@@ -989,35 +1355,13 @@ export class Doc {
         this.posCache.clear();
         this.visibleCache.clear();
         this.textModels = new WeakMap();
-        this.plainBlocks = new WeakSet();
         this.canonicalTexts = new WeakMap();
-    }
-
-    /** Locate a token inside a text block's strictly line-ordered chars array in O(1) amortized / O(log N) worst-case. */
-    private findInBlockChars(chars: Item[], target: Item, lastAt: number, targetLineIdx: number): number {
-        const len = chars.length;
-        if (len === 0) return -1;
-        if (chars[len - 1] === target) return len - 1;
-        if (lastAt >= 0 && lastAt < len && chars[lastAt] === target) return lastAt;
-        if (lastAt > 0 && lastAt - 1 < len && chars[lastAt - 1] === target) return lastAt - 1;
-        if (len <= 32) return chars.indexOf(target);
-        let lo = 0;
-        let hi = len - 1;
-        while (lo <= hi) {
-            const mid = (lo + hi) >>> 1;
-            const c = chars[mid];
-            if (c === target) return mid;
-            const idx = this.indexOf(c);
-            if (idx < targetLineIdx) lo = mid + 1;
-            else hi = mid - 1;
-        }
-        return chars.indexOf(target);
     }
 
     /**
      * 새로 들어온 글자(또는 글 안 노드)를 그 줄의 블록 목록에 끼워 넣는다. 왼쪽 산 토큰이 글자면 그 글자 뒤, 블록을 연 표지면
      * 그 블록 맨 앞. 그 밖(흡수된 표지, 표 뒤 가상 자리, 너무 긴 묘비 줄)은 그 줄만 다시 계산한다.
-     * 외부에 이미 내준 블록(ref.exposed)은 복사해 쓰고, 내부 전용이면 제자리에서 고쳐 써서 O(1)을 유지한다.
+     * 블록 목록은 바꾸지 않고 새로 만든다 — 이미 받아 간 목록을 들고 있는 쪽이 있어도 그 내용은 그대로다.
      */
     private charAdded(item: Item): void {
         const line = item.line;
@@ -1042,45 +1386,28 @@ export class Doc {
         }
 
         const left = i >= 0 && walked < MAX_TOMBSTONE_WALK ? items[i] : undefined;
-        const leftRef = left ? cache.of.get(left) : undefined;
-        const inBlock = leftRef?.block;
-        const openedRef = left && !inBlock ? cache.byMarker.get(left) : undefined;
-        const opened = openedRef?.block;
-        const ref = leftRef ?? (opened?.virtual ? undefined : openedRef);
-        const block = ref?.block;
+        const inBlock = left && cache.of.get(left)?.block;
+        const opened = left && !inBlock ? cache.byMarker.get(left)?.block : undefined;
+        const block = inBlock ?? (opened?.virtual ? undefined : opened);
 
-        if (!ref || !block) {
+        if (!block) {
             this.blockCache.delete(line.key);
 
             return;
         }
 
-        const at = inBlock ? this.findInBlockChars(block.chars, left!, ref.lastAt, i) + 1 : 0;
-        const ch = charOf(item);
-        const plainItem = item.kind === "char" && item.attrs.size === 0;
-
-        cache.of.set(item, ref);
-        ref.lastAt = at;
-
-        if (!ref.exposed) {
-            const len = block.chars.length;
-            if (at === len) {
-                block.chars.push(item);
-                block.text += ch;
-            } else {
-                block.chars.splice(at, 0, item);
-                block.text = block.text.slice(0, at) + ch + block.text.slice(at);
+        const at = inBlock ? block.chars.indexOf(left!) + 1 : 0;
+        let textAt = at;
+        if (block.chars.length !== block.text.length) {
+            if (at === block.chars.length) textAt = block.text.length;
+            else {
+                textAt = 0;
+                for (let k = 0; k < at; k += 1) textAt += block.chars[k].span;
             }
-            this.textModels.delete(block);
-            if (!plainItem) this.plainBlocks.delete(block);
-            return;
         }
 
-        const nextChars = block.chars.slice();
-        if (at === nextChars.length) nextChars.push(item);
-        else nextChars.splice(at, 0, item);
-        const nextText = at === block.text.length ? block.text + ch : block.text.slice(0, at) + ch + block.text.slice(at);
-        this.replaceBlock(cache, ref, block, nextChars, nextText, plainItem);
+        cache.of.set(item, cache.byMarker.get(block.marker)!);
+        this.replaceBlock(cache, block, [...block.chars.slice(0, at), item, ...block.chars.slice(at)], block.text.slice(0, textAt) + charOf(item) + block.text.slice(textAt));
     }
 
     /** 죽은 글자를 그 줄의 블록 목록에서 뺀다. 표 뒤 가상 자리가 비면 그 자리가 사라질 수 있어 그 줄만 다시 계산한다 */
@@ -1094,37 +1421,23 @@ export class Doc {
             return;
         }
 
-        const ref = cache.of.get(item);
-        const block = ref?.block;
-        const at = block ? this.findInBlockChars(block.chars, item, ref!.lastAt, this.indexOf(item)) : -1;
+        const block = cache.of.get(item)?.block;
+        const at = block ? block.chars.indexOf(item) : -1;
 
-        if (!ref || !block || at < 0 || (block.virtual && block.chars.length === 1)) {
+        if (!block || at < 0 || (block.virtual && block.chars.length === 1)) {
             this.blockCache.delete(line.key);
 
             return;
         }
 
-        cache.of.delete(item);
-        ref.lastAt = at;
-
-        if (!ref.exposed) {
-            const lastIdx = block.chars.length - 1;
-            if (at === lastIdx) {
-                block.chars.pop();
-                block.text = block.text.slice(0, at);
-            } else {
-                block.chars.splice(at, 1);
-                block.text = block.text.slice(0, at) + block.text.slice(at + 1);
-            }
-            this.textModels.delete(block);
-            return;
+        let textAt = at;
+        if (block.chars.length !== block.text.length) {
+            textAt = 0;
+            for (let k = 0; k < at; k += 1) textAt += block.chars[k].span;
         }
 
-        const nextChars = block.chars.slice();
-        if (at === nextChars.length - 1) nextChars.pop();
-        else nextChars.splice(at, 1);
-        const nextText = at === block.text.length - 1 ? block.text.slice(0, at) : block.text.slice(0, at) + block.text.slice(at + 1);
-        this.replaceBlock(cache, ref, block, nextChars, nextText, true);
+        cache.of.delete(item);
+        this.replaceBlock(cache, block, [...block.chars.slice(0, at), ...block.chars.slice(at + 1)], block.text.slice(0, textAt) + block.text.slice(textAt + item.span));
     }
 
     /** 시험용 — 고쳐 쓴 블록 목록이 처음부터 계산한 것과 같은지 */
@@ -1133,7 +1446,7 @@ export class Doc {
 
         this.blockCache.delete(lineKey);
 
-        const fresh = this.sourceBlocksInternal(lineKey);
+        const fresh = this.sourceBlocks(lineKey);
         const got = cachedBlockShape(blocks);
         const want = cachedBlockShape(fresh);
 
@@ -1144,38 +1457,168 @@ export class Doc {
         }
     }
 
-    private replaceBlock(cache: BlockCache, ref: TextRef, block: TextBlock, chars: Item[], text: string, preservePlain: boolean): void {
-        const next: TextBlock = {...block, chars, text};
-        if (preservePlain && this.plainBlocks.has(block)) this.plainBlocks.add(next);
-        const idx = cache.blocks.indexOf(block);
-
-        if (cache.blocksExposed) {
-            const blocks = cache.blocks.slice();
-            blocks[idx] = next;
-            cache.blocks = blocks;
-            cache.blocksExposed = false;
-        } else {
-            cache.blocks[idx] = next;
+    private replaceBlock(cache: BlockCache, block: TextBlock, chars: Item[], text: string): void {
+        const ref = cache.byMarker.get(block.marker)!;
+        let idx = ref.index;
+        if (cache.blocks[idx] !== block) {
+            idx = cache.blocks.indexOf(block);
+            ref.index = idx;
         }
+        const next: TextBlock = {...block, chars, text};
+        if (cache.shared) {
+            cache.blocks = cache.blocks.slice();
+            cache.shared = false;
+        }
+        cache.blocks[idx] = next;
         ref.block = next;
-        ref.exposed = false;
-        cache.allExposed = false;
+        if (block.virtual && (block.chars.length === 0) !== (chars.length === 0)) {
+            cache.layout = undefined;
+        }
     }
 
-    private lookupTicket(id: Ticket): Item | undefined {
-        const index = this.byKey;
-        return index instanceof KeyIndex && id.lamport >= 0 ? index.getTicket(id.lamport, id.actor) : index.get(keyOf(id));
+    /** Incrementally split a cached plain-flow TextBlock when a new primary text marker is inserted; falls back to `structureChanged`. */
+    private textMarkerAdded(item: Item): void {
+        const line = item.line;
+        const cache = this.blockCache.get(line.key);
+        if (
+            !cache ||
+            this.usesProjection ||
+            this.hasCardinality ||
+            this.isContainer(line.key) ||
+            !this.isTextMarker(item) ||
+            isHead(item) ||
+            !item.boundary ||
+            cache.boundaries.has(item.boundary)
+        ) {
+            this.structureChanged(item);
+            return;
+        }
+        const items = line.items;
+        let i = this.indexOf(item) - 1;
+        let walked = 0;
+        while (i >= 0 && !isAlive(items[i]) && !isHead(items[i]) && walked < MAX_TOMBSTONE_WALK) {
+            i -= 1;
+            walked += 1;
+        }
+        const left = i >= 0 && walked < MAX_TOMBSTONE_WALK ? items[i] : undefined;
+        const inRef = left ? cache.of.get(left) : undefined;
+        const openRef = left && !inRef ? cache.byMarker.get(left) : undefined;
+        const targetRef = inRef ?? openRef;
+        if (!targetRef || targetRef.block.virtual || targetRef.block.aliases.length > 0 || cache.blocks[targetRef.index] !== targetRef.block) {
+            this.structureChanged(item);
+            return;
+        }
+        const block = targetRef.block;
+        const splitCharIdx = inRef ? block.chars.indexOf(left!) + 1 : 0;
+        if (splitCharIdx < 0) {
+            this.structureChanged(item);
+            return;
+        }
+        let textSplitAt = splitCharIdx;
+        if (block.chars.length !== block.text.length) {
+            if (splitCharIdx === 0) textSplitAt = 0;
+            else if (splitCharIdx === block.chars.length) textSplitAt = block.text.length;
+            else {
+                textSplitAt = 0;
+                for (let k = 0; k < splitCharIdx; k += 1) textSplitAt += block.chars[k].span;
+            }
+        }
+        this.textModels.delete(block);
+        const headBlock: TextBlock = {
+            ...block,
+            chars: block.chars.slice(0, splitCharIdx),
+            text: block.text.slice(0, textSplitAt),
+        };
+        const tailType = this.typeOf(item);
+        const tailBlock: TextBlock = {
+            kind: "text",
+            marker: item,
+            type: tailType,
+            attrs: this.attrsOf(item, tailType),
+            aliases: [],
+            virtual: false,
+            chars: block.chars.slice(splitCharIdx),
+            text: block.text.slice(textSplitAt),
+        };
+        if (cache.shared) {
+            cache.blocks = cache.blocks.slice();
+            cache.shared = false;
+        }
+        const bIdx = targetRef.index;
+        targetRef.block = headBlock;
+        const tailRef: TextRef = {block: tailBlock, index: bIdx + 1};
+        cache.byMarker.set(item, tailRef);
+        for (const c of tailBlock.chars) cache.of.set(c, tailRef);
+        cache.blocks.splice(bIdx, 1, headBlock, tailBlock);
+        for (let k = bIdx + 2; k < cache.blocks.length; k += 1) {
+            const r = cache.byMarker.get(cache.blocks[k].marker);
+            if (r) r.index = k;
+        }
+        cache.boundaries.add(item.boundary);
+        cache.layout = undefined;
+        this.posCache.delete(line.key);
+        this.visibleCache.clear();
     }
 
-    private storeItem(item: Item): void {
-        const index = this.byKey;
-        if (index instanceof KeyIndex && item.id.lamport >= 0) index.setTicket(item.id.lamport, item.id.actor, item);
-        else index.set(item.key, item);
+    /** Incrementally merge two cached plain-flow TextBlocks when a primary text marker is deleted; falls back to `structureChanged`. */
+    private textMarkerRemoved(item: Item): void {
+        const line = item.line;
+        const cache = this.blockCache.get(line.key);
+        if (
+            !cache ||
+            this.usesProjection ||
+            this.hasCardinality ||
+            this.isContainer(line.key) ||
+            !this.isTextMarker(item) ||
+            isHead(item)
+        ) {
+            this.structureChanged(item);
+            return;
+        }
+        const ref = cache.byMarker.get(item);
+        if (!ref || ref.block.virtual || ref.block.aliases.length > 0 || ref.index <= 0 || cache.blocks[ref.index] !== ref.block) {
+            this.structureChanged(item);
+            return;
+        }
+        const prevBlock = cache.blocks[ref.index - 1];
+        if (!prevBlock || prevBlock.kind !== "text" || prevBlock.virtual) {
+            this.structureChanged(item);
+            return;
+        }
+        const prevRef = cache.byMarker.get(prevBlock.marker);
+        if (!prevRef || prevRef.block !== prevBlock) {
+            this.structureChanged(item);
+            return;
+        }
+        this.textModels.delete(prevBlock);
+        this.textModels.delete(ref.block);
+        const merged: TextBlock = {
+            ...prevBlock,
+            chars: prevBlock.chars.concat(ref.block.chars),
+            text: prevBlock.text + ref.block.text,
+        };
+        if (cache.shared) {
+            cache.blocks = cache.blocks.slice();
+            cache.shared = false;
+        }
+        const bIdx = ref.index;
+        prevRef.block = merged;
+        for (const c of ref.block.chars) cache.of.set(c, prevRef);
+        cache.byMarker.delete(item);
+        cache.boundaries.delete(item.boundary);
+        cache.blocks.splice(bIdx - 1, 2, merged);
+        for (let k = bIdx - 1; k < cache.blocks.length; k += 1) {
+            const r = cache.byMarker.get(cache.blocks[k].marker);
+            if (r) r.index = k;
+        }
+        cache.layout = undefined;
+        this.posCache.delete(line.key);
+        this.visibleCache.clear();
     }
 
     /** 압축되지 않은 토큰만. 압축된 묘비는 더 이상 바뀌지 않는다 */
     private live(id: Ticket): Item | undefined {
-        const item = this.lookupTicket(id) ?? this.get(keyOf(id));
+        const item = this.get(keyOf(id));
 
         return item && !item.compact ? item : undefined;
     }
@@ -1183,17 +1626,16 @@ export class Doc {
     /**
      * RGA: 기준 토큰이 있는 줄에서, 기준 토큰 바로 뒤. 단 나보다 이름표가 큰 토큰들은 건너뛴다.
      * @param hint 기준 토큰의 자리를 이미 알면 (연달아 친 글자)
-     * @param originHint 기준 토큰을 이미 찾았으면
      * @returns 들어간 자리
      */
-    private integrate(item: Item, hint: number, originHint?: Item): number {
-        const existing = this.lookupTicket(item.id);
+    private integrate(item: Item, hint: number): number {
+        const existing = this.byKey.get(item.key);
 
         if (existing) {
             return this.indexOf(existing);
         }
 
-        const origin = originHint ?? this.get(item.origin!);
+        const origin = this.get(item.origin!);
 
         if (!origin) {
             throw new Error(`기준 토큰 ${item.origin} 이 아직 없다 — 인과 순서가 깨졌다`);
@@ -1210,12 +1652,11 @@ export class Doc {
         }
 
         item.line = line;
-        if (i === line.items.length) line.items.push(item);
-        else line.items.splice(i, 0, item);
+        line.items.splice(i, 0, item);
         line.inserted += 1;
         item.index = i;
         item.indexAt = line.inserted;
-        this.storeItem(item);
+        this.byKey.set(item.key, item);
 
         return i;
     }
@@ -1229,7 +1670,7 @@ export class Doc {
         const items = line.items;
         const known = item.index;
 
-        if (known !== undefined && known >= 0) {
+        if (known !== undefined) {
             if (items[known] === item) {
                 return known;
             }
@@ -1288,10 +1729,21 @@ export class Doc {
 
         let removed = 0;
         const endpointPins = annotationEndpointKeys(this);
+        const itemHasPin = (item: Item): boolean => {
+            if (!endpointPins.size) return false;
+            if (item.span === 1) return endpointPins.has(item.key);
+            for (const pinKey of endpointPins) {
+                const t = ticketOf(pinKey);
+                if (t.actor === item.id.actor && t.lamport >= item.id.lamport && t.lamport < item.id.lamport + item.span) {
+                    return true;
+                }
+            }
+            return false;
+        };
 
         for (const line of this.lineMap.values()) {
             for (const item of line.items) {
-                if (item.compact || isAlive(item) || isHead(item) || endpointPins.has(item.key)) {
+                if (item.compact || isAlive(item) || isHead(item) || itemHasPin(item)) {
                     continue;
                 }
 
@@ -1323,11 +1775,7 @@ export class Doc {
                     item.origin === keyOf(tail!)
                 ) {
                     last.span += item.span;
-
-                    for (let i = 0; i < item.span; i += 1) {
-                        this.byKey.set(keyOf({lamport: item.id.lamport + i, actor: item.id.actor}), last);
-                    }
-
+                    this.indexSetSpan(item.id.actor, item.id.lamport, item.span, last);
                     continue;
                 }
 
@@ -1336,7 +1784,7 @@ export class Doc {
 
             removed += line.items.length - merged.length;
             line.items.length = 0;
-            line.items.push(...merged);
+            insertItemsAt(line.items, 0, merged);
             // 압축은 토큰을 빼서 자리가 왼쪽으로도 밀린다 — 다시 적는다
             this.reindex(line);
         }
@@ -1541,10 +1989,7 @@ export class Doc {
 
     /** 켜진 서식 (값 서식 포함). 연산이 도착한 순서와 무관하게 스키마의 서식 순서로 낸다 */
     marksOf(item: Item): Marks {
-        if (!this.schema || item.attrs.size === 0) return {};
-        const raw: Record<string, unknown> = {};
-        for (const [k, v] of item.attrs) raw[k] = v.value;
-        return canonMarks(this.schema, raw);
+        return this.schema ? canonMarks(this.schema, Object.fromEntries([...item.attrs].map(([k, v]) => [k, v.value]))) : {};
     }
 
     /** 글자 서식 이름·값이 스키마에 맞는가 — 켜기/끄기 서식은 true·false·null, 값 서식은 그 명세대로 */
@@ -1589,16 +2034,6 @@ export class Doc {
 
     // ── 모델 계산 ────────────────────────────────────────────────────────
 
-    private exposeCache(cache: BlockCache): void {
-        cache.blocksExposed = true;
-        if (!cache.allExposed) {
-            for (const ref of cache.byMarker.values()) {
-                ref.exposed = true;
-            }
-            cache.allExposed = true;
-        }
-    }
-
     /**
      * 흐름 줄의 살아 있는 토큰을 앞에서부터 읽어 블록 목록을 만든다. 죽은 토큰은 읽지 않으므로 GC 시점과 무관하다.
      *
@@ -1608,19 +2043,65 @@ export class Doc {
      *   그래서 표 앞뒤에는 언제나 커서를 둘 곳이 있고, 표 바로 뒤에 동시에 들어온 글자도 갈 곳이 있다.
      * - 표는 살아 있는 행과 열이 하나씩은 있어야 보인다.
      */
-    sourceBlocks(lineKey: string = MAIN): Block[] {
-        const blocks = this.sourceBlocksInternal(lineKey);
-        const cache = this.blockCache.get(lineKey);
-        if (cache) this.exposeCache(cache);
-        return blocks;
+    private ensureSourceCache(lineKey: string = MAIN): BlockCache | undefined {
+        const cached = this.blockCache.get(lineKey);
+        if (cached) {
+            Doc.verifyBlocks && this.verifyCached(lineKey, cached.blocks);
+            return cached;
+        }
+        this.sourceBlocks(lineKey);
+        return this.blockCache.get(lineKey);
     }
 
-    /** @internal Internal read without marking blocks/refs as externally exposed. */
-    sourceBlocksInternal(lineKey: string = MAIN): Block[] {
+    /** Read-only internal view of `blocks(lineKey)` that avoids marking `BlockCache` as externally shared. */
+    peekBlocks(lineKey: string = MAIN): readonly Block[] {
+        if (!this.usesProjection && !this.hasCardinality && !parseRequired(lineKey) && !parseTextStorage(lineKey)) {
+            return this.ensureSourceCache(lineKey)?.blocks ?? [];
+        }
+        return this.blocks(lineKey);
+    }
+
+    /**
+     * Cached `O(1)` visible-block & grouped-entry layout for a plain flow line.
+     * Remains valid across all intra-block character and mark edits; invalidated on structural edits or virtual emptiness flips.
+     */
+    cachedLineLayout(lineKey: string = MAIN): LineLayout | null {
+        if (this.usesProjection || this.hasCardinality || this.borrowReadValues || parseRequired(lineKey) || parseTextStorage(lineKey)) {
+            return null;
+        }
+        const cache = this.ensureSourceCache(lineKey);
+        if (!cache) return null;
+        if (cache.layout) return cache.layout;
+        const blocks = cache.blocks;
+        const visible: number[] = [];
+        const entries: LineLayoutEntry[] = [];
+        for (let b = 0; b < blocks.length; b += 1) {
+            const block = blocks[b];
+            if (block.kind === "text" && block.virtual && !block.chars.length) continue;
+            const flat = visible.length;
+            visible.push(b);
+            const owner = block.kind === "text" ? this.groupOf(lineKey, block.type) : null;
+            if (!owner) {
+                entries.push({group: null, key: "", flats: [flat]});
+            } else {
+                const groupValues = owner.spec.by.map(k => canonicalAttrValue(this.specOf(block.type)?.attrs?.[k], block.attrs[k]));
+                const key = `${owner.type}|${JSON.stringify(groupValues)}|`;
+                const last = entries.at(-1);
+                if (last && last.group === owner.type && last.key === key) last.flats.push(flat);
+                else entries.push({group: owner.type, key, flats: [flat]});
+            }
+        }
+        const layout: LineLayout = {visible, entries};
+        cache.layout = layout;
+        return layout;
+    }
+
+    sourceBlocks(lineKey: string = MAIN): Block[] {
         const cached = this.blockCache.get(lineKey);
 
         if (cached) {
             Doc.verifyBlocks && this.verifyCached(lineKey, cached.blocks);
+            cached.shared = true;
 
             return cached.blocks;
         }
@@ -1639,18 +2120,11 @@ export class Doc {
         this.need();
 
         const primaryOf = new Map<string, Item>();
-        const retained = this.placements.active ? new Set(this.placements.values().map(op => keyOf(op.target))) : null;
-        const lineItems = line.items;
-        for (let i = 0; i < lineItems.length; i += 1) {
-            const item = lineItems[i];
-            if (item.kind !== "char" && isAlive(item) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) {
-                primaryOf.set(item.boundary, item);
-            }
-        }
+        const retained = new Set(this.placements.values().map(op => keyOf(op.target)));
+        for (const item of line.items) if (isAlive(item) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) primaryOf.set(item.boundary, item);
 
-        for (let i = 0; i < lineItems.length; i += 1) {
-            const item = lineItems[i];
-            if (item.kind !== "char" && (isAlive(item) || isHead(item) || (retained !== null && retained.has(item.key))) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) {
+        for (const item of line.items) {
+            if ((isAlive(item) || isHead(item) || retained.has(item.key)) && this.isTextMarker(item) && !primaryOf.has(item.boundary)) {
                 primaryOf.set(item.boundary, item);
             }
         }
@@ -1671,14 +2145,12 @@ export class Doc {
             }
         };
 
-        const isContainerFlow = flow.shape === "container";
-        for (let i = 0; i < lineItems.length; i += 1) {
-            const item = lineItems[i];
-            if (isContainerFlow && item.kind === "node" && !this.isInline(item) && !isHead(item) && !isAlive(item) && !(retained !== null && retained.has(item.key))) {
+        for (const item of line.items) {
+            if (flow.shape === "container" && item.kind === "node" && !this.isInline(item) && !isHead(item) && !isAlive(item) && !retained.has(item.key)) {
                 current = null;
                 pending = null;
             }
-            if ((!isAlive(item) && !isHead(item) && !(retained !== null && retained.has(item.key))) || item.kind === "head" || (isContainerFlow && isHead(item))) {
+            if ((!isAlive(item) && !isHead(item) && !retained.has(item.key)) || item.kind === "head" || flow.shape === "container" && isHead(item)) {
                 continue;
             }
 
@@ -1718,13 +2190,10 @@ export class Doc {
         const of = new Map<Item, TextRef>();
         const byMarker = new Map<Item, TextRef>();
 
-        for (let i = 0; i < blocks.length; i += 1) {
-            const block = blocks[i];
+        blocks.forEach((block, i) => {
             if (block.kind === "text") {
                 let b: TextBlock = block;
-                const priorRef = !b.virtual ? previous?.byMarker.get(b.marker) : undefined;
-                const prior = priorRef?.block;
-                let exposed = false;
+                const prior = !b.virtual && previous?.byMarker.get(b.marker)?.block;
 
                 if (prior && prior.type === b.type && JSON.stringify(prior.attrs) === JSON.stringify(b.attrs) &&
                     prior.chars.length === b.chars.length && prior.chars.every((c, j) => c === b.chars[j]) &&
@@ -1732,26 +2201,15 @@ export class Doc {
                     // 토큰·종류·속성·흡수 표지가 모두 같을 때만 예전 불변 문단과 모델을 쓴다.
                     b = prior;
                     blocks[i] = prior;
-                    exposed = priorRef!.exposed;
                 } else {
-                    let text = "";
-                    let plain = true;
-                    const chars = b.chars;
-                    for (let j = 0; j < chars.length; j += 1) {
-                        const c = chars[j];
-                        text += charOf(c);
-                        if (plain && (c.kind !== "char" || c.attrs.size > 0)) plain = false;
-                    }
-                    b.text = text;
-                    if (plain) this.plainBlocks.add(b);
+                    b.text = b.chars.map(charOf).join("");
                 }
-                const ref: TextRef = {block: b, exposed, lastAt: b.chars.length};
-                const chars = b.chars;
-                for (let j = 0; j < chars.length; j += 1) of.set(chars[j], ref);
+                const ref: TextRef = {block: b, index: i};
+                b.chars.forEach(c => of.set(c, ref));
                 byMarker.set(b.marker, ref);
             }
-        }
-        this.blockCache.set(lineKey, {blocks, of, byMarker, blocksExposed: false, allExposed: false});
+        });
+        this.blockCache.set(lineKey, {blocks, of, byMarker, boundaries: new Set(primaryOf.keys()), shared: true});
 
         return blocks;
     }
@@ -1768,7 +2226,7 @@ export class Doc {
         return head;
     }
 
-    get hasCardinality(): boolean { return this._hasCardinality; }
+    get hasCardinality(): boolean { return !!this.schema && Object.values(this.schema.nodes).some(spec => spec.shape === "flow" && Object.keys(spec.childRules ?? {}).length > 0); }
     private readonly overflowBlocks = new Map<string, Block[]>();
 
     private requiredItem(address: RequiredAddress, requested: string): Item | undefined {
@@ -1881,7 +2339,7 @@ export class Doc {
             }
             this.tokenLocationsVersion = this.revision;
         }
-        return this.tokenLocations.get(key) ?? {line: this.logicalLineOf(item), visible: false};
+        return this.tokenLocations.get(item.key) ?? {line: this.logicalLineOf(item), visible: false};
     }
 
     get hasMoves(): boolean { return this.placements.active; }
@@ -2006,7 +2464,6 @@ export class Doc {
     private logicalBlocksLines = -1;
     private readonly logicalBlocks = new Map<string, Block[]>();
     blocks(lineKey: string = MAIN): Block[] {
-        if (!this.usesProjection && !this._hasCardinality) return this.sourceBlocks(lineKey);
         if (!this.usesProjection || parseRequired(lineKey) || parseTextStorage(lineKey)) return this.projectedBlocks(lineKey);
         for (const movement of this.placements.values()) this.get(keyOf(movement.parent));
         if (this.logicalBlocksVersion !== this.revision || this.logicalBlocksLines !== this.lineMap.size) this.logicalBlocks.clear();
@@ -2015,31 +2472,6 @@ export class Doc {
         const blocks = this.projectedBlocks(lineKey);
         this.logicalBlocksVersion = this.revision; this.logicalBlocksLines = this.lineMap.size;
         this.logicalBlocks.set(lineKey, blocks); return blocks;
-    }
-
-    /** @internal Internal read without marking blocks/refs as externally exposed. */
-    blocksInternal(lineKey: string = MAIN): Block[] {
-        if (!this.usesProjection && !this._hasCardinality) return this.sourceBlocksInternal(lineKey);
-        return this.blocks(lineKey);
-    }
-
-    /** @internal Cache visible block indices and grouping entries on BlockCache for standard flow lines. */
-    cachedLineLayout(
-        lineKey: string,
-        compute: (doc: Doc, lineKey: string, blocks: Block[]) => {visible: number[]; entries: Array<{group: string | null; key: string; flats: number[]}>},
-    ): {blocks: Block[]; visibleCache: number[]; entriesCache: Array<{group: string | null; key: string; flats: number[]}>} | null {
-        if (this.borrowReadValues || this.readValueGuard || this.usesProjection || this._hasCardinality) {
-            return null;
-        }
-        const blocks = this.sourceBlocksInternal(lineKey);
-        const cache = this.blockCache.get(lineKey);
-        if (!cache) return null;
-        if (!cache.visibleCache || !cache.entriesCache) {
-            const layout = compute(this, lineKey, blocks);
-            cache.visibleCache = layout.visible;
-            cache.entriesCache = layout.entries;
-        }
-        return cache as {blocks: Block[]; visibleCache: number[]; entriesCache: Array<{group: string | null; key: string; flats: number[]}>};
     }
 
     private projectedBlocks(lineKey: string = MAIN): Block[] {
@@ -2332,11 +2764,10 @@ export class Doc {
      */
     withReadProjection<T>(read: (projection: Doc) => T, guard?: (value: unknown) => void): T {
         if (this.readProjectionCache?.version !== this.version) {
-            const projection = new Doc(this.actor, this.schema);
+            const projection = new Doc(this.actor, this.schema, {runCompression: this.runCompression});
             const baseIndex = this.byKey;
             class ReadIndex extends KeyIndex<Item> {
                 override get(key: string): Item | undefined { return super.get(key) ?? baseIndex.get(key); }
-                override getTicket(id: number, name: string): Item | undefined { return super.getTicket(id, name) ?? baseIndex.getTicket(id, name); }
             }
             Object.assign(projection, {lineMap: new Map(this.lineMap), byKey: new ReadIndex(),
                 placements: this.placements, revision: this.revision, borrowReadValues: true,
@@ -2357,7 +2788,7 @@ export class Doc {
     }
 
     private rawFlow(lineKey: string): NodeJSON[] {
-        return this.blocksInternal(lineKey)
+        return this.blocks(lineKey)
             .filter(b => !(b.kind === "text" && b.virtual && !b.chars.length))
             .map(b => this.rawBlock(b));
     }
@@ -2376,49 +2807,37 @@ export class Doc {
         Object.keys(b.attrs).length && (node.attrs = {...b.attrs});
 
         if (b.kind === "text") {
-            if (this.plainBlocks.has(b)) {
-                node.runs = b.text.length ? [{text: b.text, marks: {}}] : [];
-                this.textModels.set(b, node);
-            } else {
-                const units: Unit[] = [];
-                const spanMarks = this._spanMarks;
-                let last: Extract<Unit, {ch: string}> | undefined;
-                let signature = "";
-                const chars = b.chars;
-                const text = b.text;
-                let runStart = -1;
-                const flushRun = (end: number) => {
-                    if (last && runStart >= 0) {
-                        last.ch = text.slice(runStart, end);
-                        runStart = -1;
+            const units: Unit[] = [];
+            const spanMarks = Object.values(this.need().nodes).flatMap(spec => spec.shape === "span" ? [spec.mark] : []);
+            let last: Extract<Unit, {ch: string}> | undefined;
+            let signature = "";
+            for (const c of b.chars) {
+                if (c.kind !== "char") {
+                    units.push({inline: c.born, attrs: this.attrsOf(c, c.born)});
+                    last = undefined;
+                    continue;
+                }
+                if (c.attrs.size === 0) {
+                    if (last && signature === "{}") last.ch += c.ch;
+                    else {
+                        last = {ch: c.ch, marks: {}};
+                        signature = "{}";
+                        units.push(last);
                     }
-                };
-                for (let i = 0; i < chars.length; i += 1) {
-                    const c = chars[i];
-                    if (c.kind !== "char") {
-                        flushRun(i);
-                        units.push({inline: c.born, attrs: this.attrsOf(c, c.born)});
-                        last = undefined;
-                        continue;
-                    }
-                    const plainChar = c.attrs.size === 0;
-                    const marks = plainChar ? {} : this.marksOf(c);
-                    const key = plainChar ? "{}" : JSON.stringify(marks);
-                    // Span grouping compares values by identity, including JSON objects.
-                    if (last && signature === key && (plainChar || spanMarks.every(mark => last!.marks[mark] === marks[mark]))) {
-                        continue;
-                    }
-                    flushRun(i);
+                    continue;
+                }
+                const marks = this.marksOf(c), key = JSON.stringify(marks);
+                // Span grouping compares values by identity, including JSON objects.
+                if (last && signature === key && spanMarks.every(mark => last!.marks[mark] === marks[mark])) last.ch += c.ch;
+                else {
                     last = {ch: c.ch, marks};
-                    runStart = i;
                     signature = key;
                     units.push(last);
                 }
-                flushRun(chars.length);
-
-                node.runs = unitsToRuns(this.need(), units);
-                this.textModels.set(b, node);
             }
+
+            node.runs = unitsToRuns(this.need(), units);
+            this.textModels.set(b, node);
         } else if (b.kind === "grid") {
             const parts = gridParts(this.need(), b.type)!;
 
@@ -2472,7 +2891,7 @@ export class Doc {
             return null;
         }
 
-        const block = this.blocksInternal(ref.line)[ref.b];
+        const block = this.blocks(ref.line)[ref.b];
 
         if (block.kind !== "text" || block.virtual || !this.visible(ref.line)) {
             return null;
@@ -2485,7 +2904,7 @@ export class Doc {
             ? {shape: "container", children: [block.type]}
             : {shape: "flow", children: [block.type], default: block.type};
         const schema: Schema = {...source, nodes: {...source.nodes, [source.root]: scopedRoot}};
-        const read = (): NodeJSON => canonical(schema, {type: schema.root, children: [this.rawBlock(this.blocksInternal(ref.line)[ref.b])]});
+        const read = (): NodeJSON => canonical(schema, {type: schema.root, children: [this.rawBlock(this.blocks(ref.line)[ref.b])]});
 
         return {schema, path, read, edits: edits.map(edit => ({...edit, at: [0, edit.at.at(-1)!]}))};
     }
@@ -2504,7 +2923,7 @@ export class Doc {
         options.preflight?.();
         if (this.schema?.domain === "graphic") {
             // Validate the complete batch before the first live token or clock change.
-            const staged = Doc.fromSnapshot(this.actor, this.snapshot(), this.schema);
+            const staged = Doc.fromSnapshot(this.actor, this.snapshot(), this.schema, {runCompression: this.runCompression});
             compileEdits(staged, edits);
         }
         const want = options.normalize || !!this.editListener;
@@ -2535,9 +2954,9 @@ export class Doc {
 
     // ── 위치 ↔ 토큰 ─────────────────────────────────────────────────────
 
-    /** @internal Internal textAt read without marking the TextBlock as externally exposed. */
-    textAtInternal(pos: Pos): TextBlock {
-        const block = this.blocksInternal(lineKeyOf(pos))[pos.b];
+    /** 위치가 있는 text 블록 */
+    textAt(pos: Pos): TextBlock {
+        const block = this.peekBlocks(lineKeyOf(pos))[pos.b];
 
         if (block?.kind !== "text") {
             throw new Error(`글자 자리가 아니다: ${JSON.stringify(pos)}`);
@@ -2546,36 +2965,133 @@ export class Doc {
         return block;
     }
 
-    /** 위치가 있는 text 블록 */
-    textAt(pos: Pos): TextBlock {
-        const lineKey = lineKeyOf(pos);
-        const block = this.blocksInternal(lineKey)[pos.b];
-
-        if (block?.kind !== "text") {
-            throw new Error(`글자 자리가 아니다: ${JSON.stringify(pos)}`);
+    /** Locate the Item and inner offset covering UTF-16 `offset` inside `block`. */
+    locateOffset(block: TextBlock, offset: number): {item: Item; innerOffset: number; index: number} | null {
+        if (offset < 0 || offset >= block.text.length) return null;
+        if (block.chars.length === block.text.length) {
+            const item = block.chars[offset];
+            return item ? {item, innerOffset: 0, index: offset} : null;
         }
+        let pos = 0;
+        for (let i = 0; i < block.chars.length; i += 1) {
+            const item = block.chars[i];
+            const next = pos + item.span;
+            if (offset < next) {
+                return {item, innerOffset: offset - pos, index: i};
+            }
+            pos = next;
+        }
+        return null;
+    }
 
-        const cache = this.blockCache.get(lineKey);
-        const ref = cache?.byMarker.get(block.marker);
-        if (ref && ref.block === block) ref.exposed = true;
+    /** Exact logical Ticket at UTF-16 `offset` inside `block`. */
+    ticketAtBlockOffset(block: TextBlock, offset: number): Ticket {
+        const hit = this.locateOffset(block, offset);
+        if (!hit) throw new Error(`글자 자리 범위를 벗어났다: ${offset}`);
+        return hit.innerOffset === 0
+            ? hit.item.id
+            : {lamport: hit.item.id.lamport + hit.innerOffset, actor: hit.item.id.actor};
+    }
 
-        return block;
+    /** Exact logical Ticket immediately to the left of `pos` (or block marker at offset 0). */
+    leftTicketOf(pos: Pos): Ticket {
+        const block = this.textAt(pos);
+        return pos.o > 0 ? this.ticketAtBlockOffset(block, pos.o - 1) : block.marker.id;
+    }
+
+    /** Collect logical Tickets in UTF-16 range `[from, to)` of `block`. */
+    ticketsInTextRange(block: TextBlock, from: number, to: number, charsOnly = false): Ticket[] {
+        const start = Math.max(0, from);
+        const end = Math.min(block.text.length, to);
+        if (end <= start) return [];
+        const out: Ticket[] = [];
+        let pos = 0;
+        for (const item of block.chars) {
+            const itemEnd = pos + item.span;
+            if (itemEnd > start && pos < end) {
+                if (!charsOnly || item.kind === "char") {
+                    if (item.span === 1) {
+                        out.push(item.id);
+                    } else {
+                        const lo = Math.max(0, start - pos);
+                        const hi = Math.min(item.span, end - pos);
+                        for (let k = lo; k < hi; k += 1) {
+                            out.push({lamport: item.id.lamport + k, actor: item.id.actor});
+                        }
+                    }
+                }
+            }
+            pos = itemEnd;
+            if (pos >= end) break;
+        }
+        return out;
+    }
+
+    /** Collect every logical Ticket across all items in `block.chars`. */
+    allTicketsInBlock(block: TextBlock): Ticket[] {
+        const out: Ticket[] = [];
+        for (const item of block.chars) {
+            if (item.span === 1) {
+                out.push(item.id);
+            } else {
+                for (let k = 0; k < item.span; k += 1) {
+                    out.push({lamport: item.id.lamport + k, actor: item.id.actor});
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Check if `[from, to)` in `block` contains at least one `char` token. */
+    hasCharInRange(block: TextBlock, from: number, to: number): boolean {
+        const start = Math.max(0, from);
+        const end = Math.min(block.text.length, to);
+        if (end <= start) return false;
+        let pos = 0;
+        for (const item of block.chars) {
+            const itemEnd = pos + item.span;
+            if (itemEnd > start && pos < end && item.kind === "char") return true;
+            pos = itemEnd;
+            if (pos >= end) break;
+        }
+        return false;
+    }
+
+    /** Return UTF-16 offset of `key` inside `block`, or -1 if absent. */
+    offsetOfKeyInBlock(block: TextBlock, key: string): number {
+        const target = ticketOf(key);
+        let pos = 0;
+        for (const item of block.chars) {
+            if (item.span === 1) {
+                if (item.key === key) return pos;
+            } else if (
+                item.id.actor === target.actor &&
+                target.lamport >= item.id.lamport &&
+                target.lamport < item.id.lamport + item.span &&
+                keyOf(target) === key
+            ) {
+                return pos + (target.lamport - item.id.lamport);
+            }
+            pos += item.span;
+        }
+        return -1;
     }
 
     /** 위치의 왼쪽 토큰 (블록 맨 앞이면 그 블록의 표지. 빈 자리면 앞의 표·구분선) */
     leftOf(pos: Pos): Item {
-        const block = this.textAtInternal(pos);
-
-        return pos.o > 0 ? block.chars[pos.o - 1] : block.marker;
+        const block = this.textAt(pos);
+        if (pos.o <= 0) return block.marker;
+        const hit = this.locateOffset(block, pos.o - 1);
+        return hit ? hit.item : block.marker;
     }
 
     /** 위치의 오른쪽 토큰 키 (블록 끝이면 다음 블록 표지, 줄 끝이면 "end") */
     rightKeyOf(pos: Pos): string {
-        const blocks = this.blocksInternal(lineKeyOf(pos));
-        const block = this.textAtInternal(pos);
+        const blocks = this.peekBlocks(lineKeyOf(pos));
+        const block = this.textAt(pos);
 
-        if (pos.o < block.chars.length) {
-            return block.chars[pos.o].key;
+        if (pos.o < block.text.length) {
+            return keyOf(this.ticketAtBlockOffset(block, pos.o));
         }
 
         return blocks[pos.b + 1]?.marker.key ?? "end";
@@ -2590,7 +3106,7 @@ export class Doc {
 
         const map = new Map<Item, {b: number; o: number}>();
 
-        this.blocksInternal(lineKey).forEach((block, b) => {
+        this.peekBlocks(lineKey).forEach((block, b) => {
             if (block.kind !== "text") {
                 // 표·구분선 "바로 뒤" = 다음 블록 맨 앞 (언제나 text 블록이 뒤따른다)
                 map.set(block.marker, {b: b + 1, o: 0});
@@ -2603,9 +3119,13 @@ export class Doc {
             for (const part of block.parts ?? []) {
                 map.set(part.marker, {b, o: offset});
                 part.aliases.forEach(alias => map.set(alias, {b, o: offset}));
-                offset += part.chars.length;
+                offset += part.text.length;
             }
-            block.chars.forEach((c, o) => map.set(c, {b, o: o + 1}));
+            let charEnd = 0;
+            for (const c of block.chars) {
+                charEnd += c.span;
+                map.set(c, {b, o: charEnd});
+            }
         });
         this.posCache.set(lineKey, map);
 
@@ -2619,18 +3139,26 @@ export class Doc {
      */
     posAfter(key: string): Pos {
         const item = this.get(key);
-
-        return item ? this.posFrom(item) : {b: 0, o: 0};
+        if (!item) return {b: 0, o: 0};
+        let tailAdjust = 0;
+        if (!item.compact && item.kind === "char" && item.span > 1) {
+            const t = ticketOf(key);
+            if (t.actor === item.id.actor && t.lamport >= item.id.lamport && t.lamport < item.id.lamport + item.span) {
+                tailAdjust = item.id.lamport + item.span - 1 - t.lamport;
+            }
+        }
+        return this.posFrom(item, tailAdjust);
     }
 
-    private posFrom(item: Item): Pos {
+    private posFrom(item: Item, tailAdjust = 0): Pos {
+        const ownIndex = this.indexOf(item);
         if (this.usesProjection || this.hasCardinality) {
             const location = this.tokenLocation(item.key);
             if (location?.visible) {
                 const map = this.posMap(location.line);
-                for (let index = this.indexOf(item); index >= 0; index--) {
+                for (let index = ownIndex; index >= 0; index--) {
                     const position = map.get(item.line.items[index]);
-                    if (position) return posIn(location.line, position.b, position.o);
+                    if (position) return posIn(location.line, position.b, position.o - (index === ownIndex ? tailAdjust : 0));
                 }
             }
         }
@@ -2642,11 +3170,11 @@ export class Doc {
 
         const map = this.posMap(line.key);
 
-        for (let i = this.indexOf(item); i >= 0; i -= 1) {
+        for (let i = ownIndex; i >= 0; i -= 1) {
             const p = map.get(line.items[i]);
 
             if (p) {
-                return posIn(line.key, p.b, p.o);
+                return posIn(line.key, p.b, p.o - (i === ownIndex ? tailAdjust : 0));
             }
         }
 
@@ -2691,7 +3219,7 @@ export class Doc {
 
     /** 화면 위치를 커서용 토큰 키로 */
     anchorOf(pos: Pos): string {
-        return this.leftOf(pos).key;
+        return keyOf(this.leftTicketOf(pos));
     }
 
     /** 두 위치 사이의 글자 토큰 (같은 줄만) */
@@ -2708,7 +3236,19 @@ export class Doc {
             const block = blocks[b];
 
             if (block.kind === "text") {
-                chars.push(...block.chars.slice(b === a.b ? a.o : 0, b === z.b ? z.o : block.chars.length));
+                const start = b === a.b ? a.o : 0;
+                const end = b === z.b ? z.o : block.text.length;
+                if (block.chars.length === block.text.length) {
+                    chars.push(...block.chars.slice(start, end));
+                } else if (end > start) {
+                    let off = 0;
+                    for (const c of block.chars) {
+                        const next = off + c.span;
+                        if (next > start && off < end) chars.push(c);
+                        off = next;
+                        if (off >= end) break;
+                    }
+                }
             }
         }
 
@@ -2754,7 +3294,7 @@ export class Doc {
         const block = this.blocks(lineKey)[b];
 
         if (block.kind === "text") {
-            return posIn(lineKey, b, end ? block.chars.length : 0);
+            return posIn(lineKey, b, end ? block.text.length : 0);
         }
 
         if (block.kind === "grid") {
@@ -2800,11 +3340,14 @@ export class Doc {
     /** 내 편집으로 만든 연산을 적용한다. 속성 undo가 이전 상태를 식별하도록 값과 쓰기 ID를 기억한다 */
     private run(ops: Op[]): Op[] {
         ops.forEach(op => {
-            op.t === "set" && this.priors.set(op, op.ids.map(id => {
-                const prior = this.live(id)?.attrs.get(op.key);
+            if (op.t === "set") {
+                this.isolateTargetIds(op.ids);
+                this.priors.set(op, op.ids.map(id => {
+                    const prior = this.live(id)?.attrs.get(op.key);
 
-                return {id, value: prior?.value, at: prior?.at};
-            }));
+                    return {id, value: prior?.value, at: prior?.at};
+                }));
+            }
             if (op.t === "move") {
                 const prior = this.placementOf(op.target);
                 if (prior) this.movementPriors.set(op, prior);
@@ -2829,10 +3372,42 @@ export class Doc {
 
     // ── 스냅숏 ────────────────────────────────────────────────────────────
 
+    /** Serialize the full CRDT document state into a compact `"DSB1"` binary snapshot (`Uint8Array`). */
+    toBinary(): Uint8Array {
+        return encodeBinarySnapshot(this.snapshot());
+    }
+
+    /** Restore a `Doc` directly from a `"DSB1"` binary snapshot (`Uint8Array` or `ArrayBuffer`). */
+    static fromBinary(
+        actor: string,
+        bytes: Uint8Array | ArrayBuffer | ArrayBufferView,
+        schema: Schema | null = null,
+        options: DocOptions & {decode?: BinaryDecodeOptions} = {},
+    ): Doc {
+        const snapshot = decodeBinarySnapshot(bytes, options.decode);
+        return Doc.fromSnapshot(actor, snapshot, schema, options);
+    }
+
     snapshot(): Snapshot {
         const fields = !!this.schema && Object.values(this.schema.nodes).some(spec => Object.values(spec.attrs ?? {}).some(isFieldSpec));
         const annotations = this.lineMap.has(ANNOTATION_HEAD_KEY);
-        const capabilities = [...(this.usesProjection ? PLACEMENT_CAPABILITY : []), ...(this.hasCardinality ? CARDINALITY_CAPABILITY : []), ...(fields ? FIELDS_CAPABILITY : []), ...(annotations ? ANNOTATIONS_CAPABILITY : [])];
+        let hasLiveTextRuns = false;
+        for (const line of this.lineMap.values()) {
+            for (const item of line.items) {
+                if (!item.compact && item.kind === "char" && item.span > 1) {
+                    hasLiveTextRuns = true;
+                    break;
+                }
+            }
+            if (hasLiveTextRuns) break;
+        }
+        const capabilities = [
+            ...(this.usesProjection ? PLACEMENT_CAPABILITY : []),
+            ...(this.hasCardinality ? CARDINALITY_CAPABILITY : []),
+            ...(fields ? FIELDS_CAPABILITY : []),
+            ...(annotations ? ANNOTATIONS_CAPABILITY : []),
+            ...(hasLiveTextRuns ? TEXT_RUNS_CAPABILITY : []),
+        ];
         return {
             ...(capabilities.length ? {format: 2 as const, capabilities, moves: copyStoredValue(this.placements.values())} : {}),
             lamport: this.clock.lamport,
@@ -2845,7 +3420,7 @@ export class Doc {
         };
     }
 
-    static fromSnapshot(actor: string, snapshot: Snapshot, schema: Schema | null = null): Doc {
+    static fromSnapshot(actor: string, snapshot: Snapshot, schema: Schema | null = null, options: DocOptions = {}): Doc {
         if (!annotationJsonOk(snapshot, 128)) throw new Error("Snapshot must contain finite plain JSON data without accessors");
         if (!Number.isSafeInteger(snapshot.lamport) || snapshot.lamport < 0) throw new Error("Invalid snapshot Lamport clock");
         if (snapshot.format !== undefined && snapshot.format !== 2) throw new Error("Unsupported snapshot format");
@@ -2856,15 +3431,21 @@ export class Doc {
         const annotationState = snapshot.lines.some(line => line.key === ANNOTATION_HEAD_KEY || line.slot === ANNOTATION_SLOT || line.items.some(item => item.b === ANNOTATION_TYPE));
         const placementState = !!snapshot.moves?.length || snapshot.lines.some(line => !!parseTextStorage(line.key) || line.items.some(item => item.a?.some(([key]) => key === "$join")));
         const fieldState = fields || snapshot.lines.some(line => line.items.some(item => item.a?.some(([key]) => key.startsWith("$field:") || key.startsWith("$cell:") && key.includes("|$field:"))));
-        const requiredCapabilities = [...(annotationState ? ANNOTATIONS_CAPABILITY : []), ...(placementState ? PLACEMENT_CAPABILITY : []), ...(fieldState ? FIELDS_CAPABILITY : []), ...(cardinality || snapshot.lines.some(line => !!parseRequired(line.key)) ? CARDINALITY_CAPABILITY : [])];
+        const textRunsState = snapshot.lines.some(line => line.items.some(item => item.k === undefined && item.z !== 1 && (item.s ?? 1) > 1));
+        const requiredCapabilities = [
+            ...(annotationState ? ANNOTATIONS_CAPABILITY : []),
+            ...(placementState ? PLACEMENT_CAPABILITY : []),
+            ...(fieldState ? FIELDS_CAPABILITY : []),
+            ...(cardinality || snapshot.lines.some(line => !!parseRequired(line.key)) ? CARDINALITY_CAPABILITY : []),
+            ...(textRunsState ? TEXT_RUNS_CAPABILITY : []),
+        ];
         if ((requiredCapabilities.length || features.size) && snapshot.format !== 2) throw new Error("Feature snapshots require format 2");
         if (requiredCapabilities.some(capability => !features.has(capability))) throw new Error("Feature snapshot is missing its required capability");
-        const doc = new Doc(actor, schema);
+        const doc = new Doc(actor, schema, options);
         const owners: Array<[Line, string]> = [];
 
         doc.lineMap.clear();
         doc.byKey.clear();
-        const snapshotKeys = new Set<string>();
         snapshot.lines.forEach(s => {
             if (doc.lineMap.has(s.key)) throw new Error("Duplicate snapshot line identity");
             const line: Line = {key: s.key, owner: null, slot: s.slot, items: [], inserted: 0};
@@ -2872,14 +3453,19 @@ export class Doc {
             s.items.forEach(j => {
                 const item = itemFromJSON(j, line, line.items.at(-1));
 
-                if (!Number.isSafeInteger(item.span) || item.span < 1 || !Number.isSafeInteger(item.id.lamport) || item.id.lamport < 0 || !Number.isSafeInteger(item.id.lamport + item.span - 1)) throw new Error("Invalid snapshot token identity or span");
+                if (!Number.isSafeInteger(item.span) || item.span < 1 || !Number.isSafeInteger(item.id.lamport) || item.id.lamport < 0 || !Number.isSafeInteger(item.id.lamport + item.span - 1) || !item.id.actor) throw new Error("Invalid snapshot token identity or span");
+                if (!item.compact && (item.kind === "char" ? item.ch.length !== item.span : item.span !== 1)) throw new Error("Invalid snapshot token span payload");
                 line.items.push(item);
 
-                for (let i = 0; i < item.span; i += 1) {
-                    const tokenKey = keyOf({lamport: item.id.lamport + i, actor: item.id.actor});
-                    if (snapshotKeys.has(tokenKey)) throw new Error("Duplicate snapshot token identity");
-                    snapshotKeys.add(tokenKey);
-                    doc.byKey.set(i === 0 ? item.key : keyOf({lamport: item.id.lamport + i, actor: item.id.actor}), item);
+                if (item.span === 1 || item.key !== keyOf(item.id)) {
+                    for (let i = 0; i < item.span; i += 1) {
+                        const tokenKey = i === 0 ? item.key : keyOf({lamport: item.id.lamport + i, actor: item.id.actor});
+                        if (doc.byKey.has(tokenKey)) throw new Error("Duplicate snapshot token identity");
+                        doc.byKey.set(tokenKey, item);
+                    }
+                } else {
+                    if (doc.indexHasAnyInSpan(item.id.actor, item.id.lamport, item.span)) throw new Error("Duplicate snapshot token identity");
+                    doc.indexSetSpan(item.id.actor, item.id.lamport, item.span, item);
                 }
             });
             if (line.items[0]?.key !== line.key || !isHead(line.items[0])) throw new Error("Snapshot line is missing its canonical head");
@@ -2947,23 +3533,13 @@ export class Doc {
     }
 }
 
-const copyPlainRecord = <T extends Record<string, unknown>>(obj: T): T => {
-    const out: Record<string, unknown> = {};
-    for (const key in obj) {
-        if (Object.prototype.hasOwnProperty.call(obj, key)) {
-            out[key] = copyStoredValue(obj[key]);
-        }
-    }
-    return out as T;
-};
-
 const copyRun = (run: Run): Run => "text" in run
-    ? {text: run.text, marks: copyPlainRecord(run.marks)}
-    : {...run, ...(run.attrs && {attrs: copyPlainRecord(run.attrs)}), ...(run.runs && {runs: run.runs.map(copyRun)})};
+    ? {...run, marks: copyStoredValue(run.marks)}
+    : {...run, ...(run.attrs && {attrs: copyStoredValue(run.attrs)}), ...(run.runs && {runs: run.runs.map(copyRun)})};
 
 const copyModel = (node: NodeJSON): NodeJSON => ({
     ...node,
-    ...(node.attrs && {attrs: copyPlainRecord(node.attrs)}),
+    ...(node.attrs && {attrs: copyStoredValue(node.attrs)}),
     ...(node.runs && {runs: node.runs.map(copyRun)}),
     ...(node.children && {children: node.children.map(copyModel)}),
 });
@@ -3017,8 +3593,6 @@ const itemFromJSON = (j: ItemJSON, line: Line, prev: Item | undefined): Item => 
         compact: j.z === 1,
         span: j.s ?? 1,
         line,
-        index: -1,
-        indexAt: 0,
     };
 };
 

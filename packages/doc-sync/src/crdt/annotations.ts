@@ -215,13 +215,13 @@ function resolveEndpoint(doc: Doc, endpoint: AnnotationEndpoint): ResolvedEndpoi
             for (let b = 0; b < blocks.length; b++) {
                 const block = blocks[b];
                 if (block.kind === "text") {
-                    const offset = block.chars.indexOf(right);
+                    const offset = doc.offsetOfKeyInBlock(block, endpoint.right!);
                     if (offset >= 0) {pos = {line, b, o: offset}; found = true; break;}
                 }
                 if (block.marker !== right && !(block.kind === "text" && block.aliases.includes(right))) continue;
                 let previous = b - 1;
                 while (previous >= 0 && blocks[previous].kind !== "text") previous--;
-                pos = previous >= 0 ? {line, b: previous, o: (blocks[previous] as TextBlock).chars.length} : {line, b, o: 0};
+                pos = previous >= 0 ? {line, b: previous, o: (blocks[previous] as TextBlock).text.length} : {line, b, o: 0};
                 found = true;
                 break;
             }
@@ -233,11 +233,11 @@ function resolveEndpoint(doc: Doc, endpoint: AnnotationEndpoint): ResolvedEndpoi
         if ((pos.line ?? keyOf(ROOT)) !== line) return unresolvedEndpoint("cross-slot");
         const block = doc.blocks(line)[pos.b];
         if (block?.kind !== "text") return unresolvedEndpoint("missing");
-        pos = {...pos, o: block.chars.length};
+        pos = {...pos, o: block.text.length};
     }
     if ((pos.line ?? keyOf(ROOT)) !== line) return unresolvedEndpoint("cross-slot");
     const block = doc.blocks(line)[pos.b];
-    if (block?.kind !== "text" || pos.o < 0 || pos.o > block.chars.length) return unresolvedEndpoint("missing");
+    if (block?.kind !== "text" || pos.o < 0 || pos.o > block.text.length) return unresolvedEndpoint("missing");
     const path = pathOfPos(doc, pos);
     return path ? {status: "resolved", path, line} : unresolvedEndpoint("missing");
 }

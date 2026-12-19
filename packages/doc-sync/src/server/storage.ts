@@ -1,3 +1,6 @@
+import {Doc} from "../crdt/doc.ts";
+import {diffModels} from "../crdt/model.ts";
+import type {NodeJSON} from "../crdt/model.ts";
 import {schemaVersion} from "../crdt/schema-version.ts";
 import {DocHub} from "./hub.ts";
 import {prepareDurableMutation} from "./staged.ts";
@@ -27,6 +30,122 @@ export interface StorageAdapter {
     saveCheckpoint(docId: string, checkpoint: HubCheckpoint, retainedRecords?: DurableHubRecord[]): Promise<void>;
     /** Optional cleanup for deleted documents. */
     delete?(docId: string): Promise<void>;
+}
+
+/** Monotonic single-owner room lease record preventing multi-pod split-brain writes. */
+export interface RoomOwnershipLease {
+    docId: string;
+    ownerId: string;
+    fencingToken: number;
+    acquiredAt: number;
+    expiresAt: number;
+}
+
+/**
+ * Error thrown when another server pod holds an active lease or has superseded
+ * this pod's `fencingToken` for a given `docId`.
+ */
+export class RoomFencingError extends Error {
+    readonly status = 409 as const;
+    readonly code = "room_fenced" as const;
+    readonly docId: string;
+    readonly ownerId: string;
+    readonly currentOwnerId: string | null;
+    readonly fencingToken: number;
+
+    constructor(
+        docId: string,
+        ownerId: string,
+        currentOwnerId: string | null,
+        fencingToken: number,
+        message?: string,
+    ) {
+        super(
+            message ??
+                `Room "${docId}" ownership fenced off for pod "${ownerId}" (active owner: "${currentOwnerId ?? "none"}", token: ${fencingToken})`,
+        );
+        this.name = "RoomFencingError";
+        this.docId = docId;
+        this.ownerId = ownerId;
+        this.currentOwnerId = currentOwnerId;
+        this.fencingToken = fencingToken;
+    }
+}
+
+/**
+ * Distributed room ownership fence issuing strictly monotonic `fencingToken` values
+ * so stale or paused pods cannot append divergent WAL records after lease failover.
+ */
+export interface RoomOwnershipFence {
+    /** Acquire or renew exclusive ownership of `docId` for `ownerId`. */
+    acquire(docId: string, ownerId: string, ttlMs: number): Promise<RoomOwnershipLease>;
+    /** Validate that `ownerId` still holds `fencingToken` (and extend lease TTL when `ttlMs` is provided). */
+    validate(docId: string, ownerId: string, fencingToken: number, ttlMs?: number): Promise<RoomOwnershipLease>;
+    /** Release ownership if and only if `ownerId` still holds `fencingToken`. */
+    release(docId: string, ownerId: string, fencingToken: number): Promise<void>;
+}
+
+/** In-memory `RoomOwnershipFence` reference implementation for tests and multi-store simulations. */
+export class MemoryRoomOwnershipFence implements RoomOwnershipFence {
+    private readonly now: () => number;
+    private readonly leases = new Map<string, RoomOwnershipLease>();
+    private readonly maxTokens = new Map<string, number>();
+
+    constructor(options: {now?: () => number} = {}) {
+        this.now = options.now ?? Date.now;
+    }
+
+    async acquire(docId: string, ownerId: string, ttlMs: number): Promise<RoomOwnershipLease> {
+        const now = this.now();
+        const safeTtl = Math.max(1, Math.floor(ttlMs));
+        const current = this.leases.get(docId);
+        if (current && current.ownerId !== ownerId && current.expiresAt > now) {
+            throw new RoomFencingError(docId, ownerId, current.ownerId, current.fencingToken);
+        }
+        if (current && current.ownerId === ownerId && current.expiresAt > now) {
+            const renewed: RoomOwnershipLease = {...current, expiresAt: now + safeTtl};
+            this.leases.set(docId, renewed);
+            return {...renewed};
+        }
+        const nextToken = (this.maxTokens.get(docId) ?? 0) + 1;
+        this.maxTokens.set(docId, nextToken);
+        const lease: RoomOwnershipLease = {
+            docId,
+            ownerId,
+            fencingToken: nextToken,
+            acquiredAt: now,
+            expiresAt: now + safeTtl,
+        };
+        this.leases.set(docId, lease);
+        return {...lease};
+    }
+
+    async validate(docId: string, ownerId: string, fencingToken: number, ttlMs = 30_000): Promise<RoomOwnershipLease> {
+        const now = this.now();
+        const current = this.leases.get(docId);
+        if (!current || current.ownerId !== ownerId || current.fencingToken !== fencingToken) {
+            throw new RoomFencingError(docId, ownerId, current?.ownerId ?? null, current?.fencingToken ?? fencingToken);
+        }
+        const renewed: RoomOwnershipLease = {
+            ...current,
+            expiresAt: Math.max(current.expiresAt, now + Math.max(1, Math.floor(ttlMs))),
+        };
+        this.leases.set(docId, renewed);
+        return {...renewed};
+    }
+
+    async release(docId: string, ownerId: string, fencingToken: number): Promise<void> {
+        const current = this.leases.get(docId);
+        if (current && current.ownerId === ownerId && current.fencingToken === fencingToken) {
+            this.leases.delete(docId);
+        }
+    }
+
+    /** Inspect current lease for diagnostics and tests. */
+    inspect(docId: string): RoomOwnershipLease | null {
+        const current = this.leases.get(docId);
+        return current ? {...current} : null;
+    }
 }
 
 /** In-memory StorageAdapter reference implementation for tests and single-process apps. */
@@ -106,17 +225,30 @@ export type DurableHubStoreOptions = {
      * to disable automatic compaction.
      */
     compactEvery?: number;
+    /**
+     * Optional distributed room ownership fence enforcing single-pod room ownership
+     * with monotonic fencing tokens across horizontally scaled server pods.
+     */
+    fence?: RoomOwnershipFence;
+    /** Unique identifier for this pod / store instance (defaults to a fresh UUID). */
+    ownerId?: string;
+    /** Lease TTL in milliseconds when `fence` is configured (default: `30_000`). */
+    leaseTtlMs?: number;
 };
 
 /**
  * Coordinates serialized durable writes, automatic checkpointing, log prefix truncation,
- * and epoch-preserving restarts over any StorageAdapter.
+ * monotonic room ownership fencing, and epoch-preserving restarts over any StorageAdapter.
  */
 export class DurableHubStore {
+    readonly ownerId: string;
     private readonly adapter: StorageAdapter;
     private readonly compactEvery: number;
+    private readonly fence?: RoomOwnershipFence;
+    private readonly leaseTtlMs: number;
     private readonly hubs = new Map<string, DocHub>();
     private readonly tailCounts = new Map<string, number>();
+    private readonly fencingTokens = new Map<string, number>();
     private readonly queues = new Map<string, Promise<void>>();
 
     constructor(adapter: StorageAdapter, options: DurableHubStoreOptions = {}) {
@@ -126,6 +258,42 @@ export class DurableHubStore {
         }
         this.adapter = adapter;
         this.compactEvery = compactEvery;
+        this.fence = options.fence;
+        this.ownerId = options.ownerId?.trim() || `pod_${crypto.randomUUID()}`;
+        this.leaseTtlMs = Math.max(100, Math.floor(options.leaseTtlMs ?? 30_000));
+    }
+
+    /** Inspect an already-open in-memory `DocHub` without opening from durable storage. */
+    peek(docId: string): DocHub | undefined {
+        return this.hubs.get(docId);
+    }
+
+    /** Return the active monotonic `fencingToken` held for `docId`, or `null` if unleased. */
+    fencingToken(docId: string): number | null {
+        return this.fencingTokens.get(docId) ?? null;
+    }
+
+    private evictUnlocked(docId: string): void {
+        this.hubs.delete(docId);
+        this.tailCounts.delete(docId);
+        this.fencingTokens.delete(docId);
+    }
+
+    private async assertFenceUnlocked(docId: string): Promise<void> {
+        if (!this.fence) return;
+        const token = this.fencingTokens.get(docId);
+        if (token === undefined) {
+            this.evictUnlocked(docId);
+            throw new RoomFencingError(docId, this.ownerId, null, 0);
+        }
+        try {
+            await this.fence.validate(docId, this.ownerId, token, this.leaseTtlMs);
+        } catch (error) {
+            if (error instanceof RoomFencingError) {
+                this.evictUnlocked(docId);
+            }
+            throw error;
+        }
     }
 
     private serialize<T>(docId: string, fn: () => T | Promise<T>): Promise<T> {
@@ -156,45 +324,65 @@ export class DurableHubStore {
     async open(docId: string, options: HubOptions = {}): Promise<DocHub> {
         return this.serialize(docId, async () => {
             const existing = this.hubs.get(docId);
-            if (existing) return existing;
-
-            const stored = await this.adapter.load(docId);
-            let hub: DocHub;
-            let tailCount = 0;
-
-            if (stored?.checkpoint) {
-                hub = DocHub.fromCheckpoint(stored.checkpoint, options);
-                for (const record of stored.records) {
-                    replayDurableRecord(hub, record);
-                }
-                tailCount = stored.records.length;
-            } else if (stored) {
-                hub = new DocHub({...options, generation: options.generation ?? crypto.randomUUID()});
-                for (const record of stored.records) {
-                    replayDurableRecord(hub, record);
-                }
-                tailCount = stored.records.length;
-            } else {
-                hub = new DocHub({...options, generation: options.generation ?? crypto.randomUUID()});
-                await this.adapter.saveCheckpoint(docId, hub.checkpoint(), []);
-                tailCount = 0;
+            if (existing) {
+                await this.assertFenceUnlocked(docId);
+                return existing;
             }
 
-            this.attachDurableGuards(hub);
-            this.hubs.set(docId, hub);
-            this.tailCounts.set(docId, tailCount);
-            return hub;
+            let acquiredToken: number | null = null;
+            if (this.fence) {
+                const lease = await this.fence.acquire(docId, this.ownerId, this.leaseTtlMs);
+                acquiredToken = lease.fencingToken;
+            }
+
+            try {
+                const stored = await this.adapter.load(docId);
+                let hub: DocHub;
+                let tailCount = 0;
+
+                if (stored?.checkpoint) {
+                    hub = DocHub.fromCheckpoint(stored.checkpoint, options);
+                    for (const record of stored.records) {
+                        replayDurableRecord(hub, record);
+                    }
+                    tailCount = stored.records.length;
+                } else if (stored) {
+                    hub = new DocHub({...options, generation: options.generation ?? crypto.randomUUID()});
+                    for (const record of stored.records) {
+                        replayDurableRecord(hub, record);
+                    }
+                    tailCount = stored.records.length;
+                } else {
+                    hub = new DocHub({...options, generation: options.generation ?? crypto.randomUUID()});
+                    await this.adapter.saveCheckpoint(docId, hub.checkpoint(), []);
+                    tailCount = 0;
+                }
+
+                this.attachDurableGuards(hub);
+                this.hubs.set(docId, hub);
+                this.tailCounts.set(docId, tailCount);
+                if (acquiredToken !== null) {
+                    this.fencingTokens.set(docId, acquiredToken);
+                }
+                return hub;
+            } catch (error) {
+                if (this.fence && acquiredToken !== null) {
+                    await this.fence.release(docId, this.ownerId, acquiredToken).catch(() => undefined);
+                }
+                throw error;
+            }
         });
     }
 
     /**
-     * Execute one hub mutation durably: prepare -> persist record -> commit in memory.
+     * Execute one hub mutation durably: validate fence -> prepare -> persist record -> commit in memory.
      * If `compactEvery` is reached, atomically saves a new checkpoint and truncates the log.
      */
     async mutate<T>(docId: string, apply: (hub: DocHub) => T): Promise<T> {
         return this.serialize(docId, async () => {
             const hub = this.hubs.get(docId);
             if (!hub) throw new Error(`Document "${docId}" is not open`);
+            await this.assertFenceUnlocked(docId);
 
             const prepared = prepareDurableMutation(hub, () => apply(hub));
             if (prepared.status === "done") return prepared.result;
@@ -211,11 +399,47 @@ export class DurableHubStore {
         });
     }
 
+    /**
+     * Atomically diff and apply a rich CRDT `NodeJSON` model onto `docId`, preserving
+     * connected peers' sequence counters and broadcasting the resulting CRDT ops live.
+     */
+    async restoreModel(
+        docId: string,
+        targetModel: NodeJSON,
+        options: {actor?: string; hubOptions?: HubOptions} = {},
+    ): Promise<{changed: boolean; opCount: number; serverSeq: number}> {
+        await this.open(docId, options.hubOptions);
+        const actor = options.actor?.trim() || "~version-restore";
+        return this.mutate(docId, hub => {
+            const schema = hub.getSchema();
+            if (!schema) {
+                throw new Error(`Cannot restore rich model on schema-free document "${docId}"`);
+            }
+            const currentModel = hub.doc.toJSON();
+            const edits = diffModels(schema, currentModel, targetModel);
+            if (edits.length === 0) {
+                return {changed: false, opCount: 0, serverSeq: hub.serverSeq};
+            }
+            const staging = Doc.fromSnapshot(actor, hub.doc.snapshot(), schema);
+            const {ops} = staging.edit(edits);
+            if (ops.length === 0) {
+                return {changed: false, opCount: 0, serverSeq: hub.serverSeq};
+            }
+            const envelope = hub.submit({actor, seq: hub.nextSeq(actor), ops});
+            return {
+                changed: Boolean(envelope),
+                opCount: ops.length,
+                serverSeq: envelope?.serverSeq ?? hub.serverSeq,
+            };
+        });
+    }
+
     /** Persist a fresh checkpoint and truncate the in-memory and stored log prefix. */
     async compact(docId: string): Promise<{checkpoint: HubCheckpoint; truncated: number}> {
         return this.serialize(docId, async () => {
             const hub = this.hubs.get(docId);
             if (!hub) throw new Error(`Document "${docId}" is not open`);
+            await this.assertFenceUnlocked(docId);
             return this.compactUnlocked(docId, hub);
         });
     }
@@ -233,6 +457,7 @@ export class DurableHubStore {
         return this.serialize(docId, async () => {
             const hub = this.hubs.get(docId);
             if (!hub) throw new Error(`Document "${docId}" is not open`);
+            await this.assertFenceUnlocked(docId);
             const next = new DocHub({schema: hub.getSchema(), generation});
             const checkpoint = next.checkpoint();
             await this.adapter.saveCheckpoint(docId, checkpoint, []);
@@ -243,11 +468,14 @@ export class DurableHubStore {
         });
     }
 
-    /** Evict an open hub from memory without deleting durable storage. */
+    /** Evict an open hub from memory and release any held ownership lease without deleting durable storage. */
     async close(docId: string): Promise<void> {
-        await this.serialize(docId, () => {
-            this.hubs.delete(docId);
-            this.tailCounts.delete(docId);
+        await this.serialize(docId, async () => {
+            const token = this.fencingTokens.get(docId);
+            this.evictUnlocked(docId);
+            if (this.fence && token !== undefined) {
+                await this.fence.release(docId, this.ownerId, token);
+            }
         });
     }
 }

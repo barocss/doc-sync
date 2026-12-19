@@ -5,6 +5,7 @@ import {
 } from "@barocss/doc-sync";
 import type {NodeJSON} from "@barocss/doc-sync";
 import {WebSocketTransport} from "@barocss/doc-sync/sync";
+import {isTokenExpiringSoon} from "./controller.ts";
 import type {WidgetPeer, WidgetStatus, WidgetTheme} from "./controller.ts";
 
 export interface CanvasShapeItem {
@@ -131,8 +132,8 @@ export class DocSyncCanvasController {
     }
 
     private async fetchToken(): Promise<string> {
-        if (this.token) return this.token;
-        if (!this.config.authEndpoint) return "";
+        if (this.token && (!this.config.authEndpoint || !isTokenExpiringSoon(this.token))) return this.token;
+        if (!this.config.authEndpoint) return this.token ?? "";
         const res = await this.fetchImpl(this.config.authEndpoint, {
             method: "POST",
             headers: {"content-type": "application/json"},
@@ -178,17 +179,15 @@ export class DocSyncCanvasController {
         const seq = ++this.connectSeq;
         this.setState({status: "connecting", error: null});
         try {
-            const token = this.token
-                ? this.token
-                : this.config.authEndpoint
-                    ? await this.fetchToken().catch(() => "")
-                    : "";
+            if (this.config.authEndpoint) {
+                await this.fetchToken().catch(() => "");
+            }
             if (seq !== this.connectSeq) return;
             const transport = new WebSocketTransport({
                 url: toWsUrl(this.config.serverUrl),
                 docId: this.config.roomId,
                 actor: this.actor,
-                token: token || undefined,
+                token: this.config.authEndpoint || this.token ? () => this.fetchToken() : undefined,
                 onError: err => this.setState({status: "error", error: `${err.code}: ${err.message}`}),
             });
             const client = new Client({

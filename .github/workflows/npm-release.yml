@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       packages:
-        description: Comma-separated package dirs (or "all" for all 11 packages in topological order)
+        description: Comma-separated package dirs (or "all" for all 12 packages in topological order)
         required: false
         type: string
         default: all
@@ -81,9 +81,10 @@ jobs:
           : > "$npmrc"
           export NPM_CONFIG_USERCONFIG="$npmrc"
 
-          # Topological order: core -> wave 2 bindings/ui -> wave 3 framework wrappers
+          # Topological order: core -> wave 2 cloud/bindings/ui -> wave 3 framework wrappers
           ALL_PKGS=(
             doc-sync
+            doc-sync-cloud
             doc-sync-prosemirror
             doc-sync-slate
             doc-sync-lexical

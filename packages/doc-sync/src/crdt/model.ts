@@ -147,7 +147,7 @@ export const runsToUnits = (schema: Schema, runs: Run[] = [], outer: Marks = {})
 
 // Normalization does not address characters by offset. Keep a text run whole:
 // unitsToRuns only inspects marks and inline boundaries, not string length.
-const runsToChunks = (schema: Schema, runs: Run[] = [], outer: Marks = {}): Unit[] => {
+export const runsToChunks = (schema: Schema, runs: Run[] = [], outer: Marks = {}): Unit[] => {
     const spans = spanSpecs(schema);
     const chunks: Unit[] = [];
     const append = (list: Run[], inherited: Marks): void => {
@@ -559,6 +559,19 @@ export const applyEdit = (schema: Schema, root: NodeJSON, op: EditOp): void => {
         const shape = shapeOf(schema, holder.type);
 
         if (shape === "text") {
+            if (op.op === "insert" && index === 0 && !(holder.runs && holder.runs.length)) {
+                const content = typeof op.content === "string" ? [op.content] : op.content;
+                if (!content.some(c => typeof c !== "string" && isBlockContent(schema, c))) {
+                    const added: Unit[] = [];
+                    for (const c of content) {
+                        if (typeof c === "string") { if (c.length) added.push({ch: c, marks: {}}); }
+                        else if ("text" in c) { if (c.text.length) added.push({ch: c.text, marks: {...c.marks}}); }
+                        else added.push(...runsToChunks(schema, [c]));
+                    }
+                    holder.runs = unitsToRuns(schema, added);
+                    return;
+                }
+            }
             const units = runsToUnits(schema, holder.runs);
 
             if (op.op === "delete") {

@@ -1,25 +1,21 @@
 # Public API
 
-Eleven independently versioned `@barocss/*` packages are published on npm at `0.2.0`:
-the dependency-free Core, `@barocss/doc-sync-widget`, four editor bindings, and five
-optional Presence UI packages. The demo, cloud-server, documentation, and benchmark
-workspaces remain private. See [packages and engines](../guide/packages) for independent
-imports and peer dependencies.
+Twelve public npm packages at `v0.3.0` provide the dependency-free Core, multi-tenant SaaS control plane (`@barocss/doc-sync-cloud`), four editor bindings, five optional Presence UI packages, and Web Component widgets (`@barocss/doc-sync-widget`). The demo, `apps/cloud-server`, `apps/mcp`, documentation, and benchmark workspaces remain private. See [packages and engines](../guide/packages) for independent imports and peer dependencies.
 
 ## Entry points
 
 | Import | Main exports |
 |---|---|
-| `@barocss/doc-sync` | `Client`, `LocalClientState`, `Doc`, `History` (v2 provenance), `commands`, model/schema/position helpers, non-additive schema migration planner, `createGraphicHelpers`, `SpreadsheetSchema`, `SparseSheet`, `StructuralSheet`, and shared types. |
-| `@barocss/doc-sync/client` | `Client`, `createEditorHost`, `BindingClient`, client options and types. |
-| `@barocss/doc-sync/sync` | `SyncClient`, `HttpTransport`, WebSocket/WebRTC adapters, `typescriptClientEngineFactory`, `ClientEngineFactory`, `upgradeOpenEditorSchema`, `OpenEditorSchemaHost`, `ModelRange`, protocol constants and types. |
+| `@barocss/doc-sync` | `Client`, `LocalClientState`, `Doc`, `DocOptions` (`runCompression`), `History`, `commands`, `encodeBinaryOps`/`decodeBinaryOps`, `encodeBinarySnapshot`/`decodeBinarySnapshot`, `isBinaryFrame`, `inspectBinaryFrame`, `BinaryCodecError`, model/schema/position helpers, `createGraphicHelpers`, `SpreadsheetSchema`, `SparseSheet`, `StructuralSheet`, and shared types. |
+| `@barocss/doc-sync/client` | `Client`, `createEditorHost`, `BindingClient`, client options (`runCompression`) and types. |
+| `@barocss/doc-sync/sync` | `SyncClient`, `HttpTransport`, `WebSocketTransport` (`wireFormat: "json" \| "binary"`), `BINARY_WIRE_CAPABILITY` (`"binary-v1"`), `encodeBinaryClientFrame`/`decodeBinaryClientFrame`, `encodeBinaryServerFrame`/`decodeBinaryServerFrame`, `typescriptClientEngineFactory`, `ClientEngineFactory`, `upgradeOpenEditorSchema`, `OpenEditorSchemaHost`, `ModelRange`, protocol constants and types. |
 | `@barocss/doc-sync/node` | `NodeHttpTransport`, `NodeHttpTransportOptions` for Node.js HTTP and SSE synchronization. |
 | `@barocss/doc-sync/editor` | Editor host contracts, `inspectEditorSchema`, `inspectSpreadsheetSchema` and capability declarations. |
-| `@barocss/doc-sync/server` | `DocHub`, `HubOptions`, `createDataHub`, `DataHubOptions`, `DurableHubStore`, `FileStorageAdapter`, `PostgresStorageAdapter`, `WsRoomHandler`, Room JWT auth, `UsageMeter`, `QuotaEnforcer`, `ThreadStore`, `WebhookDispatcher`, `VersionStore`, `AgentRunStore`, and AI proposal/lease guardrails. |
+| `@barocss/doc-sync/server` | `DocHub`, `HubOptions` (`runCompression`), `DurableHubStore` (`fence`, `restoreModel`), `MemoryStorageAdapter`, `PostgresStorageAdapter` (`checkpointEncoding`, `walEncoding`, `advisoryLocks`), `buildPostgresBinaryStorageMigrationSql`, `encodeBinaryHubCheckpoint`/`decodeBinaryHubCheckpoint`, `encodeBinaryDurableRecord`/`decodeBinaryDurableRecord`, `parsePostgresBytea`, `RoomOwnershipFence`, `MemoryRoomOwnershipFence`, `PostgresRoomOwnershipFence`, `RoomFencingError`, `WsRoomHandler`, `createDataHub`, `DataHubOptions`. |
 | `@barocss/doc-sync/data` | `SharedMap`, `SharedList`, `createDataSchema`, `SharedData` and value/ID/local validator types; access through `Client.data`. |
 | `@barocss/doc-sync/presence` | `createPresenceStore`, `connectClientPresence`, validated state/target/draft types. |
-| `@barocss/doc-sync-widget` | `registerDocSyncWidget`, `DocSyncWidgetController`, `<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`, `renderEmbedSnippet`, and `createDocSyncAiClient`. |
-| `@barocss/doc-sync-widget/ai-client` | Zero-dependency headless `DocSyncAiClient` for room-scoped AI proposals, leases, and version snapshots. |
+| `@barocss/doc-sync-cloud` | `signRoomJwt`, `verifyRoomJwt`, `createJwtAuthenticator`, `UsageMeter`, `QuotaEnforcer`, `StripeBillingHandler`, `MemoryVersionStore`, `PostgresVersionStore`, `MemoryThreadStore`, `PostgresThreadStore`, `WebhookDispatcher`, `PostgresWebhookOutbox`, `RoomEventBus`, `PostgresRoomEventBridge`, `MemoryApiKeyStore`, `PostgresApiKeyStore`, `MemoryAuditLogStore`, `PostgresAuditLogStore`, `AgentParticipant`, `LeaseManager`, `MemoryProposalStore`, `PostgresProposalStore`, `runAgentPipeline`, LLM provider adapters. |
+| `@barocss/doc-sync-widget` | `<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>` Web Components and `DocSyncAiClient`. |
 | `@barocss/doc-sync-presence-ui` | `mountPresence`, `createPresenceProjector`, clipping and projection types. |
 | `@barocss/doc-sync-presence-react` | `PresenceProvider`, `PresenceOverlay`, primitive components, `usePresence`. |
 | `@barocss/doc-sync-presence-vue` | `PresenceProvider`, `PresenceOverlay`, primitive components, `usePresence`. |
@@ -30,21 +26,20 @@ imports and peer dependencies.
 | `@barocss/doc-sync-slate` | `SlateBinding`, schema codecs and selection conversion. |
 | `@barocss/doc-sync-lexical` | `LexicalBinding`, `buildLexicalSchema`, schema nodes and selection conversion. |
 
-The core entry points, widget package, Presence wrappers, and independent binding
-packages form the public API, distributed on npm as compiled ESM JavaScript and
-TypeScript declarations with OIDC provenance.
+The core entry points, cloud control plane, widgets, and independent binding packages form the public `v0.3.0` API. All twelve packages export compiled ESM JavaScript and TypeScript declarations, verified in isolated tarball consumers (`npm run check:packages`).
 
 ## Shared Map/List data
 
-Construct the existing Client with `createDataSchema` and access `client.data`.
+Construct the existing Client with createDataSchema and access client.data.
 Core `/data` supplies collection handles/types and a fixed internal encoding.
 There is no separate data Client, connection or History.
 Map keys merge independently; List entries retain opaque IDs through moves.
 Values are finite scalars or explicit same-client collection handles. Strings
 remain atomic. Business validation is optional and local. Authoritative
 application policy and complete schema-independent storage remain roadmap work.
-Use `createDataHub` for intrinsic pre-application data admission and identity-aware
-`DataHub` GC compaction (shipped in `v0.2.0`); plain `DocHub` remains generic.
+Use createDataHub for intrinsic pre-application data admission; plain DocHub
+remains generic. Guarded data GC is disabled until identity-aware compaction
+exists.
 See [Shared maps and lists](../guide/shared-data).
 
 ## Presence components
@@ -193,15 +188,16 @@ latency acceptance remains open. See [status and limits](../status).
 
 | Member | Contract |
 |---|---|
-| `new Doc(actor, schema)` | Create a replica with an actor-local clock and schema. |
-| `edit(edits, options?)` | Apply ordered model edits and return `{ops, normalize}`. |
+| `new Doc(actor, schema, options?)` | Create a replica with an actor-local clock, schema, and optional `DocOptions` (`{runCompression?: boolean}`). |
+| `edit(edits, options?)` | Apply ordered model edits (using `O(1)` `LineLayoutCache` for flat multi-paragraph path resolution) and return `{ops, normalize}`. |
 | `check(ops)` | Validate references and schema compatibility before application. |
 | `apply(op)` | Apply one wire operation in valid causal order. |
 | `toJSON()` | Read a canonical model whose containers can be changed by the caller. |
-| `snapshot()` | Export stored CRDT state. |
-| `Doc.fromSnapshot(actor, snapshot, schema)` | Restore a replica with a selected local actor. |
+| `snapshot()` / `toBinary()` | Export stored CRDT state as plain JSON or compact `"DSB1"` binary (`Uint8Array`). |
+| `Doc.fromSnapshot(actor, snapshot, schema, options?)` | Restore a replica from a JSON snapshot with a selected local actor. |
+| `Doc.fromBinary(actor, bytes, schema, options?)` | Restore a replica from a `"DSB1"` binary snapshot with bounded decoding checks. |
 | `version` | Revision that changes after application and compaction. |
-| `blocks(line?)`, `visible(line)` | Read stored-line blocks and current visibility. |
+| `blocks(line?)`, `visible(line)` | Read stored-line blocks (immutable copy-on-write slices) and current visibility. |
 | `compact(frontier, seqOf)` | Compact stable tombstones at the agreed GC boundary. |
 
 ## Model and positions

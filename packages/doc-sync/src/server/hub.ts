@@ -1,6 +1,6 @@
 import {keyOf} from "../crdt/ticket.ts";
 import {Doc} from "../crdt/doc.ts";
-import type {Snapshot} from "../crdt/doc.ts";
+import type {DocOptions, Snapshot} from "../crdt/doc.ts";
 import {assertCompatibleSchema, schemaVersion, sha256} from "../crdt/schema-version.ts";
 import type {Schema} from "../crdt/schema.ts";
 import {requiredDocumentCapabilities, PROTOCOL_VERSION} from "../sync/protocol.ts";
@@ -84,6 +84,8 @@ export type HubOptions = {
     now?: () => number;
     /** Durable document generation, provided by the storage layer. Null means unknown. */
     generation?: string | null;
+    /** Opt-in run-length block-splitting RGA storage on the server replica. */
+    runCompression?: boolean;
 };
 
 export class DocHub {
@@ -130,6 +132,7 @@ export class DocHub {
 
     private readonly validatePayload?: (change: Change) => void;
     private readonly validateChange?: (doc: Doc, change: Change) => void;
+    private readonly docOptions: DocOptions;
     private schema: Schema | null;
     /** The schema identity is derived from the complete canonical schema. */
     schemaVersion: string | null;
@@ -143,7 +146,8 @@ export class DocHub {
         this.schema = options.schema ? structuredClone(options.schema) : null;
         this.schemaVersion = this.schema ? schemaVersion(this.schema) : null;
         if (this.schema) freezeSchema(this.schema);
-        this.doc = new Doc("~server", this.schema);
+        this.docOptions = {runCompression: options.runCompression === true};
+        this.doc = new Doc("~server", this.schema, this.docOptions);
         this.lease = options.lease ?? Infinity;
         this.now = options.now ?? Date.now;
     }
@@ -169,6 +173,11 @@ export class DocHub {
     }
 
     readonly seqOf = (delKey: string): number | undefined => this.delSeq.get(delKey);
+
+    /** Return the next monotonic client sequence number expected from `actor`. */
+    nextSeq(actor: string): number {
+        return (this.lastSeq.get(actor) ?? 0) + 1;
+    }
 
     /**
      * @returns 새로 받아들였으면 그 Envelope, 이미 받은 것이면 null
@@ -326,7 +335,7 @@ export class DocHub {
         const version = schemaVersion(owned);
         assertCompatibleSchema(this.schema, owned);
         if (version === this.schemaVersion) return version;
-        const candidate = Doc.fromSnapshot("~server", this.doc.snapshot(), owned);
+        const candidate = Doc.fromSnapshot("~server", this.doc.snapshot(), owned, this.docOptions);
         const from = this.schemaVersion;
         freezeSchema(owned);
         // Persist before changing the active state. A failed write leaves the hub unchanged.
@@ -598,7 +607,7 @@ export class DocHub {
         }
         hub.epoch = checkpoint.epoch;
         hub.baseSeq = checkpoint.serverSeq;
-        hub.doc = Doc.fromSnapshot("~server", structuredClone(checkpoint.snapshot), hub.schema);
+        hub.doc = Doc.fromSnapshot("~server", structuredClone(checkpoint.snapshot), hub.schema, hub.docOptions);
         hub.lastGc = checkpoint.lastGc;
         hub.reservationEra = checkpoint.reservationEra;
         for (const [actor, seq] of checkpoint.lastSeq) hub.lastSeq.set(actor, seq);
@@ -694,7 +703,7 @@ export class DocHub {
     reset(generation: string | null = null): void {
         this.epoch = crypto.randomUUID();
         this.generation = generation;
-        this.doc = new Doc("~server", this.schema);
+        this.doc = new Doc("~server", this.schema, this.docOptions);
         this.log = [];
         this.baseSeq = 0;
         this.lastSeq.clear();

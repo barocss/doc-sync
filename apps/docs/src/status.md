@@ -1,44 +1,39 @@
 # Verification and limits {#status-and-limits}
 
-This documentation describes the current implementation and its verification limits. A passing bounded test is not a blanket guarantee for every custom editor, network topology, and workload.
+This documentation describes the current implementation and its verification limits. A passing bounded test is not a production release or a guarantee for every editor and workload.
 
-For the ordered work and acceptance conditions, see the [roadmap](./roadmap) and [v0.2.0 milestone](https://github.com/barocss/doc-sync/blob/main/docs/v0.2.0-milestone.md).
-
-## v0.2.0 public release summary
-
-All **eleven** `@barocss/*` packages are published on npm at **`0.2.0`** with compiled ESM JavaScript, TypeScript declarations, and GitHub Actions OIDC Trusted Publishing (`@barocss/doc-sync`, `@barocss/doc-sync-widget`, four editor bindings, and five Presence UI packages).
-
-- **Completed in `v0.2.0`**:
-  - `#32`: Versioned History v2 origin provenance across durable checkpoints.
-  - `#40`: `DocHub` auth/role/actor-binding/rate-limit guards, `DurableHubStore`, crash-safe `FileStorageAdapter`, `PostgresStorageAdapter` with single-writer advisory locks, PostgreSQL `LISTEN/NOTIFY` multi-pod bridge, and Cloudflare Durable Objects parity.
-  - `#41`: Non-additive schema migration planner, rollback contract, and local handoff.
-  - `#42`: `>8`-block incremental model-event optimization, verified Korean Hangul IME composition, and server preload isolation.
-  - `#43`: `DataHub` identity-aware GC compaction and `StructuralSheet` S3 `Client`/`DocHub` sync integration.
-  - `#10`: Creator-only bot planner wired into the bounded owner proposal workflow (`proposal-run` CLI, scrubbed planner env, persisted mission/base/request identity, zero direct-write fallback).
-  - CRDT hot-path optimizations (`Doc`/`Edit`/`KeyIndex`) and reproducible head-to-head benchmark vs Yjs and Automerge ([Performance evidence](./performance)).
-- **Deferred past `v0.2.0`**:
-  - `#14`: Live actual-model bounded authoring evaluation (`v0.2.1`; synthetic qualification and durable abstention are shipped).
-  - `#22`: Native Rust SDK `SchemaValue` source identity in model command inputs (experimental native Rust track; non-blocking for TypeScript/Cloud/Widget releases).
+For the ordered work and acceptance conditions, see the [roadmap](./roadmap).
 
 ## Available behavior
 
-- Schema-defined text, inline content, lists, nested flows, tables, spans, and attributes, plus non-additive schema migration planning and rollback.
-- Local-first editing, validated changes, HTTP/SSE, WebSocket, and WebRTC transports, durable snapshot/GC support, and crash-safe File/Postgres/Cloudflare Durable Objects storage adapters.
+- Schema-defined text, inline content, lists, nested flows, tables, spans, and attributes.
+- Local-first editing, validated changes, HTTP/SSE demo transport, and snapshot/GC support.
 - A Client facade with fixed local/sync mode selected by its optional transport, common binding construction and advanced SyncClient access.
-- A memory-only TypeScript LocalClient and per-view LocalEditorHost, with edits, anchored selections, undo/redo and composition drafts. All four client-facing bindings accept LocalClient or the unified Client and create per-view hosts internally. Explicit local capture/open preserves document, actor, IDs, clock and History v2 provenance through caller storage.
+- A memory-only TypeScript LocalClient and per-view LocalEditorHost, with edits, anchored selections, undo/redo and composition drafts. All four client-facing bindings accept LocalClient or the unified Client and create per-view hosts internally. Explicit local capture/open now preserves document, actor, IDs, clock and History through caller storage. Automatic background durability and synchronized recovery remain separate.
 - Per-user undo and redo that retain independent changes under the stated ownership rules.
-- Remote cursors and selection ranges, including backward and overlapping selection, with optional DOM, React, Vue, Svelte, and SolidJS Presence UI packages.
-- Independent ProseMirror, Tiptap, Slate, and Lexical binding packages, plus `@barocss/doc-sync-widget` Shadow DOM Web Components (`<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`) and zero-dependency `DocSyncAiClient`.
-- Shared EditorHost/EditorSession integration that calls the selected production TypeScript client engine. TypeScript is the only delivered browser backend; Rust remains an experimental native SDK.
+- Remote cursors and selection ranges, including backward and overlapping selection.
+- Independent ProseMirror, Tiptap, Slate and Lexical binding packages, with the original compatibility subpaths.
+- Shared EditorHost/EditorSession integration that calls the selected production client engine, with preserved legacy TypeScript client/input references. TypeScript is the only delivered backend.
 - Identity-preserving paragraph, block and group placement, with conditional undo.
 - Required-child and maximum-count projection with retained overflow.
-- Declared nested-attribute field registers, persistent annotations, `Client.data` with identity-aware `DataHub` GC compaction, and `StructuralSheet` S3 sync.
-- Node synchronization, Hosted HTTP MCP (`/v1/mcp`), and a private stdio MCP server with server-checked conditional edits and compatible schema transitions.
+- Declared nested-attribute field registers and persistent annotations.
+- Node synchronization and a private MCP server with server-checked conditional edits and compatible schema transitions.
 - A macOS/Linux MCP checkpoint and journal with protected, bounded restart recovery for pending changes and undo/redo history. An unknown conditional outcome blocks further edits for inspection.
+- A private authenticated HTTP MCP service with fixed document/actor slots, read/write/schema grants, configured upstream credentials, and bounded capacity. Linux durable locks require `/usr/bin/flock`; OAuth, public TLS deployment, and multi-host storage are outside this service.
 - Bounded canonical child reads with revision-bound cursors and explicit output limits. Ambiguous raw/canonical groups and model-only minimum fallbacks fail closed.
 - Bot brief checks for exact UTF-16 text occurrences and ordered direct-child types, separate from model-reported completion.
-- An opt-in proposal HTTP/CLI service with separate creator and owner grants, bounded plain-text previews, durable records, inspection, rejection, explicit exact approval, receipt-based restart reconciliation, and creator-only planner runner integration (`proposal-run`).
+- An opt-in proposal HTTP/CLI service with separate creator and owner grants, bounded plain-text previews, durable records, inspection, rejection, explicit exact approval, and receipt-based restart reconciliation. Approval applies only a supported stored root text range; it requires an additional feature flag and `proposal_accept`. Planner integration and editor review UI remain open.
 - A host-based open-editor schema transition with text selection restoration. The product demo uses it with Slate, Lexical and ProseMirror after a compatible server transition.
+- **v0.3.0 CRDT, binary codec, Postgres `BYTEA` storage, and cloud separation**:
+  - Opt-in Run-Length Block-Splitting RGA (`runCompression: true`), `O(1)` `LineLayoutCache` for flat multi-paragraph path resolution, and incremental `split`/`merge` `blockCache` slices.
+  - `"DSB1"` binary wire (`encodeBinaryOps`/`decodeBinaryOps`), snapshot (`encodeBinarySnapshot`/`decodeBinarySnapshot`, `doc.toBinary()`/`Doc.fromBinary()`), and WebSocket capability negotiation (`"binary-v1"` via `WebSocketTransport({ wireFormat: "binary" })` and `WsRoomHandler`), including `TicketSpan` RLE for large range deletes.
+  - `PostgresStorageAdapter` `"DSB1"` binary checkpoints (`checkpointEncoding: "binary"`) and WAL (`walEncoding: "binary"`) stored in `payload_bin BYTEA` with actor interning, 32-byte raw SHA-256 digests, and transparent fallback to legacy JSONB rows during rolling upgrades.
+  - Monotonic multi-pod `RoomOwnershipFence` (`MemoryRoomOwnershipFence`, `PostgresRoomOwnershipFence`) and lossless rich CRDT time-travel (`DurableHubStore.restoreModel` + `@barocss/doc-sync-cloud` `VersionStore`).
+  - Twelve public npm packages (`@barocss/doc-sync`, `@barocss/doc-sync-cloud`, four editor bindings, five Presence UI packages, and `@barocss/doc-sync-widget`).
+
+## v0.3.0 core, binary codec, and cloud architecture verification
+
+The `v0.3.0` core and cloud verification suites pass their dedicated unit, randomized invariant (`Doc.verifyBlocks`), WebSocket mixed-peer negotiation (`binary-v1` + JSON), `PostgresStorageAdapter` `BYTEA` checkpoint/WAL + zero-downtime JSONB upgrade, multi-pod `RoomOwnershipFence`, rich `VersionStore` restoration, twelve-package isolated tarball consumer checks (`npm run check:packages`), README snippet execution (`npm run check:readmes`), and release rehearsal (`npm run check:release`). Empirical Node.js `v22.23.5` benchmarks against `yjs` `v13.6.33` are recorded in [Performance evidence](./performance).
 
 ## Explicit local save/open
 
@@ -250,13 +245,13 @@ An earlier expanded run passed 567 library, 12 demo and 27 documentation cases, 
 
 | Area | Remaining work |
 |---|---|
-| Recovery | The macOS/Linux MCP app and single-process demo support bounded recovery of pending ordinary changes and history when generation, schema, reservation and GC protection are proven. Unknown conditional outcomes, unsupported platforms, storage failures, retention and production recovery remain open. See the [recovery plan](./reference/recovery-plan). |
-| Operations | The private hosted MCP boundary has static bearer grants, fixed routes, configured upstream credentials, and capacity limits. The document server still needs application authorization and private network placement. OAuth, deployment/TLS, retention, multi-host consistency, and broader failure recovery remain open. |
-| Schema evolution | Protocol 3 verifies schema identity. Compatible additions can transition without resetting the document; a host can rebuild an open editor. Incompatible migration, application plugin reconstruction and broader failure coverage need separate work. |
-| Editor acceptance | Broader target-editor behavior and real OS IME validation. The reported Lexical/PM merged-grid mismatch is fixed; finite Chrome checks cover merged geometry, hidden data, history and selection. |
-| Performance | Structural line scans, whole-model comparison/copy, conversion, DOM work, and unexplained tail latency. Stable visible text in moved/required documents now uses at most eight scopes. Whole before/after reads remain for structural changes; eligible large documents compare/verify guarded windows of at most eight top-level nodes. Root child rules, group boundaries and wider spans retain whole verification. Native projection retains unchanged root blocks; changed root containers, Lexical readback, local conversion and whole-model comparisons remain. |
+| Recovery | The macOS/Linux MCP app and single-process demo support bounded recovery of pending ordinary changes and history when generation, schema, reservation and GC protection are proven. Unknown conditional outcomes, unsupported platforms, storage failures, retention and cross-engine portable durable journals remain open. See the [recovery plan](./reference/recovery-plan). |
+| Operations | Core `/server` provides `DurableHubStore`, `PostgresStorageAdapter` (with `"DSB1"` `BYTEA` checkpoints/WAL and advisory locks), and `PostgresRoomOwnershipFence`, while `@barocss/doc-sync-cloud` supplies Room JWTs, metering, quotas, webhooks, and rich version snapshots. Public TLS ingress, OAuth identity providers, and multi-region failover remain deployment responsibilities. |
+| Schema evolution | Protocol 3 verifies schema identity. Compatible additions can transition without resetting the document; a host can rebuild an open editor. Application-specific incompatible schema migration policies and plugin reconstruction require caller-defined handlers. |
+| Editor acceptance | Broader target-editor behavior and real OS IME validation across platforms. The reported Lexical/PM merged-grid mismatch is fixed; finite Chrome checks cover merged geometry, hidden data, history and selection. |
+| Performance | `runCompression: true`, `O(1)` `LineLayoutCache`, incremental `split`/`merge` `blockCache`, and `"DSB1"` binary wire/snapshot/storage codecs address text-run memory, multi-paragraph local path resolution, and wire/checkpoint payload size. Documents that exercise block movement (`usesProjection`) or complex root-group projections still fall back to full structural verification; native Slate/Lexical tree conversion and browser DOM layout costs remain separate from CRDT timings. |
 | Long-term evidence | Two-week scheduled observation and the 30-minute target cadence are not complete. |
-| Distribution | Compiled local packages and isolated consumers pass. Registry publication, API/version policy, migration tools, and release gates remain open. |
+| Distribution | Twelve public packages (`v0.3.0`), isolated tarball consumers (`check:packages`), release rehearsals (`check:release`), and OIDC Trusted Publishing (`npm-release.yml`) are configured. Post-1.0 semver stability guarantees remain a future milestone. |
 
 G0/G1 and product SLOs are not approved. The long local test used bounded histories; it is not a million operations accumulated in one permanent document.
 
@@ -264,6 +259,6 @@ G0/G1 and product SLOs are not approved. The long local test used bounded histor
 
 Model paths for stored group children now use the same normalized attribute values as the canonical model. Existing model-only required-group fallbacks remain a separate limit: they cannot be edited as stored nodes, and their attribute placement can differ from `applyEdits`. Bounded reads keep a stricter guard for unsupported canonical/raw group boundaries.
 
-Live text-span coalescing is excluded by the current decision. Binary wire format and actor numbering remain undecided. Arbitrary subtree cuts, row/column/inline/span movement, and collection of hidden merged-cell text remain outside the current contract. Deletion and formatting remain separate states.
+Opt-in run-length block-splitting (`runCompression: true`) coalesces consecutive characters while splitting runs on demand to preserve exact per-character Lamport ticket identities, marks, and deletion tombstones; `"DSB1"` (`binary-v1`, binary snapshots, and binary Postgres checkpoints/WAL) provides actor-interned varint and `TicketSpan` RLE serialization alongside full JSON compatibility. Arbitrary subtree cuts, row/column/inline/span movement, and collection of hidden merged-cell text remain outside the current contract. Deletion and formatting remain separate states.
 
 [Read performance evidence →](./performance)

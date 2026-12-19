@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {GuardError} from "@barocss/doc-sync/server";
 import {
-    GuardError,
     MemoryThreadStore,
     WebhookDispatcher,
     extractMentions,
     signWebhookPayload,
     verifyWebhookSignature,
-} from "../src/server/index.ts";
+} from "../../doc-sync-cloud/src/index.ts";
 
 test("MemoryThreadStore manages anchor-bound threads, mentions, reactions, author permissions, and status", async () => {
     let clock = 1_700_000_000_000;

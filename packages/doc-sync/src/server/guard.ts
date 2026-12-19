@@ -49,6 +49,15 @@ export class GuardError extends Error {
     readonly code: string;
     readonly retryAfterSec?: number;
 
+    static [Symbol.hasInstance](instance: unknown): boolean {
+        return (
+            instance instanceof Error &&
+            instance.name === "GuardError" &&
+            typeof (instance as {status?: unknown}).status === "number" &&
+            typeof (instance as {code?: unknown}).code === "string"
+        );
+    }
+
     constructor(status: GuardStatus, code: string, message: string, retryAfterSec?: number) {
         super(message);
         this.name = "GuardError";

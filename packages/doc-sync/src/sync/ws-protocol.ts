@@ -1,3 +1,9 @@
+import {
+    decodeBinaryWsClientFrame,
+    decodeBinaryWsServerFrame,
+    isBinaryBuffer,
+} from "../crdt/binary-codec.ts";
+import type {BinaryDecodeOptions} from "../crdt/binary-codec.ts";
 import {PROTOCOL_VERSION} from "./protocol.ts";
 import type {Ack, Change, Presence, ServerEvent} from "./protocol.ts";
 
@@ -9,11 +15,31 @@ import type {Ack, Change, Presence, ServerEvent} from "./protocol.ts";
 export interface MessageSocket {
     readonly readyState: number;
     send(data: string): void;
+    /** Optional dedicated binary sender for custom adapters; native WebSockets accept `Uint8Array` directly in `send`. */
+    sendBinary?(data: Uint8Array): void;
     close(code?: number, reason?: string): void;
     onopen: (() => void) | null;
     onmessage: ((event: {data: unknown}) => void) | null;
     onclose: ((event: {code?: number; reason?: string}) => void) | null;
     onerror: ((event: unknown) => void) | null;
+}
+
+/** Socket interface explicitly accepting both UTF-8 text and binary `Uint8Array` payloads. */
+export interface BinaryMessageSocket extends MessageSocket {
+    send(data: string | Uint8Array): void;
+}
+
+/** Dispatch a string or binary frame over any `MessageSocket` (using `sendBinary` when provided). */
+export function sendSocketPayload(socket: MessageSocket, payload: string | Uint8Array): void {
+    if (typeof payload === "string") {
+        socket.send(payload);
+        return;
+    }
+    if (typeof socket.sendBinary === "function") {
+        socket.sendBinary(payload);
+        return;
+    }
+    (socket.send as (data: string | Uint8Array) => void)(payload);
 }
 
 export const SOCKET_READY_STATE = Object.freeze({
@@ -34,6 +60,7 @@ export type WsClientFrame =
         token?: string;
         epoch?: string;
         schemaVersion?: string;
+        capabilities?: readonly string[];
     }
     | {
         type: "change";
@@ -80,8 +107,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Parse and validate an inbound client frame from raw JSON text. */
-export function parseWsClientFrame(raw: unknown): WsClientFrame | null {
+/** Parse and validate an inbound client frame from JSON text, plain object, or `"DSB1"` binary buffer. */
+export function parseWsClientFrame(raw: unknown, decodeOptions?: BinaryDecodeOptions): WsClientFrame | null {
+    if (isBinaryBuffer(raw)) {
+        try {
+            return decodeBinaryWsClientFrame(raw, decodeOptions);
+        } catch {
+            return null;
+        }
+    }
     let parsed: unknown;
     if (typeof raw === "string") {
         try {
@@ -114,6 +148,12 @@ export function parseWsClientFrame(raw: unknown): WsClientFrame | null {
             if (parsed.token !== undefined && typeof parsed.token !== "string") return null;
             if (parsed.epoch !== undefined && typeof parsed.epoch !== "string") return null;
             if (parsed.schemaVersion !== undefined && typeof parsed.schemaVersion !== "string") return null;
+            if (
+                parsed.capabilities !== undefined &&
+                (!Array.isArray(parsed.capabilities) || parsed.capabilities.some(c => typeof c !== "string"))
+            ) {
+                return null;
+            }
             return {
                 type: "auth",
                 protocol: parsed.protocol,
@@ -123,6 +163,7 @@ export function parseWsClientFrame(raw: unknown): WsClientFrame | null {
                 ...(parsed.token !== undefined ? {token: parsed.token} : {}),
                 ...(parsed.epoch !== undefined ? {epoch: parsed.epoch} : {}),
                 ...(parsed.schemaVersion !== undefined ? {schemaVersion: parsed.schemaVersion} : {}),
+                ...(parsed.capabilities !== undefined ? {capabilities: parsed.capabilities as string[]} : {}),
             };
         }
         case "change": {
@@ -166,8 +207,15 @@ export function parseWsClientFrame(raw: unknown): WsClientFrame | null {
     }
 }
 
-/** Parse and validate an inbound server frame from raw JSON text. */
-export function parseWsServerFrame(raw: unknown): WsServerFrame | null {
+/** Parse and validate an inbound server frame from JSON text, plain object, or `"DSB1"` binary buffer. */
+export function parseWsServerFrame(raw: unknown, decodeOptions?: BinaryDecodeOptions): WsServerFrame | null {
+    if (isBinaryBuffer(raw)) {
+        try {
+            return decodeBinaryWsServerFrame(raw, decodeOptions);
+        } catch {
+            return null;
+        }
+    }
     let parsed: unknown;
     if (typeof raw === "string") {
         try {

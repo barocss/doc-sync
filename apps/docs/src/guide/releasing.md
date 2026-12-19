@@ -1,11 +1,11 @@
-# Release process
+# Release preparation
 
-The library ships **eleven** independently versioned public packages on npm (`0.2.0`):
+The workspace publishes twelve independently versioned npm packages (`publishConfig.access = "public"`):
 
 | Package | Responsibility |
 | --- | --- |
-| `@barocss/doc-sync` | Document engine, clients, History v2, synchronization, server, storage/AI guardrails, and editor-host contracts |
-| `@barocss/doc-sync-widget` | Drop-in Shadow DOM Web Components (`<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`) and headless `DocSyncAiClient` |
+| `@barocss/doc-sync` | Document CRDT engine (`runCompression`, `LineLayoutCache`, `DSB1` binary codec), clients, History, synchronization, server (`DocHub`, `DurableHubStore`, `PostgresStorageAdapter`, `RoomOwnershipFence`), and editor-host contracts |
+| `@barocss/doc-sync-cloud` | Multi-tenant SaaS control plane, Room JWT auth, metering, quotas, Stripe billing webhooks, review threads, HMAC webhook outbox, rich CRDT `VersionStore`, and AI agent governance |
 | `@barocss/doc-sync-prosemirror` | ProseMirror binding and conversion |
 | `@barocss/doc-sync-tiptap` | Tiptap extension, using the ProseMirror binding |
 | `@barocss/doc-sync-slate` | Slate binding and conversion |
@@ -15,23 +15,17 @@ The library ships **eleven** independently versioned public packages on npm (`0.
 | `@barocss/doc-sync-presence-vue` | Vue components and composables |
 | `@barocss/doc-sync-presence-svelte` | Svelte component and readable store |
 | `@barocss/doc-sync-presence-solid` | SolidJS components and reactive snapshot accessors |
+| `@barocss/doc-sync-widget` | Zero-dependency Web Components (`<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`) and `DocSyncAiClient` |
 
-The engine has no runtime dependencies or editor peers. Install only the binding
-or widget you use and its declared peers. The old `@barocss/doc-sync-core` package and
-`@barocss/doc-sync/prosemirror`, `/tiptap`, `/slate`, and `/lexical` subpaths are
-removed. See [Packages and engines](./packages) for imports and peer ranges.
+The core engine has no runtime dependencies or editor peers. Install only the binding, Presence package, or cloud module you use and its declared peers. The old `@barocss/doc-sync-core` package and `@barocss/doc-sync/prosemirror`, `/tiptap`, `/slate`, and `/lexical` subpaths are removed. See [Packages and engines](./packages) for the import table.
 
-All eleven packages are public MIT releases (`publishConfig.access: "public"`) published
-through GitHub Actions **npm OIDC Trusted Publishing** with Sigstore provenance.
-The apps (`apps/*`), documentation, benchmarks, and Rust experiments remain private workspaces.
+All twelve library packages are public at `0.3.0`. The demo applications, `apps/cloud-server`, `apps/mcp`, documentation (`apps/docs`), benchmarks, and Rust experiments remain private development workspaces (`"private": true` at `"0.0.0"`).
 
 ## Changesets workflow
 
-[Changesets](https://changesets.dev/guide/cli) is a development dependency. It
-collects release notes and updates package versions, changelogs, and internal
-dependency ranges. Applications that install the library do not need Changesets.
+[Changesets](https://changesets.dev/guide/cli) is a development dependency. It collects release notes and prepares versions, `CHANGELOG.md` entries, and internal dependency ranges. Applications that install the library do not need Changesets.
 
-Use Node.js 22.18 or later in the 22.x line, or Node.js 24.x, for the release tools.
+Use Node 22.18 or later in the 22.x line, or Node 24.x, for the release tools.
 
 ```sh
 npm ci
@@ -39,13 +33,9 @@ npm run changeset
 npm run release:status
 ```
 
-Select only the packages changed by your work. A Slate-only fix normally needs
-a patch changeset for `@barocss/doc-sync-slate`. It does not require a new core or
-other binding version. A core minor/breaking change requires updating internal
-`@barocss/*` peer ranges across dependent packages and their READMEs.
+Select only the packages changed by your work. A Slate-only fix normally needs a patch changeset for `@barocss/doc-sync-slate`; it does not require a new core or sibling binding version. A core contract or binary codec addition bumps `@barocss/doc-sync` and any dependent peer ranges.
 
-The configuration has no fixed or linked version groups, while `@doc-sync/*` apps
-remain ignored and private. See the [Changesets configuration reference](https://changesets.dev/guide/config).
+The configuration has no fixed or linked version groups (`access: "public"`). `@doc-sync/*` workspace apps remain ignored and private. See the [configuration reference](https://changesets.dev/guide/config).
 
 ## Rehearse without changing checkout versions
 
@@ -53,14 +43,16 @@ remain ignored and private. See the [Changesets configuration reference](https:/
 npm run check:release
 ```
 
-This command copies manifests and changesets into a temporary directory and runs
-the real Changesets status/version commands there. It checks that the baseline
-has no pending changesets, that all eleven public manifests and internal peer
-ranges are valid, that private app versions remain unchanged, and that a
-dynamic Slate-only patch increments cleanly without mutating the source checkout
-or lockfile. The receipt is written to `output/release-preparation/report.json`.
+This command copies all manifests, lockfile, and `CHANGELOG.md` files into a temporary directory and runs the real Changesets `status` and `version` commands there. It verifies that:
 
-## Prepare a release commit
+- All twelve `@barocss/*` packages are public (`publishConfig.access === "public"`), valid semver (`>=0.1.0`), and have zero unconsumed pending changesets on the release baseline.
+- Every `@barocss/*` `peerDependencies` range satisfies the current baseline versions.
+- All private workspace apps (`apps/*`, `benchmarks`, and root `package.json`) retain `"private": true` and their own versions.
+- An independent `@barocss/doc-sync-slate` patch changeset bumps only `@barocss/doc-sync-slate` without breaking peer ranges or mutating the source checkout.
+
+The rehearsal receipt is written to `output/release-preparation/report.json`.
+
+To apply reviewed versions in a release commit:
 
 ```sh
 npm run release:version
@@ -68,16 +60,14 @@ npm install --package-lock-only
 npm run build
 npm run typecheck
 npm test
+npm run check:readmes
 npm run check:packages
 npm run check:release
-npm run check:readmes
 npm run docs:build
 npm run docs:check
 ```
 
-`release:version` updates local manifests and changelogs without publishing.
-Review the generated `CHANGELOG.md` entries, `package.json` peer ranges, package
-READMEs, and `package-lock.json` before committing to `main`.
+`release:version` updates local manifests and `CHANGELOG.md` files; it does not publish to npm. Review the generated changelogs, versions, lockfile, README peer-dependency ranges, and peer constraints before committing them.
 
 ## Check the installable artifacts
 
@@ -85,26 +75,14 @@ READMEs, and `package-lock.json` before committing to `main`.
 npm run check:packages
 ```
 
-This builds and packs all eleven tarballs, then installs them into isolated temporary
-consumers. It checks ESM and TypeScript declaration exports, absence of source `.ts`
-imports, dependency-free core loading, each editor binding, widget exports, native
-editor integration, and an independent binding patch. Do not run this command
-concurrently with tests that load `dist`, because `prepack` deliberately clears
-and rebuilds each output.
+This builds and packs all twelve tarballs, then installs them into isolated temporary consumers. It checks ESM and `.d.ts` exports, absence of source `.ts` imports, dependency-free core loading, `@barocss/doc-sync-cloud` control-plane modules, `@barocss/doc-sync-widget` CDN/ESM bundles, each editor binding, native editor integration, Presence framework wrappers, and an independent binding patch. Do not run this command concurrently with tests that load `dist`, because `prepack` clears and rebuilds each package output.
 
 ## Publish via GitHub Actions OIDC Trusted Publishing
 
-Releases are published from `main` via `.github/workflows/npm-release.yml`
-(`workflow_dispatch` with `publish: true` and `packages: all` or a comma-separated
-filter) using the GitHub `npm` environment and `npm@11.5.1` OIDC Trusted Publishing
-(no long-lived `NPM_TOKEN` secrets):
+Registry publication runs in `.github/workflows/npm-release.yml` (`Npm release`) using npm OIDC Trusted Publishing (`id-token: write`, `npm@11.5.1`, and empty `NPM_TOKEN` / `NODE_AUTH_TOKEN` guards) in topological dependency order:
 
-1. The `verify` job runs `npm ci`, `npm run build`, `npm run typecheck`, `npm test`,
-   `npm run check:packages`, `npm run check:release`, and `npm run check:readmes`.
-2. The `publish` job verifies every tarball SHA-512 integrity hash against
-   `output/binding-packages/pack-consumers.json`, publishes in topological order
-   with `--access public --provenance`, skips already-published `name@version` pairs,
-   and creates matching git tags and GitHub Releases.
+1. `@barocss/doc-sync`
+2. `@barocss/doc-sync-cloud`, `@barocss/doc-sync-prosemirror`, `@barocss/doc-sync-slate`, `@barocss/doc-sync-lexical`, `@barocss/doc-sync-presence-ui`, `@barocss/doc-sync-widget`
+3. `@barocss/doc-sync-tiptap`, `@barocss/doc-sync-presence-react`, `@barocss/doc-sync-presence-vue`, `@barocss/doc-sync-presence-svelte`, `@barocss/doc-sync-presence-solid`
 
-A separate `.github/workflows/npm-oidc-preflight.yml` workflow verifies GitHub OIDC
-token claims for `barocss/doc-sync` (`environment: npm`) without invoking `npm publish`.
+Trigger `workflow_dispatch` with `publish: false` for a full dry-run verification on `main`, or `publish: true` on the GitHub `npm` environment to publish un-published package versions with provenance attestations and automatic git tags (`@barocss/<pkg>@<version>`).

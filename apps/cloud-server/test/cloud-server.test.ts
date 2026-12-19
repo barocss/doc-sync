@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {Client} from "../../../packages/doc-sync/src/client/index.ts";
-import {QuotaEnforcer, WebhookDispatcher, verifyWebhookSignature} from "../../../packages/doc-sync/src/server/index.ts";
+import {QuotaEnforcer, WebhookDispatcher, verifyWebhookSignature} from "../../../packages/doc-sync-cloud/src/index.ts";
 import {WebSocketTransport} from "../../../packages/doc-sync/src/sync/index.ts";
 import {parseCloudServerEnv} from "../src/env.ts";
 import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../src/server.ts";

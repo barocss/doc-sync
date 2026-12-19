@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {performance} from "node:perf_hooks";
 import {Client} from "../packages/doc-sync/src/client/index.ts";
 import {WebSocketTransport} from "../packages/doc-sync/src/sync/index.ts";
-import {createAgentParticipant} from "../packages/doc-sync/src/server/index.ts";
+import {createAgentParticipant} from "../packages/doc-sync-cloud/src/index.ts";
 import {createCloudServer, DEFAULT_CLOUD_SCHEMA} from "../apps/cloud-server/src/server.ts";
 
 function percentile(values, p) {

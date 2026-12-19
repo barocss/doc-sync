@@ -27,8 +27,27 @@ export {
     isSupportedWsProtocol,
     parseWsClientFrame,
     parseWsServerFrame,
+    sendSocketPayload,
 } from "./ws-protocol.ts";
-export type {MessageSocket, WsClientFrame, WsServerFrame} from "./ws-protocol.ts";
+export type {BinaryMessageSocket, MessageSocket, WsClientFrame, WsServerFrame} from "./ws-protocol.ts";
+export {
+    BINARY_CODEC_MAGIC,
+    BINARY_WIRE_CAPABILITY,
+    BinaryCodecError,
+    decodeBinaryOps,
+    decodeBinarySnapshot,
+    decodeBinaryWsClientFrame,
+    decodeBinaryWsServerFrame,
+    encodeBinaryOps,
+    encodeBinarySnapshot,
+    encodeBinaryWsClientFrame,
+    encodeBinaryWsServerFrame,
+    inspectBinaryFrame,
+    isBinaryBuffer,
+    isBinaryFrame,
+    payloadByteLength,
+} from "../crdt/binary-codec.ts";
+export type {BinaryDecodeOptions, BinaryEncodeOpsOptions} from "../crdt/binary-codec.ts";
 export {WebSocketTransport} from "./ws-transport.ts";
 export type {WebSocketTransportOptions} from "./ws-transport.ts";
 export {

@@ -1,6 +1,6 @@
 import {decodeFieldKey, encodeFieldKey, fieldSpecAt, fieldValueOk, flattenFieldPatch, isFieldSpec, materializeFields} from "./fields.ts";
 import {MAIN, cellSlot, slotKey, slotTicket} from "./doc.ts";
-import {canonicalAttrValue, canonMarks, inheritedMarks, runsToUnits} from "./model.ts";
+import {canonicalAttrValue, canonMarks, inheritedMarks, runsToChunks, runsToUnits} from "./model.ts";
 import {attrValueOk, gridParts} from "./schema.ts";
 import {keyOf} from "./ticket.ts";
 import {parseRequired} from "./cardinality.ts";
@@ -41,60 +41,31 @@ type Batch = {
 
 // ── 경로 풀기 ────────────────────────────────────────────────────────────
 
-const computeLineLayout = (doc: Doc, line: string, blocks: Block[]) => {
+/** 모델에 보이는 블록 — 비어 있는 빈 자리(표 뒤 virtual)와 묶음 안의 비운 머리는 모델에 없다 */
+export const visibleBlocks = (doc: Doc, line: string, vacant?: Set<string>): number[] => {
+    if (!vacant?.size) {
+        const cached = doc.cachedLineLayout(line);
+        if (cached) return cached.visible;
+    }
+    const blocks = doc.peekBlocks(line);
     const visible: number[] = [];
     for (let b = 0; b < blocks.length; b += 1) {
         const block = blocks[b];
-        if (!(block.kind === "text" && block.virtual && !block.chars.length)) {
+        if (!(block.kind === "text" && block.virtual && !block.chars.length) && !(b === 0 && vacant?.has(line))) {
             visible.push(b);
         }
     }
-    const entries: Array<{group: string | null; key: string; flats: number[]}> = [];
-    for (let flat = 0; flat < visible.length; flat += 1) {
-        const block = blocks[visible[flat]];
-        const owner = block.kind === "text" ? doc.groupOf(line, block.type) : null;
-        const groupValues = owner?.spec.by.map(k => canonicalAttrValue(doc.specOf(block.type)?.attrs?.[k], block.attrs[k]));
-        const key = owner ? `${owner.type}|${JSON.stringify(groupValues)}|${doc.groupBoundary(block)}` : "";
-        const last = entries.length > 0 ? entries[entries.length - 1] : undefined;
-
-        if (owner && last?.group === owner.type && last.key === key) {
-            last.flats.push(flat);
-        } else {
-            entries.push({group: owner?.type ?? null, key, flats: [flat]});
-        }
-    }
-    return {visible, entries};
+    return visible;
 };
-
-const visibleBlocksInternal = (doc: Doc, line: string, vacant?: Set<string>): number[] => {
-    if (!vacant?.size) {
-        const cached = doc.cachedLineLayout(line, computeLineLayout);
-        if (cached) return cached.visibleCache;
-    }
-    const blocks = doc.blocksInternal(line);
-    const out: number[] = [];
-    const dropHead = !!vacant?.has(line);
-    for (let b = 0; b < blocks.length; b += 1) {
-        const block = blocks[b];
-        if (!(block.kind === "text" && block.virtual && !block.chars.length) && !(b === 0 && dropHead)) {
-            out.push(b);
-        }
-    }
-    return out;
-};
-
-/** 모델에 보이는 블록 — 비어 있는 빈 자리(표 뒤 virtual)와 묶음 안의 비운 머리는 모델에 없다 */
-export const visibleBlocks = (doc: Doc, line: string, vacant?: Set<string>): number[] =>
-    visibleBlocksInternal(doc, line, vacant).slice();
 
 /** 흐름의 모델 자식 — 블록 하나, 또는 이어진 묶음 항목들 (model.ts 의 regroup 과 같은 규칙) */
 export const entriesOf = (doc: Doc, line: string, vacant?: Set<string>): Array<{group: string | null; flats: number[]}> => {
     if (!vacant?.size) {
-        const cached = doc.cachedLineLayout(line, computeLineLayout);
-        if (cached) return cached.entriesCache;
+        const cached = doc.cachedLineLayout(line);
+        if (cached) return cached.entries;
     }
-    const blocks = doc.blocksInternal(line);
-    const visible = visibleBlocksInternal(doc, line, vacant);
+    const blocks = doc.blocks(line);
+    const visible = visibleBlocks(doc, line, vacant);
     const entries: Array<{group: string | null; key: string; flats: number[]}> = [];
 
     visible.forEach((b, flat) => {
@@ -112,7 +83,7 @@ export const entriesOf = (doc: Doc, line: string, vacant?: Set<string>): Array<{
     return entries;
 };
 
-const gridAt = (doc: Doc, line: string, b: number): GridBlock => doc.blocksInternal(line)[b] as GridBlock;
+const gridAt = (doc: Doc, line: string, b: number): GridBlock => doc.blocks(line)[b] as GridBlock;
 
 /** 표의 현재 줄. 투영에서는 채택된 배치를 사용하고, 일반 저장 경로는 그대로 둔다. */
 const gridLine = (doc: Doc, grid: GridBlock): string => {
@@ -126,7 +97,7 @@ const gridLine = (doc: Doc, grid: GridBlock): string => {
 const refreshGrid = (doc: Doc, grid: GridBlock): GridBlock => {
     const line = gridLine(doc, grid);
 
-    return doc.blocksInternal(line).find(x => x.kind === "grid" && x.marker === grid.marker) as GridBlock;
+    return doc.blocks(line).find(x => x.kind === "grid" && x.marker === grid.marker) as GridBlock;
 };
 
 /** 블록이 흐름 그릇(상자·이미지 그릇)이면 그 몸 줄, 표 칸이면 칸 줄 */
@@ -136,7 +107,7 @@ const innerLine = (ref: Ref, doc: Doc): string | null => {
     }
 
     if (ref.kind === "block") {
-        const block = doc.blocksInternal(ref.line)[ref.b];
+        const block = doc.peekBlocks(ref.line)[ref.b];
 
         return block.kind === "flow" ? block.body : null;
     }
@@ -166,7 +137,8 @@ export const resolvePath = (doc: Doc, path: ModelPath, vacant?: Set<string>): Re
         }
     };
     refresh();
-    const key = JSON.stringify(path), cached = memo.entries.get(key);
+    const key = path.length === 1 ? String(path[0]) : JSON.stringify(path);
+    const cached = memo.entries.get(key);
     if (cached) return cached;
     const ref = resolvePathUncached(doc, path, vacant);
     refresh(); // A valid read can materialize a deterministic implicit head.
@@ -181,13 +153,15 @@ const resolvePathUncached = (doc: Doc, path: ModelPath, vacant?: Set<string>): R
         const line = innerLine(ref, doc);
 
         if (line) {
-            const entry = entriesOf(doc, line, vacant)[i];
-            const visible = visibleBlocksInternal(doc, line, vacant);
+            const layout = !vacant?.size ? doc.cachedLineLayout(line) : null;
+            const entries = layout ? layout.entries : entriesOf(doc, line, vacant);
+            const entry = entries[i];
 
             if (!entry) {
                 throw new Error(`경로 ${JSON.stringify(path)}: ${i} 번째 자식이 없다`);
             }
 
+            const visible = layout ? layout.visible : visibleBlocks(doc, line, vacant);
             ref = entry.group ? {kind: "group", line, flats: entry.flats} : {kind: "block", line, b: visible[entry.flats[0]], flat: entry.flats[0]};
             continue;
         }
@@ -199,12 +173,12 @@ const resolvePathUncached = (doc: Doc, path: ModelPath, vacant?: Set<string>): R
                 throw new Error(`경로 ${JSON.stringify(path)}: 항목 ${i} 이 없다`);
             }
 
-            ref = {kind: "block", line: ref.line, b: visibleBlocksInternal(doc, ref.line, vacant)[flat], flat};
+            ref = {kind: "block", line: ref.line, b: visibleBlocks(doc, ref.line, vacant)[flat], flat};
             continue;
         }
 
         if (ref.kind === "block") {
-            const block: Block = doc.blocksInternal(ref.line)[ref.b];
+            const block: Block = doc.peekBlocks(ref.line)[ref.b];
 
             if (block.kind !== "grid" || !block.rows[i]) {
                 throw new Error(`경로 ${JSON.stringify(path)}: 행 ${i} 이 없다`);
@@ -263,58 +237,30 @@ export const blockPath = (doc: Doc, line: string, b: number): ModelPath | null =
     // Ordinary flow blocks are already projected into their logical parent.
     // Only private storage lines need to be redirected through token location.
     if ((doc.usesProjection || doc.hasCardinality) && (parseRequired(line) || parseTextStorage(line))) {
-        const physical = doc.blocksInternal(line)[b];
+        const physical = doc.blocks(line)[b];
         const location = physical && doc.tokenLocation(physical.marker.key);
         if (location?.visible && location.line !== line) {
-            const blocks = doc.blocksInternal(location.line);
+            const blocks = doc.blocks(location.line);
             const logical = blocks.findIndex(block => block.marker === physical.marker || block.kind === "text" && block.parts?.some(part => part.marker === physical.marker));
             if (logical >= 0) return blockPath(doc, location.line, logical);
         }
     }
-
-    const cached = doc.cachedLineLayout(line, computeLineLayout);
-    const visible = cached ? cached.visibleCache : visibleBlocksInternal(doc, line);
-    const flat = visible[b] === b ? b : visible.indexOf(b);
+    const flat = visibleBlocks(doc, line).indexOf(b);
 
     if (flat < 0) {
         return null;
     }
 
-    const entries = cached ? cached.entriesCache : entriesOf(doc, line);
-    const direct = entries[flat];
-    if (direct && !direct.group && direct.flats[0] === flat) {
-        return line === MAIN ? [flat] : [...flowPath(doc, line), flat];
-    }
+    const entries = entriesOf(doc, line);
+    const e = entries.findIndex(x => x.flats.includes(flat));
+    const entry = entries[e];
 
-    for (let e = 0; e < entries.length; e += 1) {
-        const entry = entries[e];
-        const flats = entry.flats;
-        const idx = flats.length === 1 ? (flats[0] === flat ? 0 : -1) : flats.indexOf(flat);
-        if (idx >= 0) {
-            if (line === MAIN) {
-                return entry.group ? [e, idx] : [e];
-            }
-            const prefix = flowPath(doc, line);
-            return entry.group ? [...prefix, e, idx] : [...prefix, e];
-        }
-    }
-
-    return null;
+    return [...flowPath(doc, line), e, ...(entry.group ? [entry.flats.indexOf(flat)] : [])];
 };
 
 /** 글자 자리의 모델 경로. 모델에 없는 블록이면 null */
 export const pathOfPos = (doc: Doc, pos: Pos): ModelPath | null => {
-    const line = pos.line ?? MAIN;
-    if (line === MAIN) {
-        const cached = doc.cachedLineLayout(MAIN, computeLineLayout);
-        if (cached && cached.visibleCache[pos.b] === pos.b) {
-            const direct = cached.entriesCache[pos.b];
-            if (direct && !direct.group && direct.flats[0] === pos.b) {
-                return [pos.b, pos.o];
-            }
-        }
-    }
-    const path = blockPath(doc, line, pos.b);
+    const path = blockPath(doc, pos.line ?? MAIN, pos.b);
 
     return path && [...path, pos.o];
 };
@@ -323,12 +269,15 @@ export const pathOfPos = (doc: Doc, pos: Pos): ModelPath | null => {
 export const posOfPath = (doc: Doc, path: ModelPath): Pos | null => {
     try {
         const ref = resolvePath(doc, path.slice(0, -1));
-
-        if (ref.kind !== "block" || doc.blocksInternal(ref.line)[ref.b].kind !== "text") {
+        if (ref.kind !== "block") {
+            return null;
+        }
+        const block = doc.peekBlocks(ref.line)[ref.b];
+        if (!block || block.kind !== "text") {
             return null;
         }
 
-        const o = Math.max(0, Math.min(path.at(-1) ?? 0, (doc.blocksInternal(ref.line)[ref.b] as TextBlock).chars.length));
+        const o = Math.max(0, Math.min(path.at(-1) ?? 0, block.text.length));
 
         return ref.line === MAIN ? {b: ref.b, o} : {line: ref.line, b: ref.b, o};
     } catch {
@@ -350,14 +299,14 @@ export const anchorAt = (doc: Doc, path: ModelPath): string | null => {
 export const pathAt = (doc: Doc, key: string): ModelPath | null => {
     const pos = doc.posAfter(key);
 
-    return pathOfPos(doc, pos) ?? (pos.b > 0 ? pathOfPos(doc, {...pos, b: pos.b - 1, o: (doc.blocksInternal(pos.line ?? MAIN)[pos.b - 1] as TextBlock).chars?.length ?? 0}) : null);
+    return pathOfPos(doc, pos) ?? (pos.b > 0 ? pathOfPos(doc, {...pos, b: pos.b - 1, o: (doc.blocks(pos.line ?? MAIN)[pos.b - 1] as TextBlock).text?.length ?? 0}) : null);
 };
 
 /** 표 블록의 모델 경로 */
 export const gridPath = (doc: Doc, grid: GridBlock): ModelPath => {
     const line = gridLine(doc, grid);
 
-    return blockPath(doc, line, doc.blocksInternal(line).indexOf(refreshGrid(doc, grid)))!;
+    return blockPath(doc, line, doc.blocks(line).indexOf(refreshGrid(doc, grid)))!;
 };
 
 /** 흐름 줄의 모델 자식 수 (맨 끝에 붙일 자리) */
@@ -375,11 +324,6 @@ class Compiler {
     }
 
     private emit(ops: Op[]): Op[] {
-        if (ops.length === 1 && (ops[0].t === "text" || ops[0].t === "del") && this.schema.domain !== "graphic") {
-            this.doc.emit(ops);
-            this.out.push(ops[0]);
-            return ops;
-        }
         const expanded: Op[] = [];
         // Attribute expansion follows preceding births and retypes in this batch.
         const pendingTypes = new Map<string, string>();
@@ -468,7 +412,7 @@ class Compiler {
     /** 묶음 끝 — 비운 머리가 남았으면 뒤의 글 블록을 당겨 온다 */
     finish(): void {
         for (const line of this.batch.vacant) {
-            const blocks = this.doc.blocksInternal(line);
+            const blocks = this.doc.blocks(line);
             const head = blocks[0] as TextBlock;
             const next = blocks[1];
 
@@ -486,12 +430,12 @@ class Compiler {
     private move(from: ModelPath, at: ModelPath): void {
         const source = this.ref(from);
         if (source.kind !== "block" && source.kind !== "group") throw new Error("Move requires one block or group");
-        const moving = source.kind === "group" ? source.flats.map(flat => this.doc.blocks(source.line)[visibleBlocksInternal(this.doc, source.line)[flat]]) : [this.doc.blocks(source.line)[source.b]];
+        const moving = source.kind === "group" ? source.flats.map(flat => this.doc.blocks(source.line)[visibleBlocks(this.doc, source.line)[flat]]) : [this.doc.blocks(source.line)[source.b]];
         const destination = this.ref(at.slice(0, -1));
         const line = innerLine(destination, this.doc);
         if (!line) throw new Error("Move destination must be a flow");
         const entries = entriesOf(this.doc, line);
-        const children = entries.map(entry => entry.flats.map(flat => this.doc.blocks(line)[visibleBlocksInternal(this.doc, line)[flat]]))
+        const children = entries.map(entry => entry.flats.map(flat => this.doc.blocks(line)[visibleBlocks(this.doc, line)[flat]]))
             .filter(entry => !entry.some(block => moving.includes(block)));
         const index = at.at(-1)!;
         if (index < 0 || index > children.length) throw new Error("Move destination index is out of range");
@@ -515,19 +459,21 @@ class Compiler {
             return null;
         }
 
-        const block = this.doc.blocksInternal(ref.line)[ref.b];
+        const block = this.doc.peekBlocks(ref.line)[ref.b];
 
         return block.kind === "text" ? {line: ref.line, b: ref.b, block} : null;
     }
 
     /** 흐름 줄의 펼친 번호 f 자리 — 그 앞 토큰(기준)과 뒤 토큰 키(경계) */
-    private gapAt(line: string, flat: number): {origin: Item; right: string} {
-        const blocks = this.doc.blocksInternal(line);
-        const visible = visibleBlocksInternal(this.doc, line, this.batch.vacant);
+    private gapAt(line: string, flat: number): {origin: Item; originId: Ticket; right: string} {
+        const blocks = this.doc.blocks(line);
+        const visible = visibleBlocks(this.doc, line, this.batch.vacant);
         const before = flat > 0 ? blocks[visible[flat - 1]] : this.batch.vacant.has(line) ? blocks[0] : null;
         const after = visible[flat] !== undefined ? blocks[visible[flat]] : null;
+        const origin = before ? this.lastToken(before) : this.doc.isContainer(line) ? this.doc.get(line)! : blocks[0].marker;
+        const originId = before ? this.lastTicket(before) : origin.id;
 
-        return {origin: before ? this.lastToken(before) : this.doc.isContainer(line) ? this.doc.get(line)! : blocks[0].marker, right: after ? after.marker.key : "end"};
+        return {origin, originId, right: after ? after.marker.key : "end"};
     }
 
     /** 블록의 마지막 토큰 (그 줄 안에서) */
@@ -539,6 +485,16 @@ class Compiler {
         return block.marker;
     }
 
+    /** 블록의 마지막 논리 이름표 (묶음 런이면 마지막 글자의 이름표) */
+    private lastTicket(block: Block): Ticket {
+        if (block.kind === "text") {
+            const last = block.chars.at(-1);
+            return last ? this.doc.tailTicketOf(last) : block.marker.id;
+        }
+
+        return block.marker.id;
+    }
+
     // ── insert ──────────────────────────────────────────────────────────
 
     /** Map local canonical entries to the current projected entries. */
@@ -548,7 +504,7 @@ class Compiler {
         if (spec?.shape !== "flow" || spec.childRules?.[spec.default]?.max === 0 || this.batch.vacant.has(line)) return logical.map((_, index) => index);
         const defaultType = this.doc.groupOf(line, spec.default)?.type ?? spec.default;
         if (spec.childRules?.[defaultType]?.max === 0) return logical.map((_, index) => index);
-        const blocks = this.doc.blocksInternal(line), visible = visibleBlocksInternal(this.doc, line, this.batch.vacant);
+        const blocks = this.doc.blocks(line), visible = visibleBlocks(this.doc, line, this.batch.vacant);
         const first = blocks[visible[0]];
         const address = first && parseTextStorage(first.marker.key);
         const placement = first && this.doc.placementOf(first.marker.id);
@@ -600,21 +556,16 @@ class Compiler {
         this.prepareInsertion(at);
         const parent = this.ref(at.slice(0, -1));
         const index = at.at(-1) ?? 0;
+        const items = typeof content === "string" ? [content] : content;
         const text = this.textRef(parent);
 
         if (text) {
-            if (typeof content === "string") {
-                this.insertString({line: text.line, b: text.b, o: index}, content);
-                return;
-            }
-            const blocks = content.filter((c): c is NodeJSON => this.isBlock(c));
+            const blocks = items.filter((c): c is NodeJSON => typeof c !== "string" && this.isBlock(c));
 
-            blocks.length ? this.splitInsert(text.line, text.b, index, blocks) : this.insertUnits({line: text.line, b: text.b, o: index}, content);
+            blocks.length ? this.splitInsert(text.line, text.b, index, blocks) : this.insertUnits({line: text.line, b: text.b, o: index}, items);
 
             return;
         }
-
-        const items = typeof content === "string" ? [content] : content;
 
         if (parent.kind === "row") {
             this.insertColumns(parent.grid, parent.r, index, items as NodeJSON[]);
@@ -623,7 +574,7 @@ class Compiler {
         }
 
         if (parent.kind === "block") {
-            const block = this.doc.blocksInternal(parent.line)[parent.b];
+            const block = this.doc.blocks(parent.line)[parent.b];
 
             if (block.kind === "grid") {
                 this.insertRows(block, index, items as NodeJSON[]);
@@ -645,14 +596,14 @@ class Compiler {
         if (parent.kind === "group") {
             flat = (parent.flats[index] ?? parent.flats.at(-1)! + 1);
 
-            const first = this.doc.blocksInternal(line)[visibleBlocksInternal(this.doc, line, this.batch.vacant)[parent.flats[0]]] as TextBlock;
+            const first = this.doc.blocks(line)[visibleBlocks(this.doc, line, this.batch.vacant)[parent.flats[0]]] as TextBlock;
             const owner = this.doc.groupOf(line, first.type)!;
 
             extra = Object.fromEntries(owner.spec.by.map(k => [k, canonicalAttrValue(this.doc.specOf(first.type)?.attrs?.[k], first.attrs[k])]));
         } else {
             const entries = entriesOf(this.doc, line, this.batch.vacant);
 
-            flat = index < entries.length ? entries[index].flats[0] : visibleBlocksInternal(this.doc, line, this.batch.vacant).length;
+            flat = index < entries.length ? entries[index].flats[0] : visibleBlocks(this.doc, line, this.batch.vacant).length;
         }
 
         this.insertBlocksAt(line, flat, this.flattenContent(items as NodeJSON[], extra));
@@ -684,33 +635,21 @@ class Compiler {
         });
     }
 
-    /** Fast path for inserting a plain string directly into a text block. */
-    private insertString(pos: Pos, text: string): void {
-        if (!text.length) return;
-        const left = this.doc.leftOf(pos);
-        const inherit = left.kind === "char" && left.attrs.size > 0 ? inheritedMarks(this.schema, this.doc.marksOf(left)) : null;
-        const first = this.next();
-        for (let k = 1; k < text.length; k += 1) {
-            this.next();
-        }
-        const op: Op = {t: "text", id: first, origin: left.id, text};
-        if (inherit && Object.keys(inherit).length) op.marks = inherit;
-        this.emit([op]);
-    }
-
     /** 글 블록 안에 글자·inline 넣기. 문자열은 왼쪽 글자의 서식을 물려받는다 */
     private insertUnits(pos: Pos, items: Array<string | NodeJSON | Run>): void {
-        if (items.length === 1 && typeof items[0] === "string") {
-            this.insertString(pos, items[0]);
-            return;
-        }
         const left = this.doc.leftOf(pos);
-        const inherit = left.kind === "char" && left.attrs.size > 0 ? inheritedMarks(this.schema, this.doc.marksOf(left)) : {};
-        const units: Unit[] = items.flatMap(item =>
-            typeof item === "string" ? [...item].map(ch => ({ch, marks: inherit})) : runsToUnits(this.schema, [item as Run]),
-        );
+        const leftId = this.doc.leftTicketOf(pos);
+        const inherit = left.kind === "char" ? inheritedMarks(this.schema, this.doc.marksOf(left)) : {};
+        const units: Unit[] = [];
+        for (const item of items) {
+            if (typeof item === "string") {
+                if (item.length) units.push({ch: item, marks: inherit});
+            } else {
+                units.push(...runsToChunks(this.schema, [item as Run]));
+            }
+        }
 
-        this.emitUnits(left.id, units);
+        this.emitUnits(leftId, units);
     }
 
     /** 글자·inline 줄을 origin 뒤에 차례로 — 서식이 같은 이어진 글자는 연산 하나 */
@@ -733,21 +672,24 @@ class Compiler {
             }
 
             const marks = canonMarks(this.schema, u.marks);
-            const marksKey = JSON.stringify(marks);
+            const marksSig = JSON.stringify(marks);
             let j = i + 1;
 
-            while (j < units.length && "ch" in units[j] && JSON.stringify(canonMarks(this.schema, (units[j] as {marks: Record<string, unknown>}).marks)) === marksKey) {
+            while (j < units.length && "ch" in units[j] && JSON.stringify(canonMarks(this.schema, (units[j] as {marks: Record<string, unknown>}).marks)) === marksSig) {
                 j += 1;
             }
 
-            let text = "";
-            for (let k = i; k < j; k += 1) text += (units[k] as {ch: string}).ch;
-            const first = this.next();
-
-            for (let k = 1; k < text.length; k += 1) {
-                this.next();
+            const text = j === i + 1
+                ? u.ch
+                : units
+                    .slice(i, j)
+                    .map(x => (x as {ch: string}).ch)
+                    .join("");
+            if (!text.length) {
+                i = j;
+                continue;
             }
-
+            const first = this.doc.clock.nextSpan(text.length);
             const op: Op = {t: "text", id: first, origin, text};
 
             Object.keys(marks).length && (op.marks = marks);
@@ -780,9 +722,9 @@ class Compiler {
             this.insertBlocksAt(line, flat + 1, this.flattenContent(nodes));
             return;
         }
-        const left = this.doc.leftOf({line, b, o});
+        const leftId = this.doc.leftTicketOf({line, b, o});
         const right = this.doc.rightKeyOf({line, b, o});
-        const last = this.chainBlocks(line, left.id, right, this.flattenContent(nodes));
+        const last = this.chainBlocks(line, leftId, right, this.flattenContent(nodes));
         const rest: Op = {t: "node", id: this.next(), origin: last, type: block.type, boundary: `${keyOf(last)}|${right}`};
         const carried = this.validAttrs(block.type, block.attrs);
 
@@ -798,8 +740,8 @@ class Compiler {
 
         const blocks = this.doc.blocks(line);
         if (this.doc.isContainer(line)) {
-            const {origin, right} = this.gapAt(line, flat);
-            this.chainBlocks(line, origin.id, right, nodes);
+            const {originId, right} = this.gapAt(line, flat);
+            this.chainBlocks(line, originId, right, nodes);
             return;
         }
         if (this.doc.usesProjection && flat === 0) {
@@ -822,7 +764,7 @@ class Compiler {
 
                 const head = this.doc.blocks(line)[0] as TextBlock;
 
-                this.chainBlocks(line, this.lastToken(head).id, this.doc.blocks(line)[1]?.marker.key ?? "end", rest);
+                this.chainBlocks(line, this.lastTicket(head), this.doc.blocks(line)[1]?.marker.key ?? "end", rest);
 
                 return;
             }
@@ -841,14 +783,15 @@ class Compiler {
             const oldRight = head.chars[0]?.key ?? blocks[1]?.marker.key ?? "end";
             const textFirst = this.doc.specOf(first.type)?.shape === "text";
 
-            const oldChars = new Set(head.chars);
+            const oldCharKeys = new Set(head.chars.map(c => c.key));
 
             textFirst ? this.fillHead(line, first) : this.retype(head, this.doc.defaultIn(line), {});
 
             // 새로 넣은 머리 글은 머리 표지 바로 뒤, 원래 글보다 앞에 선다 (이름표가 더 크므로)
             const after = this.doc.blocks(line)[0] as TextBlock;
-            const newChars = after.chars.filter(c => !oldChars.has(c));
-            const last = this.chainBlocks(line, newChars.at(-1)?.id ?? after.marker.id, oldRight, textFirst ? rest : nodes);
+            const newChars = after.chars.filter(c => !oldCharKeys.has(c.key));
+            const lastNew = newChars.at(-1);
+            const last = this.chainBlocks(line, lastNew ? this.doc.tailTicketOf(lastNew) : after.marker.id, oldRight, textFirst ? rest : nodes);
             const tail: Op = {t: "node", id: this.next(), origin: last, type: oldType, boundary: `${keyOf(last)}|${oldRight}`};
             const carried = this.validAttrs(oldType, oldAttrs);
 
@@ -858,7 +801,7 @@ class Compiler {
             return;
         }
 
-        const {origin, right} = this.gapAt(line, flat);
+        const {origin, originId, right} = this.gapAt(line, flat);
         const required = parseRequired(origin.line.key);
         if (required?.parent === line) {
             if (this.doc.specOf(nodes[0].type)?.shape !== "text") throw new Error("Insertion after a required sibling currently requires a text block");
@@ -875,7 +818,7 @@ class Compiler {
             return;
         }
 
-        this.chainBlocks(line, origin.id, right, nodes);
+        this.chainBlocks(line, originId, right, nodes);
     }
 
     /** 머리 블록을 node 의 종류·속성·글로 */
@@ -883,7 +826,7 @@ class Compiler {
         const head = this.doc.blocks(line)[0] as TextBlock;
 
         this.retype(head, node.type, node.attrs ?? {});
-        this.emitUnits(head.marker.id, runsToUnits(this.schema, node.runs ?? []));
+        this.emitUnits(head.marker.id, runsToChunks(this.schema, node.runs ?? []));
     }
 
     /** 블록 표지의 종류·속성을 바꾼다 (속성은 명세의 것을 모두 — 없는 것은 기본값으로) */
@@ -925,7 +868,8 @@ class Compiler {
     /** 블록들을 origin 뒤에 차례로. @returns 마지막으로 넣은 토큰 */
     private chainBlocks(line: string, origin: Ticket, right: string, nodes: NodeJSON[]): Ticket {
         let last = origin;
-        const owner = this.doc.blocks(line).find(block => block.marker.id === origin || block.marker.key === keyOf(origin) || block.kind === "text" && block.chars.some(char => char.key === keyOf(origin)));
+        const originItem = this.doc.get(keyOf(origin));
+        const owner = this.doc.blocks(line).find(block => block.marker.id === origin || block.marker.key === keyOf(origin) || (originItem !== undefined && (block.marker === originItem || block.kind === "text" && block.chars.includes(originItem))));
         let after = owner ? this.doc.placementOf(this.doc.movementTarget(owner, line).id)?.at ?? this.doc.movementTarget(owner, line).id : null;
         for (const node of nodes) {
             const start = this.out.length, previous = last;
@@ -961,7 +905,7 @@ class Compiler {
             Object.keys(attrs).length && (op.attrs = attrs);
             this.emit([op]);
 
-            return this.emitUnits(id, runsToUnits(this.schema, node.runs ?? []));
+            return this.emitUnits(id, runsToChunks(this.schema, node.runs ?? []));
         }
 
         const op: Op = {t: "node", id, origin, type: node.type};
@@ -1000,7 +944,7 @@ class Compiler {
 
         const head = this.doc.blocks(line)[0] as TextBlock;
 
-        this.chainBlocks(line, this.lastToken(head).id, "end", textFirst ? rest : nodes);
+        this.chainBlocks(line, this.lastTicket(head), "end", textFirst ? rest : nodes);
     }
 
     /** 새 표의 행·열·칸 */
@@ -1152,7 +1096,7 @@ class Compiler {
         const text = this.textRef(parent);
 
         if (text) {
-            const ids = text.block.chars.slice(index, index + count).map(c => c.id);
+            const ids = this.doc.ticketsInTextRange(text.block, index, index + count);
 
             ids.length && this.emit([{t: "del", at: this.next(), ids}]);
 
@@ -1205,7 +1149,7 @@ class Compiler {
             if (this.doc.requiredSlotType(block.marker) && block.kind !== "text") {
                 const clear = (contentLine: string): void => {
                     for (const child of this.doc.blocks(contentLine)) {
-                        if (child.kind === "text") ids.push(...child.chars.map(char => char.id));
+                        if (child.kind === "text") ids.push(...this.doc.allTicketsInBlock(child));
                         else if (child.kind === "flow") clear(child.body);
                         else if (child.kind === "grid") for (const row of child.rows) for (const col of child.cols) clear(this.doc.cellKey(child.marker, row, col));
                         if (child.marker.boundary !== "root" && !this.doc.requiredSlotType(child.marker)) ids.push(child.marker.id);
@@ -1217,20 +1161,20 @@ class Compiler {
             }
             if (this.doc.usesProjection && block.kind === "text" && !this.doc.requiredSlotType(block.marker)) {
                 for (const part of block.parts ?? [block]) {
-                    ids.push(part.marker.id, ...part.aliases.map(alias => alias.id), ...part.chars.map(char => char.id));
+                    ids.push(part.marker.id, ...part.aliases.map(alias => alias.id), ...this.doc.allTicketsInBlock(part));
                 }
                 return;
             }
             if (b === 0 && block.kind === "text" && block.marker.boundary === "root") {
                 head = true;
-                (block as TextBlock).chars.forEach(c => ids.push(c.id));
+                ids.push(...this.doc.allTicketsInBlock(block as TextBlock));
 
                 return;
             }
 
             if (block.kind === "text") {
                 block.virtual || block.marker.boundary === "root" || ids.push(block.marker.id, ...block.aliases.map(a => a.id));
-                block.chars.forEach(c => ids.push(c.id));
+                ids.push(...this.doc.allTicketsInBlock(block));
             } else {
                 ids.push(block.marker.id);
             }
@@ -1285,16 +1229,16 @@ class Compiler {
             const o = at.at(-1)!;
 
             if (length !== undefined) {
-                const chars = text.block.chars.slice(o, o + length).filter(c => c.kind === "char");
+                const charIds = this.doc.ticketsInTextRange(text.block, o, o + length, true);
 
                 Object.entries(attrs).forEach(([key, value]) => {
-                    chars.length && this.emit([{t: "set", at: this.next(), ids: chars.map(c => c.id), key, value}]);
+                    charIds.length && this.emit([{t: "set", at: this.next(), ids: charIds, key, value}]);
                 });
 
                 return;
             }
 
-            const item = text.block.chars[o];
+            const item = this.doc.locateOffset(text.block, o)?.item;
 
             item && item.kind !== "char" && Object.entries(attrs).forEach(([key, value]) => this.emit([{t: "set", at: this.next(), ids: [item.id], key, value}]));
 
@@ -1390,27 +1334,28 @@ class Compiler {
 
         const pos = {line: text.line, b: text.b, o: at.at(-1)!};
         const block = text.block;
-        let left = this.doc.leftOf(pos);
+        let leftId = this.doc.leftTicketOf(pos);
         if (this.doc.usesProjection && block.parts) {
             let offset = 0;
             for (const part of block.parts) {
-                if (pos.o >= offset && pos.o <= offset + part.chars.length) {
-                    left = pos.o === offset ? part.marker : part.chars[pos.o - offset - 1];
+                if (pos.o >= offset && pos.o <= offset + part.text.length) {
+                    leftId = pos.o === offset ? part.marker.id : this.doc.ticketAtBlockOffset(part, pos.o - offset - 1);
                     break;
                 }
-                offset += part.chars.length;
+                offset += part.text.length;
             }
         }
+        const leftKey = keyOf(leftId);
         const spec = this.doc.specOf(block.type) as TextSpec;
-        const type = pos.o === block.chars.length && spec.next ? spec.next : block.type;
+        const type = pos.o === block.text.length && spec.next ? spec.next : block.type;
         const attrs: Record<string, unknown> = {};
 
         Object.entries(this.doc.specOf(type)?.attrs ?? {}).forEach(
             ([k, s]) => s.inherit && block.attrs[k] !== undefined && block.attrs[k] !== s.default && (attrs[k] = block.attrs[k]),
         );
 
-        const boundary = this.doc.usesProjection ? `split:${JSON.stringify({into: block.marker.key, after: block.marker.key, left: left.key, right: this.doc.rightKeyOf(pos)})}` : `${left.key}|${this.doc.rightKeyOf(pos)}`;
-        const op: Op = {t: "node", id: this.next(), origin: left.id, type, boundary};
+        const boundary = this.doc.usesProjection ? `split:${JSON.stringify({into: block.marker.key, after: block.marker.key, left: leftKey, right: this.doc.rightKeyOf(pos)})}` : `${leftKey}|${this.doc.rightKeyOf(pos)}`;
+        const op: Op = {t: "node", id: this.next(), origin: leftId, type, boundary};
 
         Object.keys(attrs).length && (op.attrs = attrs);
         this.emit([op]);
@@ -1419,8 +1364,8 @@ class Compiler {
             this.emit([{t: "move", at: this.next(), target: op.id, parent: this.doc.get(text.line)!.id, after: placement.at}]);
             let offset = 0, after = keyOf(op.id);
             for (const part of block.parts ?? [block]) {
-                const end = offset + part.chars.length;
-                if (offset >= pos.o && part.marker !== block.marker && part.marker.id !== left.id) {
+                const end = offset + part.text.length;
+                if (offset >= pos.o && part.marker !== block.marker && part.marker.key !== leftKey) {
                     this.emit([{t: "set", at: this.next(), ids: [part.marker.id], key: "$join", value: {into: keyOf(op.id), after}}]);
                     after = part.marker.key;
                 }
@@ -1455,99 +1400,8 @@ class Compiler {
     }
 }
 
-/** Fast path for a single top-level text insert, delete, or ranged mark update (bypasses Compiler/Set/resolvePath allocations). */
-const compileSingleTextEdit = (doc: Doc, op: EditOp): Op[] | null => {
-    const kind = op.op;
-    if (
-        op.at.length !== 2 ||
-        doc.usesProjection ||
-        doc.hasCardinality ||
-        !doc.schema ||
-        doc.schema.domain === "graphic"
-    ) {
-        return null;
-    }
-    if (
-        !(kind === "insert" && typeof op.content === "string") &&
-        kind !== "delete" &&
-        !(kind === "update" && op.length !== undefined)
-    ) {
-        return null;
-    }
-    const cached = doc.cachedLineLayout(MAIN, computeLineLayout);
-    if (!cached) return null;
-    const entry = cached.entriesCache[op.at[0]];
-    if (!entry || entry.group) return null;
-    const block = cached.blocks[cached.visibleCache[entry.flats[0]]];
-    if (!block || block.kind !== "text") return null;
-    const o = op.at[1];
-    if (!Number.isInteger(o) || o < 0) return null;
-
-    if (kind === "insert") {
-        if (o > block.chars.length) return null;
-        const text = op.content as string;
-        if (!text.length) return [];
-        const left = o > 0 ? block.chars[o - 1] : block.marker;
-        const inherit = left.kind === "char" && left.attrs.size > 0 ? inheritedMarks(doc.schema, doc.marksOf(left)) : null;
-        const first = doc.clock.next();
-        for (let k = 1; k < text.length; k += 1) {
-            doc.clock.next();
-        }
-        const wire: Op = {t: "text", id: first, origin: left.id, text};
-        if (inherit && Object.keys(inherit).length) wire.marks = inherit;
-        const out: Op[] = [wire];
-        doc.emit(out);
-        return out;
-    }
-
-    if (kind === "delete") {
-        const count = op.count;
-        if (!Number.isInteger(count)) return null;
-        if (count <= 0) return [];
-        const chars = block.chars;
-        const end = Math.min(o + count, chars.length);
-        if (o >= end) return [];
-        const ids: Ticket[] = new Array(end - o);
-        for (let i = o; i < end; i += 1) {
-            ids[i - o] = chars[i].id;
-        }
-        const out: Op[] = [{t: "del", at: doc.clock.next(), ids}];
-        doc.emit(out);
-        return out;
-    }
-
-    // kind === "update" with op.length !== undefined
-    const length = op.length!;
-    if (!Number.isInteger(length) || length < 0) return null;
-    const attrEntries = Object.entries(op.attrs);
-    for (let i = 0; i < attrEntries.length; i += 1) {
-        if (attrEntries[i][0].startsWith("$")) return null;
-    }
-    const chars = block.chars;
-    const end = Math.min(o + length, chars.length);
-    const ids: Ticket[] = [];
-    for (let i = o; i < end; i += 1) {
-        const c = chars[i];
-        if (c.kind === "char") ids.push(c.id);
-    }
-    if (!ids.length || !attrEntries.length) return [];
-    const out: Op[] = [];
-    for (let i = 0; i < attrEntries.length; i += 1) {
-        const [key, value] = attrEntries[i];
-        const wire: Op = {t: "set", at: doc.clock.next(), ids: i === 0 ? ids : ids.slice(), key, value};
-        doc.emit([wire]);
-        out.push(wire);
-    }
-    return out;
-};
-
 /** 편집 연산 묶음 → 전선 연산 (바로 적용된다) */
 export const compileEdits = (doc: Doc, ops: EditOp[]): Op[] => {
-    if (ops.length === 1) {
-        const fast = compileSingleTextEdit(doc, ops[0]);
-        if (fast !== null) return fast;
-    }
-
     const compiler = new Compiler(doc);
 
     ops.forEach(op => compiler.compile(op));

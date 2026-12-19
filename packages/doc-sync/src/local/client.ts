@@ -6,15 +6,15 @@ import type {EditOp, ModelPath, NodeJSON} from "../crdt/model.ts";
 import type {Schema} from "../crdt/schema.ts";
 import type {ClientEngine, EngineEditingView} from "../engine/client-contract.ts";
 import type {EngineSelection, EngineAnchoredSelection} from "../engine/contract.ts";
-import {typescriptClientEngineFactory} from "../engine/typescript-client.ts";
+import {createTypeScriptClientEngineFactory, typescriptClientEngineFactory} from "../engine/typescript-client.ts";
 import type {TypeScriptClientCompatibility} from "../engine/client-contract.ts";
 import type {Snapshot} from "../crdt/doc.ts";
 import {schemaVersion} from "../crdt/schema-version.ts";
 import {copyLocalState, validateLocalState} from "./state.ts";
 import type {LocalClientState} from "./state.ts";
 
-export interface LocalClientOptions {schema: Schema; actor?: string; profile?: ActorProfile; onNotificationError?: (error: LocalNotificationError) => void}
-export type LocalClientRestoreOptions = Pick<LocalClientOptions, "schema" | "profile" | "onNotificationError">;
+export interface LocalClientOptions {schema: Schema; actor?: string; profile?: ActorProfile; runCompression?: boolean; onNotificationError?: (error: LocalNotificationError) => void}
+export type LocalClientRestoreOptions = Pick<LocalClientOptions, "schema" | "profile" | "runCompression" | "onNotificationError">;
 export interface LocalNotificationError {readonly phase: "modelEvents" | "update" | "onNotificationError"; readonly cause: LocalEventCause; readonly message: string}
 export type LocalEventCause = "local" | "undo" | "redo";
 export interface LocalObserver {
@@ -66,7 +66,8 @@ export class LocalClient {
         this.actor = actor;
         this.profile = resolveActorProfile(actor, options.profile);
         this.onNotificationError = options.onNotificationError;
-        this.engine = typescriptClientEngineFactory.create(actor, options.schema);
+        const factory = options.runCompression ? createTypeScriptClientEngineFactory({runCompression: true}) : typescriptClientEngineFactory;
+        this.engine = factory.create(actor, options.schema);
         this.schema = this.engine.schema();
         this.hooks();
     }

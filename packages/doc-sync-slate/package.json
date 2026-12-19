@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -28,7 +28,7 @@
     }
   },
   "peerDependencies": {
-    "@barocss/doc-sync": "^0.2.0",
+    "@barocss/doc-sync": "^0.3.0",
     "slate": "^0.146.0"
   },
   "license": "MIT",

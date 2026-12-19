@@ -1,5 +1,6 @@
-import {QuotaEnforcer, createLlmProviderFromEnv} from "../../../packages/doc-sync/src/server/index.ts";
-import type {PlanTier, StaticTokenGrant} from "../../../packages/doc-sync/src/server/index.ts";
+import type {StaticTokenGrant} from "../../../packages/doc-sync/src/server/index.ts";
+import {QuotaEnforcer, createLlmProviderFromEnv} from "../../../packages/doc-sync-cloud/src/index.ts";
+import type {PlanTier} from "../../../packages/doc-sync-cloud/src/index.ts";
 import type {CloudServerOptions, TenantApiKeyConfig} from "./server.ts";
 
 const VALID_PLANS = new Set<PlanTier>(["free", "starter", "pro", "enterprise"]);
@@ -63,6 +64,7 @@ export function parseCloudServerEnv(env: Readonly<Record<string, string | undefi
     }
     const publicUrl = env.DOC_SYNC_PUBLIC_URL?.trim() || undefined;
     const docsUrl = env.DOC_SYNC_DOCS_URL?.trim() || undefined;
+    const binaryStorage = env.DOC_SYNC_BINARY_STORAGE?.trim().toLowerCase() === "false" ? false : true;
 
     let quota: QuotaEnforcer | undefined;
     if (defaultPlanRaw) {
@@ -91,6 +93,7 @@ export function parseCloudServerEnv(env: Readonly<Record<string, string | undefi
             rootPage,
             publicUrl,
             docsUrl,
+            binaryStorage,
         },
     };
 }

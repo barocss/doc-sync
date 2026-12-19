@@ -1,4 +1,4 @@
-export {DEFAULT_WIDGET_SCHEMA, DocSyncWidgetController} from "./controller.ts";
+export {DEFAULT_WIDGET_SCHEMA, DocSyncWidgetController, isTokenExpiringSoon} from "./controller.ts";
 export type {
     WidgetAnchorRange,
     WidgetComment,

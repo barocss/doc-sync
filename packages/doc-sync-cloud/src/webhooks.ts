@@ -63,6 +63,8 @@ export interface WebhookDispatcherOptions {
     backoffMs?: readonly number[];
     /** Optional deterministic clock returning Unix milliseconds. */
     now?: () => number;
+    /** Optional persistence callback invoked whenever a delivery record is enqueued or updated. */
+    onDeliveryUpdate?: (record: WebhookDeliveryRecord) => void | Promise<void>;
 }
 
 const DEFAULT_BACKOFF_MS: readonly number[] = Object.freeze([
@@ -162,6 +164,7 @@ export class WebhookDispatcher {
     private readonly timeoutMs: number;
     private readonly backoffMs: readonly number[];
     private readonly now: () => number;
+    private onDeliveryUpdate?: (record: WebhookDeliveryRecord) => void | Promise<void>;
     private seq = 0;
 
     constructor(options: WebhookDispatcherOptions = {}) {
@@ -169,8 +172,30 @@ export class WebhookDispatcher {
         this.timeoutMs = options.timeoutMs ?? 5_000;
         this.backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS;
         this.now = options.now ?? Date.now;
+        this.onDeliveryUpdate = options.onDeliveryUpdate;
         for (const sub of options.subscriptions ?? []) {
             this.addSubscription(sub);
+        }
+    }
+
+    /** Attach or replace the durable outbox persistence observer for delivery updates. */
+    setDeliveryObserver(observer: ((record: WebhookDeliveryRecord) => void | Promise<void>) | undefined): void {
+        this.onDeliveryUpdate = observer;
+    }
+
+    /** Restore persisted delivery records from a durable outbox on server boot. */
+    restoreDeliveries(records: readonly WebhookDeliveryRecord[]): void {
+        for (const item of records) {
+            const sub = this.subscriptions.get(item.subscriptionId);
+            const secret = sub?.secret ?? "";
+            this.deliveries.set(item.id, {record: structuredClone(item), secret});
+            const match = /^whd_(\d+)$/.exec(item.id);
+            if (match) {
+                const parsed = Number(match[1]);
+                if (Number.isSafeInteger(parsed) && parsed > this.seq) {
+                    this.seq = parsed;
+                }
+            }
         }
     }
 
@@ -218,7 +243,11 @@ export class WebhookDispatcher {
                 deliveredAt: null,
             };
             this.deliveries.set(record.id, {record, secret: sub.secret});
-            queued.push(structuredClone(record));
+            const snapshot = structuredClone(record);
+            queued.push(snapshot);
+            if (this.onDeliveryUpdate) {
+                void Promise.resolve(this.onDeliveryUpdate(structuredClone(snapshot))).catch(() => undefined);
+            }
         }
         return queued;
     }
@@ -227,15 +256,18 @@ export class WebhookDispatcher {
     async deliverDue(nowMs: number = this.now()): Promise<WebhookDeliveryRecord[]> {
         const results: WebhookDeliveryRecord[] = [];
         for (const entry of this.deliveries.values()) {
-            const {record, secret} = entry;
+            const {record} = entry;
+            const secret = entry.secret || this.subscriptions.get(record.subscriptionId)?.secret || "";
             if (record.status !== "pending" || record.nextAttemptAt > nowMs) continue;
-
-            const rawBody = JSON.stringify(record.event);
-            const timestampSec = Math.floor(nowMs / 1000);
-            const {signature} = await signWebhookPayload(rawBody, secret, timestampSec);
 
             record.attempts += 1;
             try {
+                if (!secret) {
+                    throw new Error("Webhook signing secret unavailable for subscription");
+                }
+                const rawBody = JSON.stringify(record.event);
+                const timestampSec = Math.floor(nowMs / 1000);
+                const {signature} = await signWebhookPayload(rawBody, secret, timestampSec);
                 const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
                     ? AbortSignal.timeout(this.timeoutMs)
                     : undefined;
@@ -263,7 +295,11 @@ export class WebhookDispatcher {
                 record.lastStatusCode = null;
                 this.scheduleRetryOrDeadLetter(record, nowMs, error instanceof Error ? error.message : String(error));
             }
-            results.push(structuredClone(record));
+            const snapshot = structuredClone(record);
+            if (this.onDeliveryUpdate) {
+                await Promise.resolve(this.onDeliveryUpdate(structuredClone(snapshot))).catch(() => undefined);
+            }
+            results.push(snapshot);
         }
         return results;
     }

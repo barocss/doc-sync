@@ -1,5 +1,5 @@
-import {GuardError} from "./guard.ts";
-import type {SqlExecutor} from "./postgres-storage.ts";
+import {GuardError} from "@barocss/doc-sync/server";
+import type {SqlExecutor} from "@barocss/doc-sync/server";
 import {extractMentions} from "./threads.ts";
 import type {
     AddCommentInput,
@@ -477,6 +477,16 @@ export class PostgresWebhookOutbox {
                enabled = EXCLUDED.enabled`,
             [sub.id, sub.tenantId, sub.projectId ?? null, sub.url, sub.secret, JSON.stringify(sub.events), sub.enabled ?? true],
         );
+    }
+
+    async deleteSubscription(id: string): Promise<boolean> {
+        const existing = await this.sql.query<{id: string}>(
+            `SELECT id FROM ${this.subsTable} WHERE id = $1`,
+            [id],
+        );
+        if (existing.rows.length === 0) return false;
+        await this.sql.query(`DELETE FROM ${this.subsTable} WHERE id = $1`, [id]);
+        return true;
     }
 
     async listSubscriptions(tenantId?: string): Promise<WebhookSubscription[]> {

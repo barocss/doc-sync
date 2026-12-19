@@ -8,5 +8,9 @@
     "dev": "npm run prepare:edge && npx wrangler dev",
     "deploy": "npm run prepare:edge && npx wrangler deploy",
     "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@barocss/doc-sync": "0.3.0",
+    "@barocss/doc-sync-cloud": "0.3.0"
   }
 }

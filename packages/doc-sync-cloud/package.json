@@ -1,0 +1,42 @@
+{
+  "version": "0.3.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node ../../scripts/build-package.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "prepack": "npm run build"
+  },
+  "name": "@barocss/doc-sync-cloud",
+  "description": "DocSync multi-tenant SaaS control plane, Room JWT auth, metering, quotas, billing, threads, webhooks, rich versions, and AI agent governance",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "peerDependencies": {
+    "@barocss/doc-sync": "^0.3.0"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/barocss/doc-sync#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/barocss/doc-sync.git",
+    "directory": "packages/doc-sync-cloud"
+  },
+  "bugs": {
+    "url": "https://github.com/barocss/doc-sync/issues"
+  }
+}

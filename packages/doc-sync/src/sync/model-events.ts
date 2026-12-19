@@ -89,8 +89,13 @@ export const textEventScopes = (doc: Doc, ops: Op[], maxScopes = MAX_TEXT_SCOPES
 
             clock = op.id.lamport + op.text.length - 1;
         } else if (op.t === "del" || op.t === "set") {
-            if (!op.ids.length || !op.ids.every(id => include(doc.get(keyOf(id)), false))) {
-                return null;
+            if (!op.ids.length) return null;
+            let lastItem: Item | undefined;
+            for (const id of op.ids) {
+                const item = doc.get(keyOf(id));
+                if (item && item === lastItem) continue;
+                if (!include(item, false)) return null;
+                lastItem = item;
             }
 
             clock = Math.max(clock, op.at.lamport);

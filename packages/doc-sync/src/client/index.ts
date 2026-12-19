@@ -27,12 +27,14 @@ export interface ClientOptions {
     data?: {validate?: DataValidator};
     actor?: string;
     profile?: ActorProfile;
+    /** Opt-in run-length block-splitting RGA storage for contiguous text runs. */
+    runCompression?: boolean;
     transport?: Transport;
     syncOptions?: Omit<SyncOptions, "schema" | "profile">;
 }
 export type BindingClient = Client | LocalClient | SyncClient;
 export interface ClientNotificationError {readonly phase: keyof EditorObserver; readonly message: string}
-const syncOptionKeys: readonly string[] = Object.freeze(["engineFactory", "ackDelay", "beforeSend"]);
+const syncOptionKeys: readonly string[] = Object.freeze(["engineFactory", "runCompression", "ackDelay", "beforeSend"]);
 type ModelEventInfo = Parameters<NonNullable<EditorObserver["modelEvents"]>>[1];
 type Entry = {observer: EditorObserver; origin?: object};
 const bridges = new WeakMap<SyncClient, SyncBridge>();
@@ -198,15 +200,25 @@ export class Client {
         else if (options.transport !== undefined) {
             if (!options.transport || typeof options.transport.subscribe !== "function" || typeof options.transport.send !== "function" || typeof options.transport.sendPresence !== "function") throw new Error("Invalid transport");
             if (typeof options.actor !== "string" || !/^[\w~-]+$/.test(options.actor) || options.actor === "~root") throw new Error("Sync mode requires a valid actor");
-            this.#backend = new SyncClient(options.actor, options.transport, {...options.syncOptions, schema: options.schema, profile: options.profile});
+            this.#backend = new SyncClient(options.actor, options.transport, {
+                ...(options.runCompression !== undefined ? {runCompression: options.runCompression} : {}),
+                ...options.syncOptions,
+                schema: options.schema,
+                profile: options.profile,
+            });
         } else {
             if (options.syncOptions !== undefined) throw new Error("syncOptions require a transport");
-            this.#backend = new LocalClient({schema: options.schema, actor: options.actor, profile: options.profile});
+            this.#backend = new LocalClient({
+                schema: options.schema,
+                actor: options.actor,
+                profile: options.profile,
+                ...(options.runCompression !== undefined ? {runCompression: options.runCompression} : {}),
+            });
         }
         clientBackends.set(this, this.#backend);
         this.host = createEditorHost(this.#backend);
     }
-    static fromState(state: unknown, options: {schema: Schema; profile?: ActorProfile; data?: ClientOptions["data"]}): Client {
+    static fromState(state: unknown, options: {schema: Schema; profile?: ActorProfile; runCompression?: boolean; data?: ClientOptions["data"]}): Client {
         const backend = LocalClient.fromState(state, options);
         try {
             const internal: InternalClientOptions = {schema: backend.schema, data: options.data, [restoredLocal]: backend};

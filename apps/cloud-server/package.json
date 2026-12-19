@@ -6,5 +6,9 @@
   "scripts": {
     "start": "node src/index.ts",
     "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@barocss/doc-sync": "0.3.0",
+    "@barocss/doc-sync-cloud": "0.3.0"
   }
 }

@@ -74,16 +74,80 @@ Use distinct actor identities for independent replicas and sessions. Your applic
 
 `DocHub.submit()` checks an entire change before application. Invalid changes do not partially update the document. Repeated accepted sequences are recognized as duplicates.
 
+## WebSocket and DSB1 binary wire negotiation
+
+For low-latency bidirectional synchronization, combine `WebSocketTransport` on the client with `WsRoomHandler` on the server. When `wireFormat: "binary"` is configured, the client advertises the `"binary-v1"` capability during handshake and upgrades `hello` snapshots, `change` envelopes, and acknowledgments to `"DSB1"` binary frames while coexisting with JSON peers in the same room:
+
+```ts
+import {Client} from "@barocss/doc-sync/client";
+import {WebSocketTransport} from "@barocss/doc-sync/sync";
+
+const actor = crypto.randomUUID();
+const transport = new WebSocketTransport({
+    url: "/ws",
+    docId: "team-roadmap",
+    actor,
+    wireFormat: "binary",
+});
+
+const client = new Client({
+    schema,
+    actor,
+    runCompression: true,
+    transport,
+});
+client.connect();
+```
+
+In `"binary-v1"` sessions, single-character edits transmit in **9–16 bytes** (compared to ~100 bytes in JSON), snapshots shrink by more than **2×**, and `TicketSpan` run-length encoding compresses 50,000-character range deletions from ~1.49 MB JSON (which exceeds a 512 KiB WebSocket frame guard) down to **12–31 bytes**. Bounded decoding limits (`maxByteLength`, `maxOps`, `maxExpandedTickets`) reject malformed or oversized frames before allocation.
+
 ## Server boundary
 
 ```ts
-import {DocHub} from "@barocss/doc-sync/server";
+import {
+    DurableHubStore,
+    PostgresRoomOwnershipFence,
+    PostgresStorageAdapter,
+    WsRoomHandler,
+} from "@barocss/doc-sync/server";
 
-const hub = new DocHub({schema});
-// Attach authenticated transport, persistence, and document ownership here.
+const storage = new PostgresStorageAdapter({
+    sql,
+    tablePrefix: "doc_sync_",
+    advisoryLocks: true,
+    checkpointEncoding: "binary",
+    walEncoding: "binary",
+});
+await storage.ensureSchema();
+
+const fence = new PostgresRoomOwnershipFence({sql, tablePrefix: "doc_sync_"});
+await fence.ensureSchema();
+
+const store = new DurableHubStore(storage, {
+    compactEvery: 200,
+    fence,
+    ownerId: process.env.POD_ID ?? "pod-1",
+    leaseTtlMs: 30_000,
+});
+
+const wsHandler = new WsRoomHandler({
+    store,
+    maxFrameBytes: 512 * 1024,
+    hubOptions: () => ({schema, runCompression: true}),
+});
+void wsHandler;
 ```
 
-The hub is independent of HTTP. The repository demo attaches HTTP, SSE, and a JSONL log. Treat it as a development server rather than a production service.
+`DocHub` remains transport-independent; `DurableHubStore` layers append-only write-ahead logging, automatic checkpoint compaction, single-writer PostgreSQL transaction advisory locks (`pg_advisory_xact_lock`), and monotonic multi-pod `RoomOwnershipFence` leases (`fencing_token` validation rejecting split-brain stale pods with `RoomFencingError`).
+
+When `checkpointEncoding: "binary"` and `walEncoding: "binary"` are enabled on `PostgresStorageAdapter`:
+
+- `ensureSchema()` idempotently adds `payload_bin BYTEA` columns via `buildPostgresBinaryStorageMigrationSql()` alongside the `payload JSONB` metadata descriptor.
+- `encodeBinaryHubCheckpoint` (`"DSB1\x05"`) packs the CRDT snapshot with `encodeBinarySnapshot`, interns actor names across sequence/tombstone/pin maps, and stores 64-character hex SHA-256 digests as 32 raw bytes—cutting checkpoint storage by **55–80%**.
+- `encodeBinaryDurableRecord` (`"DSB1\x06"`) packs append-only WAL mutations with `TicketSpan` RLE.
+- Legacy rows where `payload_bin IS NULL` fall back transparently to `payload` JSONB during zero-downtime rolling upgrades and compact into `BYTEA` on the next checkpoint.
+
+To restore a historical rich document model without discarding connected peers or actor sequences, call `store.restoreModel(docId, richModel)` (used by `@barocss/doc-sync-cloud` `VersionStore` for lossless CRDT time-travel across tables, marks, attributes, and nested blocks). Multi-tenant Room JWT authentication, usage metering, plan quotas, Stripe webhooks, review threads, HMAC webhook outboxes, and AI agent governance are provided in `@barocss/doc-sync-cloud`.
 
 ## Reconnect and history
 

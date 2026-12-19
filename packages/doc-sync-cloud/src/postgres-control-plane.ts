@@ -15,7 +15,7 @@ import {
     keyPrefix,
     sha256Hex,
 } from "./control-plane.ts";
-import type {SqlExecutor} from "./postgres-storage.ts";
+import type {SqlExecutor} from "@barocss/doc-sync/server";
 
 function sanitizeIdentifier(name: string, label: string): string {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {

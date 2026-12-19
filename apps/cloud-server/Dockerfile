@@ -6,12 +6,14 @@ WORKDIR /app
 COPY package.json package-lock.json tsconfig.base.json tsconfig.json ./
 COPY scripts ./scripts
 COPY packages/doc-sync ./packages/doc-sync
+COPY packages/doc-sync-cloud ./packages/doc-sync-cloud
 COPY packages/doc-sync-widget ./packages/doc-sync-widget
 COPY apps/cloud-server ./apps/cloud-server
 
-# Build @barocss/doc-sync and @barocss/doc-sync-widget (for /pkg/*, /widget/*, /demo, /desk) and add pg
+# Build @barocss/doc-sync, @barocss/doc-sync-cloud, and @barocss/doc-sync-widget and add pg
 RUN npm ci --ignore-scripts \
     && npm run build --workspace @barocss/doc-sync \
+    && npm run build --workspace @barocss/doc-sync-cloud \
     && npm run build --workspace @barocss/doc-sync-widget \
     && npm install --no-save pg
 

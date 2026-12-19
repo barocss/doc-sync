@@ -1,5 +1,6 @@
+import {BINARY_WIRE_CAPABILITY, encodeBinaryWsClientFrame} from "../crdt/binary-codec.ts";
 import {PROTOCOL_VERSION} from "./protocol.ts";
-import {parseWsServerFrame, SOCKET_READY_STATE} from "./ws-protocol.ts";
+import {parseWsServerFrame, sendSocketPayload, SOCKET_READY_STATE} from "./ws-protocol.ts";
 import type {Outbound, Presence, ServerEvent, Transport} from "./protocol.ts";
 import type {MessageSocket, WsClientFrame} from "./ws-protocol.ts";
 
@@ -12,6 +13,12 @@ export interface WebSocketTransportOptions {
     actor: string;
     /** Optional auth credential sent in the initial `auth` frame (or refreshed via callback). */
     token?: string | (() => string | Promise<string>);
+    /**
+     * Wire encoding preference (default: `"json"`).
+     * When set to `"binary"`, the initial `auth` handshake requests `"binary-v1"` and upgrades
+     * bidirectional `change`, `ack`, `presence`, and `event` frames to `"DSB1"` binary once confirmed by `hello`.
+     */
+    wireFormat?: "json" | "binary";
     /**
      * Custom socket factory for WebRTC RTCDataChannel adapters, BroadcastChannel,
      * environments without a global WebSocket, or deterministic tests.
@@ -46,6 +53,7 @@ export class WebSocketTransport implements Transport {
     private readonly docId: string;
     private readonly actor: string;
     private readonly tokenOption?: string | (() => string | Promise<string>);
+    private readonly wireFormat: "json" | "binary";
     private readonly createSocket: (url: string) => MessageSocket;
     private readonly requestTimeoutMs: number;
     private readonly presenceThrottleMs: number;
@@ -55,6 +63,7 @@ export class WebSocketTransport implements Transport {
     private readonly onError?: WebSocketTransportOptions["onError"];
 
     private socket: MessageSocket | null = null;
+    private negotiatedBinary = false;
     private active = false;
     private subscriptionId = 0;
     private lastServerSeq = 0;
@@ -80,6 +89,7 @@ export class WebSocketTransport implements Transport {
         this.docId = options.docId;
         this.actor = options.actor;
         this.tokenOption = options.token;
+        this.wireFormat = options.wireFormat ?? "json";
         this.createSocket = options.createSocket ?? defaultCreateWebSocket;
         this.requestTimeoutMs = options.requestTimeoutMs ?? 15_000;
         this.presenceThrottleMs = Math.max(0, options.presenceThrottleMs ?? 50);
@@ -87,6 +97,19 @@ export class WebSocketTransport implements Transport {
         this.reconnectBaseMs = Math.max(10, options.reconnectBaseMs ?? 250);
         this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 10_000);
         this.onError = options.onError;
+    }
+
+    /** Whether the current connected session has negotiated `"binary-v1"` wire encoding. */
+    get binaryActive(): boolean {
+        return this.negotiatedBinary;
+    }
+
+    private transmitFrame(socket: MessageSocket, frame: WsClientFrame): void {
+        if (this.negotiatedBinary && frame.type !== "auth") {
+            sendSocketPayload(socket, encodeBinaryWsClientFrame(frame));
+        } else {
+            socket.send(JSON.stringify(frame));
+        }
     }
 
     subscribe(since: number, onEvent: (event: ServerEvent) => void, epoch?: string, schemaVersion?: string): () => void {
@@ -141,7 +164,7 @@ export class WebSocketTransport implements Transport {
             }, this.requestTimeoutMs);
             this.pending.set(requestId, {resolve, reject, timer});
             try {
-                socket.send(JSON.stringify(frame));
+                this.transmitFrame(socket, frame);
             } catch (error) {
                 clearTimeout(timer);
                 this.pending.delete(requestId);
@@ -178,7 +201,7 @@ export class WebSocketTransport implements Transport {
         if (!socket || socket.readyState !== SOCKET_READY_STATE.OPEN) return;
         const frame: WsClientFrame = {type: "leave", actor: this.actor};
         try {
-            socket.send(JSON.stringify(frame));
+            this.transmitFrame(socket, frame);
         } catch {
             // Best-effort leave notification.
         }
@@ -190,7 +213,7 @@ export class WebSocketTransport implements Transport {
         this.lastPresenceSentAt = Date.now();
         const frame: WsClientFrame = {type: "presence", presence};
         try {
-            socket.send(JSON.stringify(frame));
+            this.transmitFrame(socket, frame);
         } catch {
             // Ephemeral presence drop is safe.
         }
@@ -199,7 +222,11 @@ export class WebSocketTransport implements Transport {
     private openConnection(subscriptionId: number): void {
         if (!this.active || this.subscriptionId !== subscriptionId) return;
         const socket = this.createSocket(this.url);
+        if (this.wireFormat === "binary" && "binaryType" in (socket as object)) {
+            (socket as unknown as {binaryType: string}).binaryType = "arraybuffer";
+        }
         this.socket = socket;
+        this.negotiatedBinary = false;
 
         socket.onopen = () => {
             if (!this.active || this.subscriptionId !== subscriptionId || this.socket !== socket) return;
@@ -216,6 +243,7 @@ export class WebSocketTransport implements Transport {
 
         socket.onclose = () => {
             if (this.socket === socket) this.socket = null;
+            this.negotiatedBinary = false;
             this.rejectAllPending(new Error("WebSocketTransport connection closed"));
             if (!this.active || this.subscriptionId !== subscriptionId) return;
             if (this.reconnectEnabled) {
@@ -261,6 +289,7 @@ export class WebSocketTransport implements Transport {
             ...(token ? {token} : {}),
             ...(this.epoch ? {epoch: this.epoch} : {}),
             ...(this.schemaVersion ? {schemaVersion: this.schemaVersion} : {}),
+            ...(this.wireFormat === "binary" ? {capabilities: [BINARY_WIRE_CAPABILITY]} : {}),
         };
         socket.send(JSON.stringify(authFrame));
     }
@@ -274,6 +303,9 @@ export class WebSocketTransport implements Transport {
                     if (typeof ev.epoch === "string") this.epoch = ev.epoch;
                     if (typeof ev.serverSeq === "number") this.lastServerSeq = ev.serverSeq;
                     if (typeof ev.schemaVersion === "string") this.schemaVersion = ev.schemaVersion;
+                    this.negotiatedBinary =
+                        this.wireFormat === "binary" &&
+                        Boolean(ev.capabilities?.includes(BINARY_WIRE_CAPABILITY));
                 } else if (ev.type === "change") {
                     this.lastServerSeq = Math.max(this.lastServerSeq, ev.envelope.serverSeq);
                 } else if (ev.type === "reset") {
@@ -353,6 +385,7 @@ export class WebSocketTransport implements Transport {
     private teardownSocket(): void {
         const socket = this.socket;
         this.socket = null;
+        this.negotiatedBinary = false;
         if (!socket) return;
         socket.onopen = null;
         socket.onmessage = null;

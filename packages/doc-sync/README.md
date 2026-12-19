@@ -58,11 +58,11 @@ contract. Never reuse an actor ID in simultaneously active independent replicas.
 
 | Import | Purpose |
 | --- | --- |
-| `@barocss/doc-sync` | `Doc`, `History`, schema/model types, operations and `Client` |
+| `@barocss/doc-sync` | `Doc` (`runCompression`, `toBinary`/`fromBinary`), `History`, `"DSB1"` binary wire/snapshot codecs (`encodeBinaryOps`/`decodeBinaryOps`, `encodeBinarySnapshot`/`decodeBinarySnapshot`), schema/model types, operations and `Client` |
 | `/client` | `Client`, `BindingClient`, `createEditorHost` |
 | `/local` | `LocalClient`, `LocalEditorHost`, `createLocalEditorHost` |
-| `/sync` | `SyncClient`, browser `HttpTransport`, synchronization APIs |
-| `/server` | `DocHub`, server protocol and `createDataHub` |
+| `/sync` | `SyncClient`, `HttpTransport`, `WebSocketTransport` (`wireFormat: "json" \| "binary"`, `"binary-v1"`), synchronization APIs |
+| `/server` | `DocHub`, `DurableHubStore` (`restoreModel`), `PostgresStorageAdapter` (`checkpointEncoding: "binary"`, `walEncoding: "binary"`), `RoomOwnershipFence` (`MemoryRoomOwnershipFence`, `PostgresRoomOwnershipFence`), `WsRoomHandler`, and `createDataHub` |
 | `/node` | `NodeHttpTransport` for Node HTTP/SSE consumers |
 | `/editor` | Editor hosts, input and schema-transition support |
 | `/engine` | Engine contracts and TypeScript client engine factory |
@@ -71,6 +71,7 @@ contract. Never reuse an actor ID in simultaneously active independent replicas.
 
 The root and `/sync` do not import editor bindings. `/client` does include sync
 code even in local mode; use `/local` when the narrower module boundary matters.
+Multi-tenant SaaS modules (Room JWTs, metering, quotas, billing, threads, webhooks, rich versions, AI governance) live in `@barocss/doc-sync-cloud`.
 There is no core `/slate`, `/lexical`, `/tiptap` or `/prosemirror` entry.
 
 ## Synchronization and lifecycle

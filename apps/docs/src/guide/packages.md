@@ -1,52 +1,58 @@
 # Packages and engines
 
-Eleven independently versioned `@barocss/*` packages are published on npm at
-`0.2.0` with compiled ESM JavaScript exports and TypeScript declarations.
+Twelve public npm packages at `v0.3.0` provide compiled ESM JavaScript exports
+and TypeScript declarations (`publishConfig.access = "public"`). Install only
+`@barocss/doc-sync` and the optional bindings, UI overlays, or SaaS modules your
+application requires.
 
 DocumentSchema and GraphicSchema are domain types inside the same core package.
 They do not add npm packages. The TypeScript core supports stored empty graphic
-containers. Existing text bindings require document schemas; `@barocss/doc-sync-widget`
-also provides `<doc-sync-canvas>` and `<doc-sync-sheet>` Web Components alongside
-`<doc-sync-editor>`. See [Document and graphic schemas](./graphic-schema) and
-[Drop-in widgets](./widgets).
+containers. Existing text bindings require document schemas; `<doc-sync-canvas>`
+in `@barocss/doc-sync-widget` provides an embeddable SVG whiteboard, while
+custom PixiJS/canvas bindings remain separate integrations. See
+[Document and graphic schemas](./graphic-schema).
 
 ## Choose packages
 
 | Package | Contents | Required package peers |
 | --- | --- | --- |
-| `@barocss/doc-sync` | CRDT, local/sync clients, editor hosts, server (`DocHub`, storage adapters, auth/quotas, AI guardrails), Node transport, input session, engine contracts | None. No external runtime dependencies. |
-| `@barocss/doc-sync-widget` | Shadow DOM Web Components (`<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`), `offline-p2p` controller, single-file CDN bundle, and headless `DocSyncAiClient` | Core (`^0.2.0`). |
-| `@barocss/doc-sync-prosemirror` | ProseMirror schema, conversion, and binding | Core (`^0.2.0`); `prosemirror-model`, `prosemirror-state`, `prosemirror-transform`, `prosemirror-view`. |
-| `@barocss/doc-sync-tiptap` | Tiptap extension and generated schema | Core (`^0.2.0`); ProseMirror binding (`^0.2.0`); `@tiptap/core` and `@tiptap/pm` at `3.32.2`. |
-| `@barocss/doc-sync-slate` | Slate binding and codec | Core (`^0.2.0`); `slate`. |
-| `@barocss/doc-sync-lexical` | Lexical binding, node classes, and conversion | Core (`^0.2.0`); `lexical`, `@lexical/rich-text`, `@lexical/table`. |
-| `@barocss/doc-sync-presence-ui` | Shared DOM cursor, selection, draft and avatar overlays | Core (`^0.2.0`); no UI framework runtime. |
-| `@barocss/doc-sync-presence-react` | React components and hooks | Core (`^0.2.0`); Presence UI (`^0.2.0`); React 19. |
-| `@barocss/doc-sync-presence-vue` | Vue components and composables | Core (`^0.2.0`); Presence UI (`^0.2.0`); Vue 3. |
-| `@barocss/doc-sync-presence-svelte` | Compiled browser/server Svelte component and readable store | Core (`^0.2.0`); Presence UI (`^0.2.0`); Svelte 5. |
-| `@barocss/doc-sync-presence-solid` | SolidJS components and owner-scoped snapshot accessors | Core (`^0.2.0`); Presence UI (`^0.2.0`); SolidJS 1.9. |
+| `@barocss/doc-sync` | CRDT (with `runCompression` and `DSB1` binary codec), local/sync clients, editor hosts, core server (`DocHub`, `DurableHubStore`, `PostgresStorageAdapter`, `RoomOwnershipFence`), WebSocket/HTTP transports, engine contracts | None. No external runtime dependencies. |
+| `@barocss/doc-sync-cloud` | Multi-tenant SaaS control plane, Room JWT auth, metering, quotas, Stripe webhooks, review threads, HMAC webhook outbox, rich CRDT time-travel `VersionStore`, AI agent governance | Core (`@barocss/doc-sync` `^0.3.0`); zero external runtime dependencies. |
+| `@barocss/doc-sync-prosemirror` | ProseMirror schema, conversion, and binding | Core; `prosemirror-model`, `prosemirror-state`, `prosemirror-transform`, `prosemirror-view`. |
+| `@barocss/doc-sync-tiptap` | Tiptap extension and generated schema | Core; ProseMirror binding; `@tiptap/core` and `@tiptap/pm` at `3.32.2`. |
+| `@barocss/doc-sync-slate` | Slate binding and codec | Core; `slate`. |
+| `@barocss/doc-sync-lexical` | Lexical binding, node classes, and conversion | Core; `lexical`, `@lexical/rich-text`, `@lexical/table`. |
+| `@barocss/doc-sync-presence-ui` | Shared DOM cursor, selection, draft and avatar overlays | Core types; no UI framework runtime. |
+| `@barocss/doc-sync-presence-react` | React components and hooks | Core; Presence UI; React 19. |
+| `@barocss/doc-sync-presence-vue` | Vue components and composables | Core; Presence UI; Vue 3. |
+| `@barocss/doc-sync-presence-svelte` | Compiled browser/server Svelte component and readable store | Core; Presence UI; Svelte 5. |
+| `@barocss/doc-sync-presence-solid` | SolidJS components and owner-scoped snapshot accessors | Core; Presence UI; SolidJS 1.9. |
+| `@barocss/doc-sync-widget` | Zero-dependency Web Components (`<doc-sync-editor>`, `<doc-sync-canvas>`, `<doc-sync-sheet>`) and `DocSyncAiClient` | Core (`@barocss/doc-sync` `^0.3.0`). |
 
-Presence state lives in Core at `/presence`; UI packages are optional. See
+Presence state lives in Core at `/presence`; UI packages are optional. SaaS
+control-plane modules live in `@barocss/doc-sync-cloud` so self-hosted or
+embedded servers only pull Core `/server`. See
 [Presence components](./presence-components) for DOM, React, Vue, Svelte and SolidJS usage.
 
-Core does not import an editor binding. Each binding can be maintained and
-packed separately. Tiptap uses the ProseMirror binding. `@barocss/doc-sync`
-contains the core implementation and has no external runtime dependencies.
+Core does not import an editor binding or SaaS billing logic. Each package can
+be maintained and packed separately. Tiptap uses the ProseMirror binding.
+`@barocss/doc-sync` contains the core implementation and has no external runtime
+dependencies.
 
 Use the independent names in new applications:
 
 ```ts
-import {Doc, Client, type Schema} from '@barocss/doc-sync';
+import {Doc, Client, encodeBinaryOps, decodeBinaryOps, type Schema} from '@barocss/doc-sync';
 // Client is also available from @barocss/doc-sync/client.
-import {SyncClient, HttpTransport} from '@barocss/doc-sync/sync';
+import {SyncClient, HttpTransport, WebSocketTransport} from '@barocss/doc-sync/sync';
 import {LocalClient, LocalEditorHost} from '@barocss/doc-sync/local';
 import {NodeHttpTransport} from '@barocss/doc-sync/node';
-import {DocHub} from '@barocss/doc-sync/server';
+import {DocHub, DurableHubStore, PostgresStorageAdapter, WsRoomHandler} from '@barocss/doc-sync/server';
+import {signRoomJwt, createJwtAuthenticator, MemoryVersionStore} from '@barocss/doc-sync-cloud';
 import {PmBinding} from '@barocss/doc-sync-prosemirror';
 import {DocSync} from '@barocss/doc-sync-tiptap';
 import {SlateBinding} from '@barocss/doc-sync-slate';
 import {LexicalBinding} from '@barocss/doc-sync-lexical';
-import {registerDocSyncWidget, createDocSyncAiClient} from '@barocss/doc-sync-widget';
 ```
 
 This list shows available imports. Install only the bindings that your
@@ -65,22 +71,20 @@ The `/local` entry belongs to Core and imports no native editor package.
 Core `/data` exports `SharedMap`, `SharedList`, `SharedData` types and
 `createDataSchema`. Use `new Client({schema: createDataSchema()})` and `client.data`.
 The Client owns lifecycle, History and save/open; no separate DataClient exists. Application write validation is a separate optional local policy.
-Server `/server` exports `createDataHub` for intrinsic pre-application admission
-and identity-aware `DataHub` GC compaction (shipped in `v0.2.0`).
+Server `/server` exports `createDataHub` for intrinsic pre-application admission (with opt-in tombstone compaction via `enableGc: true`).
 See [Shared maps and lists](./shared-data) for API, History and admission limits.
 
 ## Save a local document
 
-Core Client and LocalClient expose captureState/fromState. The first local state
+Core Client and LocalClient expose `captureState` and `fromState` (plus `Doc.toBinary()` / `Doc.fromBinary()` for compact `"DSB1"` binary CRDT snapshots). The local state
 format retains schema identity, actor, CRDT state and History. A caller supplies
 storage and mounts a new restored client after validation. This is part of Core,
 not a new storage package or a SyncClient recovery adapter. See
 [Save and open locally](./local-storage).
 
-## Build and verify local tarballs
+## Build and use local packages
 
-Applications can install directly from npm (`npm install @barocss/doc-sync`).
-When developing in the monorepo, build and verify all eleven tarballs from the repository root:
+From the repository root:
 
 ```sh
 npm ci
@@ -88,24 +92,23 @@ npm run build
 npm run check:packages
 ```
 
-The build processes Core first, then editor bindings, shared Presence UI, and
-`@barocss/doc-sync-widget`, then the four optional UI-framework adapters. Each package
+The build processes Core and Cloud first, then editor bindings, shared Presence UI,
+Web Component widgets, and the four optional UI-framework adapters. Each package
 exports `dist/*.js` and `dist/*.d.ts`. Application imports use the public package
 names. Do not import a package's source files.
 
-`check:packages` packs all eleven packages and installs the tarballs in isolated
+`check:packages` packs all twelve packages and installs the tarballs in isolated
 consumer directories. It checks runtime exports, type declarations, absence of
-unrelated editors, public package imports, widget exports, the Tiptap transaction tests,
-and isolated Presence package imports/types. It also packs a Slate patch test copy and
-loads it with the unchanged core.
-The helper writes verified tarballs and `pack-consumers.json` to
-`output/binding-packages/`. The GitHub Actions release workflow publishes these exact verified tarballs.
+unrelated editors, public package imports, the Tiptap transaction tests, widget bundle integrity, cloud modules, and isolated Presence package imports/types. It
+also packs an independent Slate patch copy and loads it with the unchanged core.
+The helper writes tarballs and `pack-consumers.json` to
+`output/binding-packages/`.
 
-For local testing before publishing, a separate Slate application can install the
+For example, after that check, a separate Slate application can install the
 local artifacts. Replace `/path/to/doc-sync` with the checkout's absolute path:
 
 ```sh
-npm install /path/to/doc-sync/output/binding-packages/barocss-doc-sync-0.2.0.tgz /path/to/doc-sync/output/binding-packages/barocss-doc-sync-slate-0.2.0.tgz slate@0.146.0
+npm install /path/to/doc-sync/output/binding-packages/barocss-doc-sync-0.3.0.tgz /path/to/doc-sync/output/binding-packages/barocss-doc-sync-slate-0.3.0.tgz slate@0.146.0
 ```
 
 A binding can also be packed directly from the checkout:
@@ -119,9 +122,9 @@ Each package's `prepack` removes its own generated directory and rebuilds it.
 The package check verifies removal of stale JavaScript and orphan files.
 
 For a binding fix, change and test the selected binding, add a patch changeset,
-and run `npm run check:packages` and `npm run check:release`.
+and pack it for an isolated consumer. Check its peer ranges before a release (`npm run check:release`).
 A compatible binding patch does not require source changes or a new version in
-Core or sibling bindings. See [Release preparation](./releasing) for the OIDC Trusted Publishing workflow.
+Core or sibling bindings.
 
 ## Bind a client directly
 

@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-const standard = ['doc-sync', 'doc-sync-prosemirror', 'doc-sync-slate', 'doc-sync-lexical', 'doc-sync-tiptap', 'doc-sync-presence-ui'];
+const standard = ['doc-sync', 'doc-sync-cloud', 'doc-sync-prosemirror', 'doc-sync-slate', 'doc-sync-lexical', 'doc-sync-tiptap', 'doc-sync-presence-ui'];
 for (const name of standard) {
     execFileSync(process.execPath, ['scripts/build-package.mjs', `packages/${name}`], {stdio: 'inherit'});
 }
